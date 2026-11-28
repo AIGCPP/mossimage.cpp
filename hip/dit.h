@@ -99,6 +99,8 @@ class Dit {
         *down_w, *down_b;
   };
   DeviceBuffer& scratch(DeviceBuffer& b, std::size_t bytes);
+  // Set at the start of an operation; scratch() then syncs at most once, just before its first reallocation.
+  bool scratch_sync_pending_ = true;
   void stage_time(float timestep);  // the time sinusoid to the device, the time scratch sized
   void time_modulation();            // the time MLP and both modulations, on the stream
   void mark(int what);  // time_ops: an event on the stream, its interval since the last one counted as `what`

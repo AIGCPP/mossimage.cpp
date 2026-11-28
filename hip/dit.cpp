@@ -481,6 +481,12 @@ std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t rows, st
 
 DeviceBuffer& Dit::scratch(DeviceBuffer& b, std::size_t bytes) {
   if (b.bytes() < bytes) {
+    // Only a reallocation can invalidate work queued on an earlier stream; equal-sized scratch is reused as is. Sync
+    // once per operation, at the point of the first growth, instead of unconditionally on every forward.
+    if (scratch_sync_pending_) {
+      stream_.synchronize();
+      scratch_sync_pending_ = false;
+    }
     b = DeviceBuffer();
     b = DeviceBuffer(bytes);
   }
@@ -510,8 +516,7 @@ const bf16* Dit::compute_lora_delta(const LoraBranch& branch, const bf16* x, int
 DeviceBuffer Dit::encode_text(const std::vector<std::uint16_t>& embeds, std::uint32_t length) {
   if (length == 0 || embeds.size() != std::size_t{length} * kDiTTextDim) fail("encode_text: embeds must be [length, 4096]");
   device_.make_current();
-  // Work queued earlier may still use the scratch buffers resized below, which a reallocation would free under it.
-  stream_.synchronize();
+  scratch_sync_pending_ = true;
   const std::size_t s = length;
   const hipStream_t st = stream_.get();
   DeviceBuffer& e = scratch(embeds_, s * kDiTTextDim * kBf16);
@@ -595,8 +600,7 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
     fail("forward: a forward of " + std::to_string(total) + " joint tokens exceeds " + std::to_string(kMaxRunRows));
   }
   device_.make_current();
-  // Work queued earlier may still use the scratch buffers resized below, which a reallocation would free under it.
-  stream_.synchronize();
+  scratch_sync_pending_ = true;
   const hipStream_t st = stream_.get();
   events_used_ = 0;
   op_ms_.clear();
