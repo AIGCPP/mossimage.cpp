@@ -71,7 +71,7 @@ constexpr const char* kUsage =
     "    [--control <file> [--control-scale S] [--control-image kind=<img>] ...] [--reference <img>]... [--reference-max-edge N]\n"
     "    [--device N] [--no-metadata] [--quiet] [--verbose] [-h|--help] [--version] [--list-devices]\n"
     "Text to image with MOSS-Image on an AMD GPU through native HIP. CUDA flags are validated; CUDA-only values are\n"
-    "the defaults match it (1024x1024, 50 steps, cfg 3, shift 5, seed 42, skip layers 22). At least one of -o /\n"
+    "reported. The defaults match CUDA's (1024x1024, 50 steps, cfg 3, shift 5, seed 42, skip layers 22). At least one of -o /\n"
     "--latent-out is required; without -o the VAE decode is skipped. --mode min_memory keeps zero DiT blocks resident\n"
     "(INT8 blocks stream from the file through a pinned ring) and uses a minimum-memory tiled VAE; balanced and\n"
     "max_speed keep as many as fit. Options needing CUDA-only machinery (GGUF cache, image conditioning, LoRA merging)\n"
@@ -114,16 +114,24 @@ struct Args {
 [[noreturn]] void usage(const std::string& what) { throw std::invalid_argument(what); }
 
 std::atomic<bool> g_interrupt{false};
-void on_sigint(int) { g_interrupt.store(true); }
+extern "C" void on_sigint(int) {
+  if (g_interrupt.exchange(true)) std::signal(SIGINT, SIG_DFL);  // a second Ctrl-C exits immediately
+}
+
+struct SignalGuard {
+  ~SignalGuard() { std::signal(SIGINT, SIG_DFL); }
+};
 
 // The safetensors reader takes its unbuffered-I/O policy from MI_HIP_DIRECT_IO; the CUDA CLI's flags set it here so
 // launchers can drive either binary unchanged. With neither flag the inherited environment still decides.
 void set_direct_io_env(bool enable) {
 #ifdef _WIN32
-  _putenv_s("MI_HIP_DIRECT_IO", enable ? "1" : nullptr);
+  // An empty value disables it: the reader now treats only a non-empty value as a request for unbuffered I/O, and
+  // _putenv_s with a null value is invalid on the MS CRT.
+  _putenv_s("MI_HIP_DIRECT_IO", enable ? "1" : "");
 #else
   if (enable) ::setenv("MI_HIP_DIRECT_IO", "1", 1);
-  else ::unsetenv("MI_HIP_DIRECT_IO");
+  else ::setenv("MI_HIP_DIRECT_IO", "", 1);
 #endif
 }
 
@@ -453,6 +461,9 @@ Args parse(const std::vector<std::string>& argv) {
     std::fprintf(stderr, "moss-infer-hip: note: %s has no effect on this backend\n", flag);
   };
 
+#ifndef _WIN32
+  if (a.direct_io || a.buffered_io) note("--direct-io/--buffered-io (unbuffered reads are Windows-only)");
+#endif
   if (a.attention != "auto") note("--attention");
   if (a.dit_blocks != "fused") note("--dit-blocks");
   if (!a.cache_dir.empty()) note("--cache-dir");
@@ -532,9 +543,6 @@ Args parse(const std::vector<std::string>& argv) {
   if (a.slg_scale < 0 || a.slg_start < 0 || a.slg_stop > 1 || a.slg_start >= a.slg_stop) {
     usage("--slg-scale must be nonnegative and 0 <= --slg-start < --slg-stop <= 1.");
   }
-  if (a.strength <= 0 || a.strength > 1 || a.hires_strength <= 0 || a.hires_strength > 1) {
-    usage("--strength and --hires-strength must be in (0, 1].");
-  }
   if (a.direct_io && a.buffered_io) usage("--direct-io and --buffered-io contradict each other");
   return a;
 }
@@ -577,12 +585,9 @@ int run(const Args& a, std::string* report_doc = nullptr) {
       throw std::runtime_error("moss-infer-hip: file not found: " + util::path_utf8(*p));
     }
   }
-  if (!a.lora_placement.empty() && a.lora_placement != "side_branch" && a.lora_placement != "merge" &&
-      a.lora_placement != "default") {
-    usage("--lora-placement takes default, merge or side_branch");
-  }
   if (!a.lora.empty() && a.lora_placement != "side_branch") {
-    std::fprintf(stderr, "moss-infer-hip: note: LoRA runs as a side branch (--lora-placement=%s)\n",
+    std::fprintf(stderr, "warning: LoRA merge is unsupported on this backend; running as a side branch "
+                         "(--lora-placement=%s)\n",
                  a.lora_placement.empty() ? "default" : a.lora_placement.c_str());
   }
   if (a.lora_strict) std::fprintf(stderr, "moss-infer-hip: note: --lora-strict is not enforced by this backend\n");
@@ -664,12 +669,10 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   } catch (const std::invalid_argument& e) {
     throw std::runtime_error(e.what());  // an internal check, not a usage error: the request was checked above
   }
-  if (r.cancelled) {
+  if (!a.quiet) std::fprintf(stderr, "\n");  // terminate the redrawn progress line before any message
+  if (r.cancelled && !a.quiet)
     std::fprintf(stderr, "moss-infer-hip: cancelled after %d of %zu steps\n", r.steps_run, g.timesteps.size());
-    return 130;
-  }
-  if (!a.quiet) std::fprintf(stderr, "\n");  // terminate the redrawn progress line, as the CUDA CLI does
-  if (!a.out_png.empty()) {
+  if (!a.out_png.empty() && !r.cancelled) {
     std::vector<pipeline::PngText> text;
     if (a.metadata) {
       pipeline::GenerationMetadata m;
@@ -700,7 +703,7 @@ int run(const Args& a, std::string* report_doc = nullptr) {
       text = pipeline::generation_text_chunks(m);
     }
     pipeline::write_png_rgb8(a.out_png, r.rgb, static_cast<int>(r.width), static_cast<int>(r.height), text);
-    std::printf("wrote %s\n", util::path_utf8(a.out_png).c_str());
+    if (!a.quiet) std::fprintf(stderr, "wrote %s\n", util::path_utf8(a.out_png).c_str());
   }
   if (!a.json_report.empty() || report_doc != nullptr) {
     // The same six-significant-digit formatting and nested layout as the CUDA CLI's report, for fields this backend
@@ -710,7 +713,9 @@ int run(const Args& a, std::string* report_doc = nullptr) {
     const auto path = [](const fs::path& p) { return json_escape(util::path_utf8(p)); };
     const auto bytes = [](const fs::path& p) -> std::uint64_t {
       std::error_code ec;
-      return p.empty() ? 0 : fs::file_size(p, ec);
+      if (p.empty()) return std::uint64_t{0};
+      const std::uintmax_t n = fs::file_size(p, ec);
+      return ec ? std::uint64_t{0} : static_cast<std::uint64_t>(n);
     };
     const auto list = [](const std::vector<int>& v) {
       std::string s = "[";
@@ -721,6 +726,8 @@ int run(const Args& a, std::string* report_doc = nullptr) {
     const std::string te_path = a.te.empty() ? util::path_utf8(a.model / "text_encoder") : util::path_utf8(a.te);
     const std::string attention = g.int8_dit ? "q8_fp16" : "exact";
     const bool lossy = a.step_cache != "off" || a.cfg_truncation != 1;
+    const bool decode_ran = r.vae_decode_path != hip::GenerateResult::VaeDecodePath::kNone;
+    const bool decode_tiled = decode_ran && r.vae_decode_path != hip::GenerateResult::VaeDecodePath::kFull;
     std::string doc = "{\n";
     doc += " \"request\": {\"model\": " + path(a.model) + ", \"prompt\": " + str(a.prompt) +
            ", \"negative_prompt\": " + str(a.negative) + ", \"height\": " + std::to_string(r.height) +
@@ -735,7 +742,8 @@ int run(const Args& a, std::string* report_doc = nullptr) {
            ", \"s_noise\": " + num(a.s_noise) + ", \"cfg_truncation\": " + num(a.cfg_truncation) +
            ", \"step_cache\": " + str(a.step_cache) + "},\n";
     doc += " \"seed_used\": " + std::to_string(seed) + ", \"steps_scheduled\": " + std::to_string(a.steps) +
-           ", \"steps_run\": " + std::to_string(g.timesteps.size()) + ", \"cancelled\": false" +
+           ", \"steps_run\": " + std::to_string(r.steps_run) + ", \"cancelled\": " +
+           std::string(r.cancelled ? "true" : "false") +
            ", \"cond_tokens\": " + std::to_string(cond_report.total_tokens) +
            ", \"uncond_tokens\": " + std::to_string(uncond_report.total_tokens) + ",\n";
     const auto token_obj = [](const tok::PromptTokenReport& t, int max_len) {
@@ -747,7 +755,7 @@ int run(const Args& a, std::string* report_doc = nullptr) {
     };
     doc += " \"tokens\": {\"prompt\": " + token_obj(cond_report, a.max_seq) + ", \"negative_prompt\": " +
            token_obj(uncond_report, 0) + "},\n";
-    doc += " \"image\": " + (a.out_png.empty() ? "null" : path(a.out_png)) + ", \"latents\": " +
+    doc += " \"image\": " + (a.out_png.empty() || r.cancelled ? "null" : path(a.out_png)) + ", \"latents\": " +
            (a.out_latent.empty() ? "null" : path(a.out_latent)) + ",\n";
     doc += " \"mode\": " + str(a.mode) + ", \"img2img\": null, \"control\": null, \"references\": null,\n";
     doc += " \"accelerators\": {\"lossy\": " + std::string(lossy ? "true" : "false") + ", \"active\": " +
@@ -764,22 +772,24 @@ int run(const Args& a, std::string* report_doc = nullptr) {
            "}, \"text_encoder\": {\"source\": " + str(te_path) + ", \"precision\": \"int8_convrot\"}"
            ", \"vae\": {\"source\": " + str(a.vae.empty() ? util::path_utf8(a.model / "vae") : util::path_utf8(a.vae)) +
            "}},\n";
-    doc += " \"loras\": [], \"lora_warnings\": [], \"lora_notes\": [], \"dit_blocks\": {\"path\": \"fused\", \"note\": \"\"},\n";
+    doc += " \"loras\": [" + (a.lora.empty() ? std::string() : "{\"file\": " + path(a.lora) + ", \"strength\": " +
+                                                     num(a.lora_scale) + ", \"placement\": \"side_branch\"}") +
+           "], \"lora_warnings\": [], \"lora_notes\": [], \"dit_blocks\": {\"path\": \"fused\", \"note\": \"\"},\n";
     doc += " \"plan\": {\"mode\": " + str(a.mode) + ", \"dit\": {\"residency\": " +
            str(r.dit_resident_blocks == hip::kDiTLayers ? "resident" : "streamed") +
            ", \"precision\": " + str(g.int8_dit ? "int8" : "bf16") + ", \"attention\": " + str(attention) +
            ", \"resident_blocks\": " + std::to_string(r.dit_resident_blocks) +
            ", \"source\": " + str(g.int8_dit ? "file" : "host_pinned") +
            "}, \"vae\": {\"run\": " + (a.out_png.empty() ? "false" : "true") + ", \"tiled\": " +
-           (r.vae_decode_path == hip::GenerateResult::VaeDecodePath::kFull ? "false" : "true") +
+           std::string(decode_tiled ? "true" : "false") +
            "}, \"explanation\": " + str(std::string("Mode ") + a.mode + ": " +
            std::to_string(r.dit_resident_blocks) + " of " + std::to_string(hip::kDiTLayers) +
            " DiT blocks resident; VAE " + vae_decode_label(r) + ".") + "},\n";
     doc += " \"embedding_cache\": {\"hits\": 0, \"te_skipped\": false},\n";
-    doc += " \"decode\": {\"ran\": " + std::string(a.out_png.empty() ? "false" : "true") + ", \"tiled\": " +
-           (r.vae_decode_path == hip::GenerateResult::VaeDecodePath::kFull ? "false" : "true") +
+    doc += " \"decode\": {\"ran\": " + std::string(decode_ran ? "true" : "false") + ", \"tiled\": " +
+           std::string(decode_tiled ? "true" : "false") +
            ", \"schedule\": " + str(vae_decode_label(r)) + ", \"planned_tiled\": " +
-           (r.vae_decode_path == hip::GenerateResult::VaeDecodePath::kFull ? "false" : "true") + "},\n";
+           std::string(decode_tiled ? "true" : "false") + "},\n";
     doc += " \"timings_s\": {\"total\": " + num(r.total_s) + ", \"load\": " +
            num(r.text_encoder_load_s + r.dit_load_s) + ", \"encode\": " + num(r.text_encoder_s) +
            ", \"denoise\": " + num(r.denoise_s) + ", \"decode\": " + num(r.vae_s) +
@@ -801,24 +811,26 @@ int run(const Args& a, std::string* report_doc = nullptr) {
       out << doc << "\n}\n";
     }
   }
-  if (!a.quiet) {
+  if (!a.quiet && !r.cancelled) {
     const std::string decode = vae_decode_label(r);
-    std::printf("seed %llu, %dx%d, %s tier, %s attention: %d steps, total %.2f s (load %.2f, encode %.2f, denoise %.2f, "
-                "decode %.2f), peak %.2f GiB\n",
-                static_cast<unsigned long long>(seed), r.width, r.height, a.tier.c_str(),
-                g.int8_dit ? "q8_fp16" : "exact", static_cast<int>(g.timesteps.size()), r.total_s,
-                r.text_encoder_load_s + r.dit_load_s, r.text_encoder_s, r.denoise_s, r.vae_s,
-                static_cast<double>(r.peak_device_bytes) / static_cast<double>(1ull << 30));
+    std::fprintf(stderr, "seed %llu, %dx%d, %s tier, %s attention: %d steps, total %.2f s (load %.2f, encode %.2f, "
+                         "denoise %.2f, decode %.2f), peak %.2f GiB\n",
+                 static_cast<unsigned long long>(seed), r.width, r.height, a.tier.c_str(),
+                 g.int8_dit ? "q8_fp16" : "exact", r.steps_run, r.total_s,
+                 r.text_encoder_load_s + r.dit_load_s, r.text_encoder_s, r.denoise_s, r.vae_s,
+                 static_cast<double>(r.peak_device_bytes) / static_cast<double>(1ull << 30));
     if (a.verbose) {
-      std::printf("tokens: %zu cond, %zu uncond; mode %s; %d of %d DiT blocks resident, %.2f GiB free beside them; "
-                  "VAE %s\n",
-                  cond_report.total_tokens, uncond_report.total_tokens, a.mode.c_str(), r.dit_resident_blocks, hip::kDiTLayers,
-                  static_cast<double>(r.dit_free_bytes) / static_cast<double>(1ull << 30), decode.c_str());
-      std::printf("timings: text encoder load %.2f, text encoder %.2f, DiT load %.2f, denoise %.2f, VAE %.2f s\n",
-                  r.text_encoder_load_s, r.text_encoder_s, r.dit_load_s, r.denoise_s, r.vae_s);
+      std::fprintf(stderr,
+                   "tokens: %zu cond, %zu uncond; mode %s; %d of %d DiT blocks resident, %.2f GiB free beside them; "
+                   "VAE %s\n",
+                   cond_report.total_tokens, uncond_report.total_tokens, a.mode.c_str(), r.dit_resident_blocks,
+                   hip::kDiTLayers, static_cast<double>(r.dit_free_bytes) / static_cast<double>(1ull << 30),
+                   decode.c_str());
+      std::fprintf(stderr, "timings: text encoder load %.2f, text encoder %.2f, DiT load %.2f, denoise %.2f, VAE %.2f s\n",
+                   r.text_encoder_load_s, r.text_encoder_s, r.dit_load_s, r.denoise_s, r.vae_s);
     }
   }
-  return 0;
+  return r.cancelled ? 130 : 0;
 }
 
 int run_main(const std::vector<std::string>& argv) {
@@ -848,13 +860,16 @@ int run_main(const std::vector<std::string>& argv) {
   try {
     if (a.list) return list_devices();
     std::signal(SIGINT, on_sigint);
+    const SignalGuard signal_guard;
     g_interrupt.store(false);
     const bool report = !a.json_report.empty();
     std::string main_doc;
-    if (int rc = run(a, report ? &main_doc : nullptr); rc != 0) return rc;
+    const int first_rc = run(a, report ? &main_doc : nullptr);
+    if (first_rc != 0 && first_rc != 130) return first_rc;
+    bool cancelled = first_rc == 130;
     if (!a.then_prompts.empty()) {
       std::string followups;
-      for (std::size_t i = 0; i < a.then_prompts.size(); ++i) {
+      for (std::size_t i = 0; i < a.then_prompts.size() && !cancelled; ++i) {
         Args b = a;
         b.prompt = a.then_prompts[i];
         b.have_prompt = true;
@@ -863,8 +878,10 @@ int run_main(const std::vector<std::string>& argv) {
         b.then_prompts.clear();
         b.json_report.clear();
         std::string fr;
-        if (int rc = run(b, report ? &fr : nullptr); rc != 0) return rc;
-        if (report) followups += (followups.empty() ? "" : ",\n") + fr + "\n}";  // fr already opens with "{"
+        const int rc = run(b, report ? &fr : nullptr);
+        if (rc != 0 && rc != 130) return rc;
+        if (rc == 130) cancelled = true;
+        if (report && rc != 130) followups += (followups.empty() ? "" : ",\n") + fr + "\n}";  // fr opens with "{"
       }
       if (report) main_doc += ",\n \"followups\": [" + followups + "]";
     }
@@ -873,8 +890,7 @@ int run_main(const std::vector<std::string>& argv) {
       if (!out) throw std::runtime_error("cannot write " + util::path_utf8(a.json_report));
       out << main_doc << "\n}\n";
     }
-    std::signal(SIGINT, SIG_DFL);
-    return 0;
+    return cancelled ? 130 : 0;
   } catch (const std::invalid_argument& e) {
     std::fprintf(stderr, "moss-infer-hip: %s\n", e.what());
     return 2;

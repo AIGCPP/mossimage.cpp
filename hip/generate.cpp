@@ -295,6 +295,11 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     encoder.reset();
     device.synchronize();
   }
+  if (r.cancelled && r.cancelled()) {
+    out.cancelled = true;
+    out.total_s = now_s() - t_start;
+    return out;
+  }
 
   // DiT: resident, the text refiner once per prompt, then the steps.
   {
@@ -335,6 +340,11 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     const std::vector<Dit::Row> cond_rows = {rows[0]};  // CFG truncation drops the uncond row in later steps
     out.dit_load_s = now_s() - t0;
     sample_peak();
+    if (r.cancelled && r.cancelled()) {
+      out.cancelled = true;
+      out.total_s = now_s() - t_start;
+      return out;
+    }
 
     t0 = now_s();
     std::vector<float> latents = r.noise;
@@ -365,7 +375,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   device.synchronize();
 
   // VAE decode, after handing the final latents to the caller (a failed decode keeps them).
-  if (r.on_latents) r.on_latents(out.latents);
+  if (r.on_latents && !out.cancelled) r.on_latents(out.latents);
   if (r.decode && !out.cancelled) {
     const double t0 = now_s();
     report("vae", 0, 1);

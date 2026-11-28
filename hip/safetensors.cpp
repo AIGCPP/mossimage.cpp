@@ -331,7 +331,8 @@ File::File(const std::filesystem::path& file) : path_(utf8(file)) {
   const std::string& path = path_;
 #ifdef _WIN32
   const DWORD open_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
-  direct_ = std::getenv("MI_HIP_DIRECT_IO") != nullptr;
+  const char* direct_env = std::getenv("MI_HIP_DIRECT_IO");
+  direct_ = direct_env != nullptr && *direct_env != '\0';
   handle_ = ::CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                           OPEN_EXISTING, open_flags | (direct_ ? FILE_FLAG_NO_BUFFERING : 0U), nullptr);
   if (handle_ == INVALID_HANDLE_VALUE && direct_) {  // a filesystem that refuses unbuffered I/O still works buffered
