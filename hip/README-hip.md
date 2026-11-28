@@ -67,6 +67,11 @@ table is mapped read-only instead of one syscall per token. On Windows, set
 and a filesystem that refuses unbuffered I/O silently falls back to buffered
 reads. A final partial sector is always read through the buffered handle.
 
+When `--vram-budget` leaves some DiT blocks out of device memory, INT8 ConvRot blocks are no longer pinned in full:
+their tensors are read from the safetensors file into a 4 x 16 MiB pinned ring and copied into a device slot on the
+copy stream while the previous block computes. That changes the pinned host footprint from ~4.6 GiB to 64 MiB (and
+cuts load time accordingly) and leaves the result bit-identical; bf16 blocks still use full pinned copies.
+
 ### Optional accelerators
 
 Both switches are off by default (bit-identical to the unaccelerated path) and

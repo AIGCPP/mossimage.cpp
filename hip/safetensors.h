@@ -89,6 +89,8 @@ class Index {
   const TensorInfo& at(const std::string& name) const;  // throws if absent
   // Reads a whole tensor into caller memory of exactly its size, or throws.
   void read_into(const std::string& name, void* out, std::uint64_t bytes) const;
+  // A sub-range of one tensor, for streaming a block's tensors into a ring slot in chunks.
+  void read_range(const std::string& name, void* out, std::uint64_t rel, std::uint64_t bytes) const;
 
  private:
   std::vector<std::unique_ptr<File>> files_;

@@ -148,7 +148,8 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   // scratch kept by the Dit (its input and SiTU-GLU buffers, at the longest prompt) and the refined text rows, plus a
   // reserve for the code objects and the runtime; and the device memory of its weights, what the device has free beside
   // that (the automatic budget) or what the VRAM budget leaves beside the VAE's weights and that, the smaller of the two,
-  // less the allocations' rounding. The blocks past it stream from pinned host memory. A budget below
+  // less the allocations' rounding. INT8 blocks past it stream from the file through a pinned ring; bf16 ones from pinned
+  // host copies. A budget below
   // Dit::minimum_weight_bytes() is refused, never raised: the weights then keep within it. Checked from the token counts
   // before the text encoder runs, so a run that cannot be held is refused without it, and again from the encoder's
   // output lengths with the memory free when the DiT loads.
@@ -224,7 +225,10 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     // The DiT's pinned host memory must be there to pin, with 1 GiB to spare for the rest of the process: the streamed
     // blocks, and the block-sized staging buffer the resident ones are uploaded through.
     const int resident = Dit::resident_blocks_for(weights);
-    const std::uint64_t pinned = std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();
+    // INT8 blocks stream from the file through a small pinned ring; bf16 blocks still keep a full pinned copy each.
+    const std::uint64_t pinned =
+        r.int8_dit ? kFileRingBytes + Dit::block_bytes()
+                   : std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();
     constexpr std::uint64_t kHostSpare = std::uint64_t{1} << 30;
     if (const std::uint64_t available = host_available_bytes(); pinned + kHostSpare > available) {
       std::snprintf(msg, sizeof msg,

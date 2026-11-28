@@ -19,8 +19,15 @@
 #include "int8_block.h"
 #include "lora.h"
 #include "runtime.h"
+#include "safetensors.h"
 
 namespace mi::hip {
+
+// File-backed INT8 block streaming: four 16 MiB pinned slots, read from the safetensors file on demand, replace a full
+// pinned copy of every non-resident block (several GiB at a small device budget).
+inline constexpr std::size_t kFileRingSlots = 4;
+inline constexpr std::size_t kFileChunkBytes = 16u << 20;
+inline constexpr std::uint64_t kFileRingBytes = kFileRingSlots * kFileChunkBytes;
 
 inline constexpr int kDiTLayers = 42;
 inline constexpr int kDiTDim = hip_block::kDim;
@@ -107,6 +114,11 @@ class Dit {
     const std::uint16_t *norm1, *norm2, *q_norm, *k_norm, *qkv_w, *qkv_b, *proj_w, *proj_b, *up_gate_w, *up_gate_b,
         *down_w, *down_b;
   };
+  struct BlockRead {
+    std::string name;
+    std::uint64_t rel, bytes;  // byte range of the block's packed layout filled by this tensor
+  };
+  void stream_block_from_file(int layer, int slot, hipStream_t copy_stream);
   DeviceBuffer& scratch(DeviceBuffer& b, std::size_t bytes);
   const DeviceBuffer& forward_impl(const float* host_latents, const DeviceBuffer* dev_latents, std::uint32_t height,
                                    std::uint32_t width, float timestep, const std::vector<Row>& rows);
@@ -125,7 +137,12 @@ class Dit {
   std::uint64_t weight_bytes_ = 0, host_weight_bytes_ = 0;
   int resident_blocks_ = 0;
   std::vector<DeviceBuffer> owned_;     // globals, text blocks, resident blocks
-  std::vector<HostBuffer> host_blocks_;  // per block: its packed weights when streamed, else empty
+  std::vector<HostBuffer> host_blocks_;  // bf16 streamed blocks' packed weights, else empty
+  std::unique_ptr<st::Index> file_index_;  // kept alive for file-backed INT8 block streaming
+  std::vector<std::vector<BlockRead>> block_reads_;  // piece map of each file-backed INT8 block
+  HostBuffer file_ring_[kFileRingSlots];
+  std::unique_ptr<Event> ring_free_[kFileRingSlots];
+  int next_ring_ = 0;
   std::vector<int> slot_of_;            // per block: its device slot when streamed, else -1
   DeviceBuffer slots_[2];
   std::unique_ptr<Event> slot_free_[2], copy_done_[2];

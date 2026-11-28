@@ -664,4 +664,9 @@ void Index::read_into(const std::string& name, void* out, std::uint64_t bytes) c
   tensors_.at(name).first->read(t, out);
 }
 
+void Index::read_range(const std::string& name, void* out, std::uint64_t rel, std::uint64_t bytes) const {
+  const auto it = tensors_.at(name);
+  it.first->read(*it.second, out, rel, bytes);
+}
+
 }  // namespace mi::hip::st

@@ -168,7 +168,8 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
     : device_(device), options_(options) {
   if (std::getenv("MI_HIP_OP_TIME") != nullptr) options_.time_ops = true;  // perf diagnostics, off by default
   device_.make_current();
-  const st::Index index(transformer_dir);
+  file_index_ = std::make_unique<st::Index>(transformer_dir);
+  const st::Index& index = *file_index_;
   const auto check_tensor = [&](const std::string& name, const std::vector<std::int64_t>& shape) {
     const st::TensorInfo& t = index.at(name);
     if (t.dtype != "BF16") fail(name + " is " + t.dtype + ", expected BF16");
@@ -310,6 +311,7 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
   std::vector<bf16> row_major;
   is_int8_.assign(kDiTLayers, false);
   int8_blocks_.resize(kDiTLayers);
+  block_reads_.resize(kDiTLayers);
   // INT8 blocks use the same resident/streaming split as bf16 blocks. An INT8 block is about half the size of a packed
   // bf16 one, so a budget sized from bf16 blocks is conservative; the slots take the larger of the two layouts so a
   // mixed model can stream either kind.
@@ -341,27 +343,34 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
       i8_check(p + "proj.ffn_up_gate.weight_scale", {2 * f, 1}, "F32");
       i8_check(p + "proj.ffn_down.weight", {d, f}, "I8");
       i8_check(p + "proj.ffn_down.weight_scale", {d, 1}, "F32");
-      HostBuffer streamed(i8_block_bytes);
-      char* dst = static_cast<char*>(streamed.data());
-      index.read_into(p + "norm1.weight", dst + 0, d * kBf16);
-      index.read_into(p + "norm2.weight", dst + d * kBf16, d * kBf16);
-      index.read_into(p + "q_norm.weight", dst + 2 * d * kBf16, kHead * kBf16);
-      index.read_into(p + "k_norm.weight", dst + 2 * d * kBf16 + kHead * kBf16, kHead * kBf16);
+      // Record the piece map once. Resident blocks materialize it into a staging buffer now; streamed blocks keep only
+      // the map and read their tensors into a 16 MiB pinned ring on demand, instead of pinning ~109 MiB per block.
+      std::vector<BlockRead> reads;
+      const auto add = [&](const std::string& name, std::size_t rel, std::uint64_t bytes) {
+        reads.push_back({name, rel, bytes});
+      };
+      add(p + "norm1.weight", 0, d * kBf16);
+      add(p + "norm2.weight", d * kBf16, d * kBf16);
+      add(p + "q_norm.weight", 2 * d * kBf16, kHead * kBf16);
+      add(p + "k_norm.weight", 2 * d * kBf16 + kHead * kBf16, kHead * kBf16);
       for (std::size_t i = 0; i < qkv.size(); ++i) {
-        index.read_into(qkv[i], dst + kInt8.qkv_q + static_cast<std::size_t>(i * qrows * d),
-                        static_cast<std::size_t>(qrows * d));
-        index.read_into(qkv[i] + "_scale", dst + kInt8.qkv_scale + static_cast<std::size_t>(i * qrows * 4),
-                        static_cast<std::size_t>(qrows * 4));
+        add(qkv[i], kInt8.qkv_q + static_cast<std::size_t>(i * qrows * d), static_cast<std::uint64_t>(qrows * d));
+        add(qkv[i] + "_scale", kInt8.qkv_scale + static_cast<std::size_t>(i * qrows * 4),
+            static_cast<std::uint64_t>(qrows * 4));
       }
-      index.read_into(p + "proj.o.weight", dst + kInt8.o_q, d * d);
-      index.read_into(p + "proj.o.weight_scale", dst + kInt8.o_scale, d * 4);
-      index.read_into(p + "proj.ffn_up_gate.weight", dst + kInt8.up_q, 2 * f * d);
-      index.read_into(p + "proj.ffn_up_gate.weight_scale", dst + kInt8.up_scale, 2 * f * 4);
-      index.read_into(p + "proj.ffn_down.weight", dst + kInt8.down_q, d * f);
-      index.read_into(p + "proj.ffn_down.weight_scale", dst + kInt8.down_scale, d * 4);
+      add(p + "proj.o.weight", kInt8.o_q, static_cast<std::uint64_t>(d) * d);
+      add(p + "proj.o.weight_scale", kInt8.o_scale, static_cast<std::uint64_t>(d) * 4);
+      add(p + "proj.ffn_up_gate.weight", kInt8.up_q, static_cast<std::uint64_t>(2) * f * d);
+      add(p + "proj.ffn_up_gate.weight_scale", kInt8.up_scale, static_cast<std::uint64_t>(2) * f * 4);
+      add(p + "proj.ffn_down.weight", kInt8.down_q, static_cast<std::uint64_t>(d) * f);
+      add(p + "proj.ffn_down.weight_scale", kInt8.down_scale, static_cast<std::uint64_t>(d) * 4);
       if (l < resident) {
+        HostBuffer staged(i8_block_bytes);
+        char* dst = static_cast<char*>(staged.data());
+        std::memset(dst, 0, i8_block_bytes);
+        for (const BlockRead& r : reads) index.read_range(r.name, dst + r.rel, 0, r.bytes);
         owned_.emplace_back(i8_block_bytes);
-        owned_.back().upload(streamed.data(), i8_block_bytes);
+        owned_.back().upload(staged.data(), i8_block_bytes);
         weight_bytes_ += i8_block_bytes;
         int8_blocks_[l] = int8_weights_at(reinterpret_cast<const char*>(at(owned_.back(), 0)));
         slot_of_.push_back(-1);
@@ -374,12 +383,19 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
           copy_done_[s] = std::make_unique<Event>();
           weight_bytes_ += slot_bytes;
         }
-        host_weight_bytes_ += i8_block_bytes;
+        if (file_ring_[0].bytes() == 0) {
+          for (std::size_t i = 0; i < kFileRingSlots; ++i) {
+            file_ring_[i] = HostBuffer(kFileChunkBytes);
+            ring_free_[i] = std::make_unique<Event>();
+          }
+        }
+        block_reads_[l] = std::move(reads);
+        host_weight_bytes_ = std::max(host_weight_bytes_, std::uint64_t{kFileRingBytes});
         slot_of_.push_back(s);
       }
       // Keep blocks_ aligned with the layer index: a model with mixed INT8/bf16 blocks indexes this vector by l.
       blocks_.push_back(hip_block::BlockWeights{});
-      if (l >= resident) host_blocks_.push_back(std::move(streamed));
+      host_blocks_.emplace_back();  // INT8 blocks never use a full pinned copy
       continue;
     }
     const std::vector<std::string> names = block_names(l);
@@ -477,6 +493,25 @@ std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t rows, st
   }
   if (lora) bytes += tokens * (2 * kFfn) * kBf16;
   return bytes;
+}
+
+void Dit::stream_block_from_file(int l, int slot, hipStream_t cs) {
+  const std::vector<BlockRead>& reads = block_reads_[static_cast<std::size_t>(l)];
+  char* dst = static_cast<char*>(slots_[slot].data());
+  for (std::size_t off = 0; off < kInt8.bytes; off += kFileChunkBytes) {
+    const std::size_t n = std::min(kFileChunkBytes, kInt8.bytes - off);
+    const int r = next_ring_++ % static_cast<int>(kFileRingSlots);
+    // The host must not overwrite a pinned slot while its copy is still in flight; event waits only this slot.
+    ring_free_[r]->synchronize();
+    char* ring = static_cast<char*>(file_ring_[r].data());
+    std::memset(ring, 0, n);  // gaps in the packed layout stay zero, as in the constructor's staging buffer
+    for (const BlockRead& rd : reads) {
+      const std::uint64_t a = std::max<std::uint64_t>(rd.rel, off), b = std::min<std::uint64_t>(rd.rel + rd.bytes, off + n);
+      if (a < b) file_index_->read_range(rd.name, ring + (a - off), a - rd.rel, b - a);
+    }
+    copy_async(dst + off, ring, n, cs);
+    ring_free_[r]->record(cs);
+  }
 }
 
 DeviceBuffer& Dit::scratch(DeviceBuffer& b, std::size_t bytes) {
@@ -750,8 +785,12 @@ const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuf
       // The copy waits until the slot's previous block has run; this block's ops wait for the copy. The host queues
       // everything ahead, so the next streamed block's copy (the other slot) runs while this block computes.
       slot_free_[s]->wait(copy_stream_.get());
-      const HostBuffer& src = host_blocks_[static_cast<std::size_t>(l)];
-      copy_async(slots_[s].data(), src.data(), src.bytes(), copy_stream_.get());
+      if (is_int8_[static_cast<std::size_t>(l)] && !block_reads_[static_cast<std::size_t>(l)].empty()) {
+        stream_block_from_file(l, s, copy_stream_.get());
+      } else {
+        const HostBuffer& src = host_blocks_[static_cast<std::size_t>(l)];
+        copy_async(slots_[s].data(), src.data(), src.bytes(), copy_stream_.get());
+      }
       copy_done_[s]->record(copy_stream_.get());
       copy_done_[s]->wait(st);
       if (is_int8_[static_cast<std::size_t>(l)])

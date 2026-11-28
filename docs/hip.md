@@ -79,8 +79,9 @@ the DiT loads. The VAE's weights (0.1 GiB) load first and stay; its decode needs
 
 The DiT keeps as many of its 42 blocks on the device as fit beside the run's activations and a 0.5 GiB reserve: by
 default in the device's free memory, with `--vram-budget` within that budget less the VAE's weights. The other blocks
-stay in pinned host memory (about 0.21 GiB each, 8.8 GiB for all 42) and are copied into one of two device slots while
-the block before them runs, every step. The DiT's embedders, modulations and text refiner and the two slots stay on the
+are copied into one of two device slots while the block before them runs, every step. INT8 ConvRot blocks are read
+from the safetensors file into a 4 x 16 MiB pinned ring on demand instead of being pinned in full (64 MiB total rather
+than ~4.6 GiB, and a much faster load); bf16 blocks still keep a full pinned copy each (~0.21 GiB per block). The DiT's embedders, modulations and text refiner and the two slots stay on the
 device whatever the budget, about 1.03 GiB. A streamed run gives the resident run's result bit for bit (on the RX 9060
 XT: whole runs at 512x512 with 5 blocks resident and at 1024x1024 with 2 and 17). With `--vram-budget` the VAE's decode must also fit
 in the budget.
