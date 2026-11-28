@@ -18,6 +18,8 @@
 
 namespace mi::hip {
 
+enum class MemoryMode { kMaxSpeed, kBalanced, kMinMemory };
+
 struct GenerateRequest {
   std::filesystem::path model_dir;  // MOSS-Image directory: tokenizer/ and the configs
   // Optional single-file overrides; empty: the corresponding directory under model_dir.
@@ -40,6 +42,9 @@ struct GenerateRequest {
   // activations and a reserve for the code objects and the runtime. The DiT's blocks past what it leaves stream from
   // pinned host memory every step. 0: the automatic budget, what the device has free.
   std::uint64_t vram_budget = 0;
+  // min_memory forces zero resident blocks (file-backed streaming) and a minimum-memory tiled VAE; the other modes
+  // keep as many blocks resident as the budget allows. An explicit --vram-budget remains a hard cap in every mode.
+  MemoryMode memory_mode = MemoryMode::kMaxSpeed;
   // Whether the DiT's blocks use the INT8 ConvRot path. The planner adds its activation scratch only then; a bf16
   // ("reference") DiT does not allocate those buffers.
   bool int8_dit = true;
@@ -57,7 +62,7 @@ struct GenerateResult {
   std::vector<float> latents;     // the final latents, f32 [128, height / 16, width / 16]
   double text_encoder_s = 0, text_encoder_load_s = 0, dit_load_s = 0, denoise_s = 0, vae_s = 0;
   // Which VAE path actually ran, including the reason when tiling was used instead of a full decode.
-  enum class VaeDecodePath { kNone, kFull, kTiledRequested, kTiledBudget, kTiledFallback };
+  enum class VaeDecodePath { kNone, kFull, kTiledRequested, kTiledBudget, kTiledMinMemory, kTiledFallback };
   VaeDecodePath vae_decode_path = VaeDecodePath::kNone;
   std::string vae_decode_note;  // the original full-decode error, when that decode failed and tiling was retried
   int dit_resident_blocks = 0;  // of 42; the rest streamed from host memory every step

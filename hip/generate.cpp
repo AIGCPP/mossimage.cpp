@@ -107,7 +107,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   // The VAE first (about 0.1 GiB of weights, kept through the run). A full decode that fails is retried in tiles
   // after the text encoder and DiT have been freed.
   std::optional<VaeDecoder> vae;
-  bool force_tiled = false;
+  bool force_tiled = r.memory_mode == MemoryMode::kMinMemory;
   if (r.decode) {
     vae.emplace(device, component(r.vae_file, "vae/diffusion_pytorch_model.safetensors"));
     vae->set_profile(std::getenv("MI_HIP_VAE_PROFILE") != nullptr);
@@ -213,7 +213,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       }
       room = std::min(room, budget_limit - vae_bytes - need);
     }
-    const std::uint64_t weights = room > kWeightRounding ? room - kWeightRounding : 0;
+    std::uint64_t weights = room > kWeightRounding ? room - kWeightRounding : 0;
     if (weights < Dit::minimum_weight_bytes()) {
       std::snprintf(msg, sizeof msg,
                     "%s leaves %.2f GiB of device memory for the DiT's weights beside the %.2f GiB it needs at %ux%u (%s "
@@ -223,6 +223,8 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
                     gib(Dit::minimum_weight_bytes()));
       throw std::runtime_error(msg);
     }
+    // min_memory deliberately gives the DiT only its globals and two block slots: every block streams from the file.
+    if (r.memory_mode == MemoryMode::kMinMemory) weights = Dit::minimum_weight_bytes();
     // The DiT's pinned host memory must be there to pin, with 1 GiB to spare for the rest of the process: the streamed
     // blocks, and the block-sized staging buffer the resident ones are uploaded through.
     const int resident = Dit::resident_blocks_for(weights);
@@ -363,17 +365,22 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       const std::uint64_t workspace_budget =
           budget_limit != 0 && budget_limit > vae->weight_bytes() ? budget_limit - vae->weight_bytes()
                                                                   : device.free_memory();
-      const VaeTilePlan plan = explicit_tile
-                                   ? VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px())
-                                   : VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, workspace_budget);
+      const VaeTilePlan plan = [&] {
+        if (explicit_tile) return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px());
+        if (r.memory_mode == MemoryMode::kMinMemory)
+          return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, 8);
+        return VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, workspace_budget);
+      }();
       std::fprintf(stderr, "moss-infer-hip: exact band-tiled VAE: %s\n", plan.describe().c_str());
       return vae->decode_tiled_exact(out.latents.data(), lh, lw, out.rgb, plan);
     };
     if (r.vae_tiled || force_tiled) {
       std::fprintf(stderr, "moss-infer-hip: VAE decode: exact band tiling (%s)\n",
-                   r.vae_tiled ? "--vae-tiled" : "explicit VRAM budget");
+                   r.vae_tiled ? "--vae-tiled"
+                               : r.memory_mode == MemoryMode::kMinMemory ? "--mode min_memory" : "explicit VRAM budget");
       out.vae_decode_path = r.vae_tiled ? GenerateResult::VaeDecodePath::kTiledRequested
-                                        : GenerateResult::VaeDecodePath::kTiledBudget;
+                            : r.memory_mode == MemoryMode::kMinMemory ? GenerateResult::VaeDecodePath::kTiledMinMemory
+                                                                      : GenerateResult::VaeDecodePath::kTiledBudget;
       vst = tiled();
     } else {
       std::fprintf(stderr, "moss-infer-hip: VAE decode: full frame\n");

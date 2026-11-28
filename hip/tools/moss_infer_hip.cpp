@@ -70,9 +70,10 @@ constexpr const char* kUsage =
     "    [--device N] [--no-metadata] [--quiet] [-h|--help] [--version] [--list-devices]\n"
     "Text to image with MOSS-Image on an AMD GPU through native HIP. All `moss-infer generate` flags are accepted;\n"
     "the defaults match it (1024x1024, 50 steps, cfg 3, shift 5, seed 42, skip layers 22). At least one of -o /\n"
-    "--latent-out is required; without -o the VAE decode is skipped. Options that need CUDA-only machinery (planner\n"
-    "modes, GGUF cache, direct I/O, image conditioning, LoRA merging) print a clear notice instead of being silently\n"
-    "ignored. --device picks a HIP device (default: the first usable one). Progress goes to stderr one line per event.\n";
+    "--latent-out is required; without -o the VAE decode is skipped. --mode min_memory keeps zero DiT blocks resident\n"
+    "(INT8 blocks stream from the file through a pinned ring) and uses a minimum-memory tiled VAE; balanced and\n"
+    "max_speed keep as many as fit. Options needing CUDA-only machinery (GGUF cache, image conditioning, LoRA merging)\n"
+    "print a clear notice. --device picks a HIP device (default: the first usable one). Progress goes to stderr.\n";
 
 struct Args {
   fs::path model, out_png, out_latent, dit, te, vae, lora, json_report, params;
@@ -249,6 +250,7 @@ std::string vae_decode_label(const hip::GenerateResult& r) {
     case P::kFull: return "full";
     case P::kTiledRequested: return "tiled (--vae-tiled)";
     case P::kTiledBudget: return "tiled (VRAM budget)";
+    case P::kTiledMinMemory: return "tiled (min_memory)";
     case P::kTiledFallback: return "tiled (full decode failed: " + r.vae_decode_note + ")";
     case P::kNone: return "none";
   }
@@ -432,7 +434,7 @@ Args parse(const std::vector<std::string>& argv) {
   const auto note = [](const char* flag) {
     std::fprintf(stderr, "moss-infer-hip: note: %s has no effect on this backend\n", flag);
   };
-  if (a.mode != "max_speed") note("--mode");
+
   if (a.attention != "auto") note("--attention");
   if (a.dit_blocks != "fused") note("--dit-blocks");
   if (!a.cache_dir.empty()) note("--cache-dir");
@@ -490,6 +492,8 @@ Args parse(const std::vector<std::string>& argv) {
   if (!std::isfinite(a.flow_multiplier) || a.flow_multiplier <= 0) usage("--flow-multiplier must be positive and finite.");
   if (a.eta < 0 || a.s_noise < 0) usage("--eta and --s-noise must be nonnegative.");
   if (a.cfg_truncation < 0 || a.cfg_truncation > 1) usage("--cfg-truncation must be between 0 and 1.");
+  if (a.mode != "max_speed" && a.mode != "balanced" && a.mode != "min_memory")
+    usage("--mode takes max_speed, balanced or min_memory.");
   if (a.step_cache != "off" && a.step_cache != "fbcache") usage("--step-cache takes off or fbcache.");
   if (a.step_cache_threshold < 0) usage("--step-cache-threshold must be nonnegative.");
   if (a.step_cache == "off" && a.step_cache_threshold != 0) note("--step-cache-threshold (without --step-cache fbcache)");
@@ -582,6 +586,9 @@ int run(const Args& a) {
   g.timesteps = schedule.timesteps;
   g.cfg = static_cast<float>(a.cfg);
   g.cfg_truncation = static_cast<float>(a.cfg_truncation);
+  g.memory_mode = a.mode == "min_memory" ? mi::hip::MemoryMode::kMinMemory
+                  : a.mode == "balanced" ? mi::hip::MemoryMode::kBalanced
+                                         : mi::hip::MemoryMode::kMaxSpeed;
   if (a.step_cache == "fbcache") g.step_cache_threshold = a.step_cache_threshold > 0 ? static_cast<float>(a.step_cache_threshold) : 0.03f;
   for (const int l : a.skip) g.uncond_skip.set(static_cast<std::size_t>(l));
   g.vram_budget = a.vram_budget;
