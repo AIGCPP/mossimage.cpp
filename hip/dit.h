@@ -106,6 +106,7 @@ class Dit {
   // (hip_block::block_op_name order), then the time the stream waited for streamed blocks' copies, then the rest (time
   // embedding, embedders, head). Empty otherwise.
   const std::vector<double>& last_op_ms() const { return op_ms_; }
+  hipStream_t stream() const { return stream_.get(); }
 
  private:
   struct Globals {

@@ -37,6 +37,7 @@
 #include "hip_block.h"
 #include "npy.h"
 #include "runtime.h"
+#include "sampler.h"
 
 namespace {
 
@@ -56,7 +57,7 @@ constexpr const char* kUsage =
     "    [--params <parameters.json>] [--json-report <report.json>] [--negative <text>] [--size <W>x<H>]\n"
     "    [--width N] [--height N] [--steps N] [--cfg X] [--shift X] [--seed N|-1] [--skip-layers \"22\"]\n"
     "    [--slg-layers \"\"] [--slg-scale X] [--slg-start X] [--slg-stop X] [--max-seq N]\n"
-    "    [--sampler euler]  (the other samplers are CUDA-only)\n"
+    "    [--sampler euler|ab2|euler_ancestral|heun|dpmpp_2m|dpmpp_2m_sde|er_sde|res_multistep]\n"
     "    [--scheduler moss|simple|normal|karras|exponential|beta|sgm_uniform] [--flow-multiplier X]\n"
     "    [--noise-layout official|batch_stream] [--noise-source philox|philox_device|brownian_tree]\n"
     "    [--eta X] [--s-noise X] [--dit <file>] [--te <file>] [--vae <file>]\n"
@@ -367,8 +368,11 @@ void apply_flag(Args& a, const std::string& f, const std::string& v) {
     else if (f == "--vram-reserve") a.vram_reserve = int32(f, v);
     else if (f == "--host-ram-budget") a.host_ram_budget = number(f, v);
     else if (f == "--sampler") {
-      if (!valid_sampler(v)) usage("--sampler takes euler, ab2, euler_ancestral, heun, dpmpp_2m, dpmpp_2m_sde, er_sde, res_multistep or dataspace");
-      if (v != "euler") usage("--sampler: this backend implements only euler");
+      try {
+        hip::sampler::parse(v);
+      } catch (const std::exception&) {
+        usage("--sampler takes euler, ab2, euler_ancestral, heun, dpmpp_2m, dpmpp_2m_sde, er_sde or res_multistep");
+      }
       a.sampler = v;
     }
     else if (f == "--scheduler") {
@@ -479,8 +483,9 @@ Args parse(const std::vector<std::string>& argv) {
   if (!a.dataspace.empty()) note("--dataspace");
   if (!a.preview.empty()) note("--preview");
   if (a.noise_source != "philox") note("--noise-source");
-  if (a.eta != 0) note("--eta");
-  if (a.s_noise != 1) note("--s-noise");
+  const bool stochastic = a.sampler == "euler_ancestral" || a.sampler == "dpmpp_2m_sde" || a.sampler == "er_sde";
+  if (!stochastic && a.eta != 0) note("--eta");
+  if (!stochastic && a.s_noise != 1) note("--s-noise");
   if (a.slg_scale != 0 || !a.slg.empty()) note("--slg-*");
   if (a.list) return a;
   if (a.model.empty() || !a.have_prompt) usage("--model and --prompt are required");
@@ -575,11 +580,6 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   if (a.verbose && !a.quiet)
     std::fprintf(stderr, "hip: device %d, %s (%s); kernels: %s, %s\n", device.info().index, device.info().name.c_str(),
                  device.info().arch.c_str(), hip::build_target(), hip_block::leaf_name());
-  if (a.sampler != "euler") {
-    throw std::runtime_error("moss-infer-hip: --sampler " + a.sampler +
-                             " is not implemented by this backend; only euler is available");
-  }
-
   for (const fs::path* p : {&a.dit, &a.te, &a.vae, &a.lora}) {
     if (!p->empty() && !fs::is_regular_file(*p)) {
       throw std::runtime_error("moss-infer-hip: file not found: " + util::path_utf8(*p));
@@ -630,6 +630,10 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   g.sigmas = schedule.sigmas;
   g.timesteps = schedule.timesteps;
   g.cfg = static_cast<float>(a.cfg);
+  g.sampler = a.sampler;
+  g.eta = static_cast<float>(a.eta);
+  g.s_noise = static_cast<float>(a.s_noise);
+  g.seed = seed < 0 ? static_cast<std::uint64_t>(std::random_device{}()) : static_cast<std::uint64_t>(seed);
   g.cfg_truncation = static_cast<float>(a.cfg_truncation);
   g.memory_mode = a.mode == "min_memory" ? mi::hip::MemoryMode::kMinMemory
                   : a.mode == "balanced" ? mi::hip::MemoryMode::kBalanced

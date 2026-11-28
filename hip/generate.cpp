@@ -10,6 +10,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #ifdef _WIN32
 #define NOMINMAX
@@ -17,6 +18,7 @@
 #endif
 
 #include "lora.h"
+#include "sampler.h"
 #include "safetensors.h"
 #include "text_encoder.h"
 #include "vae.h"
@@ -349,21 +351,141 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     t0 = now_s();
     std::vector<float> latents = r.noise;
     const int steps = static_cast<int>(r.timesteps.size());
-    DeviceBuffer lat_dev(latents.size() * sizeof(float));
-    lat_dev.upload(latents.data(), latents.size() * sizeof(float));
+    const std::size_t n = latents.size();
+    const hipStream_t st = dit.stream();
+    const sampler::Kind sk = sampler::parse(r.sampler);
+    const bool denoised = sampler::uses_denoised(sk);
+    const int per = sampler::coefficients_per_step(sk);
+    const std::vector<float> coef = sampler::coefficients(sk, r.sigmas, r.eta, st);
+    const auto bytes = n * sizeof(float);
+    DeviceBuffer lat_dev(bytes), pred_dev(bytes), old_dev(bytes), vc_dev(bytes), vu_dev(bytes), den2_dev(bytes),
+                  tmp1(bytes), tmp2(bytes), noise_dev(bytes), dd_dev(bytes), olddd_dev(bytes);
+    lat_dev.upload(latents.data(), bytes);
+    float* cur = pred_dev.as<float>();
+    float* prev = old_dev.as<float>();
+    float* dd = dd_dev.as<float>();
+    float* old_dd = olddd_dev.as<float>();
+    std::mt19937_64 rng(r.seed);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    const auto draw_noise = [&] {
+      std::vector<float> host(n);
+      for (float& v : host) v = normal(rng);
+      noise_dev.upload(host.data(), bytes);
+    };
+    // The DiT head emits bf16 velocities; convert and combine them into the sampler's prediction buffer.
+    const auto combine = [&](const DeviceBuffer& head, bool guided, float sigma, float* out,
+                             const float* model_input = nullptr) {
+      const float* xi = model_input != nullptr ? model_input : lat_dev.as<float>();
+      const auto* bits = reinterpret_cast<const std::uint16_t*>(head.data());
+      sampler::bf16_to_float(bits, vc_dev.as<float>(), n, kDiTLatentChannels, static_cast<int>(hw), st);
+      if (denoised) {
+        if (guided && cfg) {
+          sampler::bf16_to_float(bits + n, vu_dev.as<float>(), n, kDiTLatentChannels, static_cast<int>(hw), st);
+          sampler::cfg_denoised(xi, vc_dev.as<float>(), vu_dev.as<float>(), sigma, r.cfg, out, n, st);
+        } else {
+          sampler::velocity_to_denoised(xi, vc_dev.as<float>(), sigma, out, n, st);
+        }
+      } else {
+        const bool two_rows = guided && cfg;
+        sampler::bf16_velocity(bits, two_rows ? bits + n : bits, two_rows ? r.cfg : 0.0f, out, n, kDiTLatentChannels,
+                               static_cast<int>(hw), st);
+      }
+    };
     report("denoise", 0, steps);
+    double h_prev = 0;
     for (int s = 0; s < steps; ++s) {
       if (r.cancelled && r.cancelled()) {
         out.cancelled = true;
         break;
       }
       const auto si = static_cast<std::size_t>(s);
-      // The latents and the prediction stay on the device; CFG and Euler run on the DiT's stream right after its head.
-      // h is sigma_next - sigma rounded once from double, as in the engine's sampler.
+      const float sigma = r.sigmas[si], sigma_next = r.sigmas[si + 1];
       const bool guided = cfg && static_cast<double>(s) / steps < r.cfg_truncation;
-      const DeviceBuffer& pred = dit.forward(lat_dev, lh, lw, r.timesteps[si], guided ? rows : cond_rows);
-      const float h = static_cast<float>(static_cast<double>(r.sigmas[si + 1]) - static_cast<double>(r.sigmas[si]));
-      dit.apply_sampler(lat_dev, pred, lh, lw, r.cfg, h, guided);
+      const DeviceBuffer& head = dit.forward(lat_dev, lh, lw, r.timesteps[si], guided ? rows : cond_rows);
+      if (sk == sampler::Kind::kEuler) {
+        // Keep the original, bit-checked Euler path; the generic sampler path below is for the other algorithms.
+        const float h0 = static_cast<float>(static_cast<double>(sigma_next) - static_cast<double>(sigma));
+        dit.apply_sampler(lat_dev, head, lh, lw, r.cfg, h0, guided);
+        out.steps_run = s + 1;
+        report("denoise", s + 1, steps);
+        continue;
+      }
+      combine(head, guided, sigma, cur);
+      const float* c = coef.empty() ? nullptr : coef.data() + si * per;
+      const float h = static_cast<float>(static_cast<double>(sigma_next) - static_cast<double>(sigma));
+      switch (sk) {
+        case sampler::Kind::kEuler:
+          sampler::velocity_euler(lat_dev.as<float>(), cur, h, n, st);
+          break;
+        case sampler::Kind::kAb2: {
+          const double hd = static_cast<double>(sigma_next) - static_cast<double>(sigma);
+          if (s == 0) sampler::velocity_euler(lat_dev.as<float>(), cur, static_cast<float>(hd), n, st);
+          else {
+            const float ratio = static_cast<float>(hd / (2.0 * h_prev));
+            sampler::ab2(lat_dev.as<float>(), cur, prev, static_cast<float>(hd), 1.0f + ratio, ratio, n, st);
+          }
+          h_prev = hd;
+          std::swap(cur, prev);
+          break;
+        }
+          std::swap(cur, prev);
+          break;
+        case sampler::Kind::kEulerAncestral:
+          if (c[0] != 0.0f) {
+            sampler::copy_float(cur, lat_dev.as<float>(), n, st);
+          } else {
+            if (r.eta > 0) draw_noise();
+            sampler::ancestral(lat_dev.as<float>(), cur, r.eta > 0 ? noise_dev.as<float>() : nullptr, c[1], c[2], c[3],
+                               c[4], r.s_noise, n, st);
+          }
+          break;
+        case sampler::Kind::kHeun:
+          if (sigma_next == 0.0f) {
+            sampler::euler_denoised(lat_dev.as<float>(), cur, c[0], c[2], n, st);
+          } else {
+            sampler::heun_predict(lat_dev.as<float>(), cur, c[0], c[2], tmp1.as<float>(), tmp2.as<float>(), n, st);
+            const DeviceBuffer& head2 = dit.forward(tmp2, lh, lw, sigma_next * 1000.0f, rows);
+            combine(head2, guided, sigma_next, den2_dev.as<float>(), tmp2.as<float>());
+            sampler::heun_correct(lat_dev.as<float>(), tmp1.as<float>(), tmp2.as<float>(), den2_dev.as<float>(), c[1],
+                                  c[2], n, st);
+          }
+          break;
+        case sampler::Kind::kDpmpp2m:
+          sampler::dpm2m(lat_dev.as<float>(), cur, (s == 0 || sigma_next == 0.0f) ? nullptr : prev, c[0], c[1], c[2],
+                         c[3], n, st);
+          std::swap(cur, prev);
+          break;
+        case sampler::Kind::kDpmpp2mSde:
+          if (c[0] != 0.0f) {
+            sampler::copy_float(cur, lat_dev.as<float>(), n, st);
+          } else {
+            const bool add_noise = r.eta > 0 && r.s_noise > 0;
+            if (add_noise) draw_noise();
+            sampler::dpm2m_sde(lat_dev.as<float>(), cur, s > 0 ? prev : nullptr,
+                               add_noise ? noise_dev.as<float>() : nullptr, c[1], c[2], c[3], c[5], c[4], r.s_noise, n,
+                               st);
+          }
+          std::swap(cur, prev);
+          break;
+        case sampler::Kind::kErSde:
+          if (c[0] != 0.0f) {
+            sampler::copy_float(cur, lat_dev.as<float>(), n, st);
+          } else {
+            const int stage = std::min(3, s + 1);
+            const bool add_noise = r.s_noise > 0;
+            if (add_noise) draw_noise();
+            sampler::er_sde(lat_dev.as<float>(), cur, prev, dd, old_dd, add_noise ? noise_dev.as<float>() : nullptr,
+                            stage, c[1], c[2], c[3], c[4], c[5], c[6], c[8], r.s_noise, c[7], n, st);
+            if (stage >= 2) std::swap(dd, old_dd);
+          }
+          std::swap(cur, prev);
+          break;
+        case sampler::Kind::kResMultistep:
+          if (s == 0 || sigma_next == 0.0f) sampler::euler_denoised(lat_dev.as<float>(), cur, c[0], c[1], n, st);
+          else sampler::res_multistep(lat_dev.as<float>(), cur, prev, c[2], c[3], c[4], c[5], n, st);
+          std::swap(cur, prev);
+          break;
+      }
       out.steps_run = s + 1;
       report("denoise", s + 1, steps);
     }

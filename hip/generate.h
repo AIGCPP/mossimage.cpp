@@ -33,6 +33,9 @@ struct GenerateRequest {
   std::vector<float> sigmas;             // steps + 1
   std::vector<float> timesteps;          // steps
   float cfg = 3.0f;
+  std::string sampler = "euler";  // euler, ab2, euler_ancestral, heun, dpmpp_2m, dpmpp_2m_sde, er_sde, res_multistep
+  float eta = 0.0f, s_noise = 1.0f;
+  std::uint64_t seed = 42;        // used only by the stochastic samplers' noise draws
   // Opt-in (1 = off): run the uncond row only for the first fraction of the steps, as the engine's CFG truncation.
   float cfg_truncation = 1.0f;
   // Opt-in First-Block Cache threshold; 0 disables it.
