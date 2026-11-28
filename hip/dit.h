@@ -74,7 +74,7 @@ class Dit {
   static int resident_blocks_for(std::uint64_t device_budget);
   // Device memory of forward()'s activations over `tokens` joint tokens of `rows` rows on an h x w = hw latent grid.
   static std::uint64_t activation_bytes(std::uint64_t tokens, std::uint64_t rows, std::uint64_t hw,
-                                        bool int8 = false, bool lora = false);
+                                        bool int8 = false, bool lora = false, int lora_rank = 0);
   // Whether any block was loaded as INT8: the caller must plan scratch from this, not from the requested tier.
   bool uses_int8() const {
     for (bool v : is_int8_)

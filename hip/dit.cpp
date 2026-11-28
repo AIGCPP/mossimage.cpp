@@ -471,7 +471,8 @@ Dit::~Dit() {
   }
 }
 
-std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t rows, std::uint64_t hw, bool int8, bool lora) {
+std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t rows, std::uint64_t hw, bool int8, bool lora,
+                                    int lora_rank) {
   // x, y, attn [T, 3072]; qkv [T, 9216]; ffn [T, 8192]; rope [T, 128]; the packed GEMM input [T rounded up to 96, 8192]
   // and the packed attention input [T + 32 rows, 9216]; the video tokens [hw, 128] and each row's projection; the time
   // and modulation vectors.
@@ -495,7 +496,9 @@ std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t rows, st
     // same across the dual-architecture binary.
     bytes += padded * h * 2u;
   }
-  if (lora) bytes += tokens * (2 * kFfn) * kBf16;
+  // The LoRA delta scratch is [tokens, max_n = 2 kFfn] plus [tokens, max_rank]; several stacked adapters make
+  // max_rank larger than a single file's, so charge both dimensions (the same buffers forward() allocates).
+  if (lora) bytes += tokens * (2 * kFfn + static_cast<std::uint64_t>(lora_rank)) * kBf16;
   return bytes;
 }
 

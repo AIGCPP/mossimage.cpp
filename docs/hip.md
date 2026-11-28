@@ -5,11 +5,14 @@
 On a supported NVIDIA GPU, use `moss-infer`; on a GPU this program does not support, `moss-infer-vulkan`
 ([vulkan.md](vulkan.md)).
 
-It runs txt2img with the official Base and SFT bf16 files, the official euler sampler and schedule and classifier-free
-guidance with the uncond skip layers. The tier is `reference`. Everything else is refused with a message that names
-the option: other samplers and schedulers, LoRAs, img2img and inpainting, hires fix, control adapters, references,
-the lossy accelerators, quantized or GGUF files, and the CUDA engine's other memory options. The tokenizer, the seed's
-initial noise and the schedule are the engine's own, so a seed gives the same inputs as on CUDA.
+It runs txt2img with the official Base and SFT bf16 files or a single-file INT8 ConvRot DiT, the engine's schedulers,
+classifier-free guidance with the uncond skip layers, and the euler sampler (bit-checked) plus `ab2`,
+`euler_ancestral`, `heun`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde` and `res_multistep`. The tier is `reference` (bf16) or
+`high` (the file's own INT8 or bf16 GEMMs). It also runs multiple LoRA files, `--preview` latent previews, lossy
+CFG truncation and First-Block Cache, and the `--mode` memory settings. Image conditioning (img2img, inpainting,
+hires), control adapters, references, GGUF and the CUDA engine's data-space path are accepted with a no-effect notice
+because their kernels or assets are not in this backend. The tokenizer, the seed's initial noise and the schedule are
+the engine's own, so a seed gives the same inputs as on CUDA.
 
 ```sh
 moss-infer-hip --model MOSS-Image/base --prompt "a red apple on a wooden table" --size 1024x1024 -o apple.png
@@ -50,18 +53,23 @@ The flags are those of `moss-infer generate` that the backend runs, with the sam
 | `--size WxH`, `--width N`, `--height N` | multiples of 16, at most 4096 a side and 4.2 megapixels (default 1024x1024) |
 | `--steps N`, `--cfg X`, `--shift X`, `--seed N` | default 50, 3, 5, 42; `--seed -1` picks a random seed (below) |
 | `--skip-layers "22"`, `--max-seq N` | the uncond row's skipped blocks, the text tokens per prompt (default 4096) |
-| `--tier reference` | accepted; the other tiers are refused |
+| `--tier reference\|high` | bf16 GEMMs and exact attention, or the loaded file's GEMMs with 8-bit attention (`turbo` is not a HIP tier) |
+| `--sampler NAME` | `euler`, `ab2`, `euler_ancestral`, `heun`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde`, `res_multistep` (`--eta`, `--s-noise` for the stochastic ones) |
+| `--lora FILE [--lora-scale S]` | repeatable; adapters on the same site are summed in one side branch |
+| `--preview FILE [--preview-every N]` | rewrite a linear latent-preview PNG every N steps, without a VAE decode |
+| `--mode max_speed\|balanced\|min_memory` | resident DiT blocks; `min_memory` streams them all from the file and tiles the VAE |
+| `--cfg-truncation X`, `--step-cache off\|fbcache` | opt-in lossy accelerators (off by default) |
 | `--vram-budget GiB` | caps the device memory of the VAE and the DiT ([Memory](#memory)) |
 | `--device N` | a HIP device (default: the first one the program supports) |
 | `--no-metadata`, `--quiet` | no generation record in the PNG; no progress |
 | `--list-devices`, `--version`, `--help` | the devices and whether each is supported; the version and the architectures built in; the usage |
 
-The device and its kernels are printed at the start of every run. Progress goes to stderr one line per event:
-`text encoder`, `denoise <step>/<steps> <seconds>`, `vae`, then a `done:` summary with each stage's time and how many of
-the DiT's 42 blocks stayed on the device. The exit status is 0 on success, 2 for a usage error or an unsupported
-request, 1 for any other failure. The seed that ran is in the `done:` line (not with `--quiet`) and in the PNG's
-metadata (not with `--no-metadata`). The PNG's `generation` record has the fields of `moss-infer`'s without `attention`
-and `dit_linears`, plus `noise_layout` and `backend: hip <architecture>`.
+The device and its kernels are printed at the start of every run with `--verbose`. Progress goes to stderr as a
+redrawn `step N/M  S s/step` line, with `wrote <path>` for each PNG and one CUDA-style summary line with the seed,
+stage times and peak device memory. The exit status is 0 on success, 130 on Ctrl-C, 2 for a usage error or an
+unsupported request, and 1 for any other failure. `--json-report FILE` writes the CUDA report layout, including
+`followups` for `--then-prompt`. The seed is in the summary line (not with `--quiet`) and in the PNG's metadata (not
+with `--no-metadata`). The PNG's `generation` record has the fields of `moss-infer`'s with `backend: hip <architecture>`.
 
 ## Picking the program
 

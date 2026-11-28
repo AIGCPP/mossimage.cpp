@@ -24,8 +24,11 @@ struct GenerateRequest {
   std::filesystem::path model_dir;  // MOSS-Image directory: tokenizer/ and the configs
   // Optional single-file overrides; empty: the corresponding directory under model_dir.
   std::filesystem::path dit_file, te_file, vae_file;
-  std::filesystem::path lora_file;  // optional LoRA safetensors applied to the DiT blocks
-  float lora_scale = 1.0f;
+  struct LoraSpec {
+    std::filesystem::path file;
+    float strength = 1.0f;
+  };
+  std::vector<LoraSpec> loras;  // LoRA safetensors applied to the DiT blocks; empty: none
   std::vector<std::int32_t> cond_ids;
   std::vector<std::int32_t> uncond_ids;  // unused when cfg == 1
   std::uint32_t width = 0, height = 0;   // pixels, multiples of 16
@@ -60,6 +63,11 @@ struct GenerateRequest {
   // preview image [width, height, 3]. No VAE decode is involved. 0 disables it; the default path pays no extra work.
   int preview_every = 0;
   std::function<void(int step, int total, int width, int height, const std::uint8_t* rgb)> on_preview;
+  // Optional process-local cache of text embeddings (bf16 bits [tokens, kDiTTextDim]). Called for each sequence before
+  // the text encoder runs; a hit skips that encode, and every miss is stored afterwards. The caller's key must encode
+  // the encoder's identity and numerics as well as the token ids passed here.
+  std::function<bool(const std::vector<std::int32_t>& ids, std::vector<std::uint16_t>& embedding)> embedding_lookup;
+  std::function<void(const std::vector<std::int32_t>& ids, const std::vector<std::uint16_t>& embedding)> embedding_store;
   // stage: "text encoder", "denoise", "vae"; done of total within it.
   std::function<void(const char* stage, int done, int total)> progress;
   // Called before each sampling step; returning true stops the loop (SIGINT in the CLI).
@@ -81,6 +89,8 @@ struct GenerateResult {
   std::string vae_decode_note;  // the original full-decode error, when that decode failed and tiling was retried
   int dit_resident_blocks = 0;  // of 42; the rest streamed from host memory every step
   std::uint64_t dit_free_bytes = 0;  // device memory free once the DiT's weights loaded, for its activations
+  int te_cache_hits = 0;    // sequences served by the embedding cache
+  bool te_skipped = false;  // every sequence hit: the text encoder did not run
 };
 
 GenerateResult generate(Device& device, const GenerateRequest& request);

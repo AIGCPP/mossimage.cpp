@@ -103,9 +103,12 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   // The adapter holds device weights for the whole run. Allocate it before any memory budget is computed so that
   // the budget and the later activation check both account for it.
   std::optional<Lora> lora;
-  if (!r.lora_file.empty()) {
+  if (!r.loras.empty()) {
     device.make_current();
-    lora.emplace(r.lora_file, r.lora_scale, kDiTLayers);
+    std::vector<Lora::Spec> specs;
+    specs.reserve(r.loras.size());
+    for (const GenerateRequest::LoraSpec& s : r.loras) specs.push_back({s.file, s.strength});
+    lora.emplace(specs, kDiTLayers);
   }
   const std::uint64_t lora_bytes = lora != std::nullopt ? static_cast<std::uint64_t>(lora->device_bytes()) : 0;
   if (r.vram_budget != 0 && lora_bytes >= r.vram_budget)
@@ -193,7 +196,9 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     const std::uint64_t fb = r.step_cache_threshold > 0
                                  ? 5 * hw * std::uint64_t{kDiTDim} * kBf16 * lengths.size() + 2 * sizeof(float)
                                  : 0;
-    return Dit::activation_bytes(tokens, lengths.size(), hw, int8, lora.has_value()) + fb +
+    return Dit::activation_bytes(tokens, lengths.size(), hw, int8, lora.has_value(),
+                                 lora.has_value() ? lora->max_rank() : 0) +
+           fb +
            longest * (kDiTTextDim + 2 * std::uint64_t{kDiTFfnDim}) * kBf16 + text_rows * kDiTDim * kBf16;
   };
   struct DitPlan {
@@ -283,20 +288,47 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     te_options.tiled_gemm = pg == nullptr || std::strcmp(pg, "0") == 0;
     const char* dd = std::getenv("MI_HIP_TE_DEVICE_DEQUANT");
     te_options.device_dequant = dd == nullptr || std::strcmp(dd, "0") != 0;
-    std::optional<TextEncoder> encoder;
-    encoder.emplace(device, component(r.te_file, "text_encoder"), te_options);
-    const double load_s = now_s() - t0;
-    report("text encoder load", 1, 1);
-    t0 = now_s();
-    report("text encoder", 0, 1);
     std::vector<std::vector<std::int32_t>> sequences{r.cond_ids};
     if (cfg) sequences.push_back(r.uncond_ids);
-    embeds = encoder->encode(sequences);
-    out.text_encoder_s = now_s() - t0;
-    report("text encoder", 1, 1);
-    out.text_encoder_load_s = load_s;
-    encoder.reset();
-    device.synchronize();
+    embeds.resize(sequences.size());
+    std::vector<std::size_t> missing;
+    for (std::size_t i = 0; i < sequences.size(); ++i) {
+      // A callback is free to return a stale/partial vector; only an exact [tokens, kDiTTextDim] size is a usable hit.
+      const bool hit = r.embedding_lookup && r.embedding_lookup(sequences[i], embeds[i]) &&
+                       embeds[i].size() == sequences[i].size() * static_cast<std::size_t>(kDiTTextDim);
+      if (hit)
+        ++out.te_cache_hits;
+      else
+        missing.push_back(i);
+    }
+    out.te_skipped = missing.empty();
+    if (!missing.empty()) {
+      std::optional<TextEncoder> encoder;
+      encoder.emplace(device, component(r.te_file, "text_encoder"), te_options);
+      const double load_s = now_s() - t0;
+      report("text encoder load", 1, 1);
+      t0 = now_s();
+      report("text encoder", 0, 1);
+      std::vector<std::vector<std::int32_t>> pending;
+      pending.reserve(missing.size());
+      for (std::size_t i : missing) pending.push_back(sequences[i]);
+      auto encoded = encoder->encode(pending);
+      for (std::size_t k = 0; k < missing.size(); ++k) {
+        embeds[missing[k]] = std::move(encoded[k]);
+        if (r.embedding_store) r.embedding_store(sequences[missing[k]], embeds[missing[k]]);
+      }
+      out.text_encoder_s = now_s() - t0;
+      out.text_encoder_load_s = load_s;
+      report("text encoder", 1, 1);
+      encoder.reset();
+      device.synchronize();
+    } else {
+      // Every sequence came from the cache: the encoder's weights were never loaded, so both stages take no time.
+      // Keep the same pair of progress notifications as a real encode (0 then 1 for each stage).
+      report("text encoder load", 1, 1);
+      report("text encoder", 0, 1);
+      report("text encoder", 1, 1);
+    }
   }
   if (r.cancelled && r.cancelled()) {
     out.cancelled = true;

@@ -12,9 +12,11 @@
 #include <cstdlib>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -34,6 +36,7 @@
 #include "util/path.h"
 #include "util/regular_file.h"
 
+#include "embedding_cache.h"
 #include "generate.h"
 #include "hip_block.h"
 #include "npy.h"
@@ -62,7 +65,7 @@ constexpr const char* kUsage =
     "    [--scheduler moss|simple|normal|karras|exponential|beta|sgm_uniform] [--flow-multiplier X]\n"
     "    [--noise-layout official|batch_stream] [--noise-source philox|philox_device|brownian_tree]\n"
     "    [--eta X] [--s-noise X] [--dit <file>] [--te <file>] [--vae <file>]\n"
-    "    [--lora <file> --lora-scale S] [--lora-strict] [--lora-placement side_branch]  (merge is CUDA-only)\n"
+    "    [--lora <file> [--lora-scale S]]... [--lora-strict] [--lora-placement side_branch]  (merge is CUDA-only)\n"
     "    [--tier reference|high] [--mode min_memory|balanced|max_speed] [--attention auto|exact|q8*]\n"
     "    [--dit-blocks fused|fused_graphs|op_by_op] [--vram-budget GiB] [--vram-reserve MiB] [--vae-tiled]\n"
     "    [--host-ram-budget GiB] [--cache-dir <dir>] [--te-host-pin auto|on|off]\n"
@@ -80,10 +83,16 @@ constexpr const char* kUsage =
     "print a clear notice. --then-prompt <text> writes one more image per extra prompt. --verbose adds the plan,\n"
     "device and peak-memory lines. --device picks a HIP device (default: the first usable one). Progress goes to stderr.\n";
 
+// One --lora file and its strength; --lora-scale applies to the most recent file.
+struct LoraSpec {
+  fs::path file;
+  float strength = 1.0f;
+};
+
 struct Args {
-  fs::path model, out_png, out_latent, dit, te, vae, lora, json_report, params;
+  fs::path model, out_png, out_latent, dit, te, vae, json_report, params;
   std::string prompt, negative;
-  float lora_scale = 1.0f;
+  std::vector<LoraSpec> loras;  // --lora may be repeated; --lora-scale sets the most recent file's strength
   std::string lora_placement;
   bool lora_strict = false;
   std::string tier = "high";
@@ -97,6 +106,9 @@ struct Args {
   double step_cache_threshold = 0.0;
   std::vector<int> slg;
   std::vector<std::string> then_prompts, control_files, control_images, references;
+  // Process-local embedding cache, wired by run_main() and copied into every --then-prompt follow-up's Args.
+  std::function<bool(const std::vector<std::int32_t>&, std::vector<std::uint16_t>&)> embedding_lookup;
+  std::function<void(const std::vector<std::int32_t>&, const std::vector<std::uint16_t>&)> embedding_store;
   double control_scale = 1.0, control_strength = 1.0, control_start = 0.0, control_end = 1.0;
   int reference_max_edge = 512, preview_every = 1;
   fs::path preview;
@@ -336,11 +348,11 @@ void apply_flag(Args& a, const std::string& f, const std::string& v) {
     else if (f == "--dit") a.dit = util::path_from_utf8(v);
     else if (f == "--te") a.te = util::path_from_utf8(v);
     else if (f == "--vae") a.vae = util::path_from_utf8(v);
-    else if (f == "--lora") {
-      if (!a.lora.empty()) usage("--lora may be given only once by this backend");
-      a.lora = util::path_from_utf8(v);
+    else if (f == "--lora") a.loras.push_back({util::path_from_utf8(v), 1.0f});
+    else if (f == "--lora-scale") {
+      if (a.loras.empty()) usage("--lora-scale must follow a --lora.");
+      a.loras.back().strength = static_cast<float>(number(f, v));
     }
-    else if (f == "--lora-scale") a.lora_scale = static_cast<float>(number(f, v));
     else if (f == "--lora-placement") a.lora_placement = v;
     else if (f == "--prompt") a.prompt = v, a.have_prompt = true;
     else if (f == "--negative") a.negative = v;
@@ -579,12 +591,16 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   if (a.verbose && !a.quiet)
     std::fprintf(stderr, "hip: device %d, %s (%s); kernels: %s, %s\n", device.info().index, device.info().name.c_str(),
                  device.info().arch.c_str(), hip::build_target(), hip_block::leaf_name());
-  for (const fs::path* p : {&a.dit, &a.te, &a.vae, &a.lora}) {
+  for (const fs::path* p : {&a.dit, &a.te, &a.vae}) {
     if (!p->empty() && !fs::is_regular_file(*p)) {
       throw std::runtime_error("moss-infer-hip: file not found: " + util::path_utf8(*p));
     }
   }
-  if (!a.lora.empty() && a.lora_placement != "side_branch") {
+  for (const LoraSpec& l : a.loras) {
+    if (!fs::is_regular_file(l.file))
+      throw std::runtime_error("moss-infer-hip: file not found: " + util::path_utf8(l.file));
+  }
+  if (!a.loras.empty() && a.lora_placement != "side_branch") {
     std::fprintf(stderr, "warning: LoRA merge is unsupported on this backend; running as a side branch "
                          "(--lora-placement=%s)\n",
                  a.lora_placement.empty() ? "default" : a.lora_placement.c_str());
@@ -597,8 +613,7 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   g.dit_file = a.dit;
   g.te_file = a.te;
   g.vae_file = a.vae;
-  g.lora_file = a.lora;
-  g.lora_scale = a.lora_scale;
+  for (const LoraSpec& l : a.loras) g.loras.push_back({l.file, l.strength});
   tok::PromptTokenReport cond_report, uncond_report;
   g.cond_ids = tok::encode_moss_prompt_report(tokenizer, a.prompt, static_cast<std::size_t>(a.max_seq), cond_report);
   const bool cfg = a.cfg != 1.0;
@@ -642,6 +657,8 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   g.vram_budget = a.vram_budget;
   g.int8_dit = (a.tier == "high");
   g.vae_tiled = a.vae_tiled;
+  g.embedding_lookup = a.embedding_lookup;
+  g.embedding_store = a.embedding_store;
   g.verbose = a.verbose && !a.quiet;
   g.cancelled = [] { return g_interrupt.load(); };
   g.decode = !a.out_png.empty();
@@ -697,7 +714,10 @@ int run(const Args& a, std::string* report_doc = nullptr) {
       add_model("dit", a.dit);
       add_model("te", a.te);
       add_model("vae", a.vae);
-      if (!a.lora.empty()) m.models.push_back({"lora", util::path_utf8(a.lora.filename()), ""});
+      // The PNG writer reads LoRA names and strengths from `loras`, not from `models`; keep each file's strength so
+      // the "Lora hashes" line and the generation record carry it, as in the CUDA CLI.
+      for (const LoraSpec& l : a.loras)
+        m.loras.push_back({util::path_utf8(l.file.filename()), "", l.strength});
       m.prompt = a.prompt;
       m.negative_prompt = a.negative;
       m.sampler = "euler";
@@ -783,8 +803,13 @@ int run(const Args& a, std::string* report_doc = nullptr) {
            "}, \"text_encoder\": {\"source\": " + str(te_path) + ", \"precision\": \"int8_convrot\"}"
            ", \"vae\": {\"source\": " + str(a.vae.empty() ? util::path_utf8(a.model / "vae") : util::path_utf8(a.vae)) +
            "}},\n";
-    doc += " \"loras\": [" + (a.lora.empty() ? std::string() : "{\"file\": " + path(a.lora) + ", \"strength\": " +
-                                                     num(a.lora_scale) + ", \"placement\": \"side_branch\"}") +
+    std::string lora_doc;
+    for (const LoraSpec& l : a.loras) {
+      if (!lora_doc.empty()) lora_doc += ", ";
+      lora_doc += "{\"file\": " + path(l.file) + ", \"strength\": " + num(l.strength) +
+                  ", \"placement\": \"side_branch\"}";
+    }
+    doc += " \"loras\": [" + lora_doc +
            "], \"lora_warnings\": [], \"lora_notes\": [], \"dit_blocks\": {\"path\": \"fused\", \"note\": \"\"},\n";
     doc += " \"plan\": {\"mode\": " + str(a.mode) + ", \"dit\": {\"residency\": " +
            str(r.dit_resident_blocks == hip::kDiTLayers ? "resident" : "streamed") +
@@ -796,7 +821,8 @@ int run(const Args& a, std::string* report_doc = nullptr) {
            "}, \"explanation\": " + str(std::string("Mode ") + a.mode + ": " +
            std::to_string(r.dit_resident_blocks) + " of " + std::to_string(hip::kDiTLayers) +
            " DiT blocks resident; VAE " + vae_decode_label(r) + ".") + "},\n";
-    doc += " \"embedding_cache\": {\"hits\": 0, \"te_skipped\": false},\n";
+    doc += " \"embedding_cache\": {\"hits\": " + std::to_string(r.te_cache_hits) + ", \"te_skipped\": " +
+           std::string(r.te_skipped ? "true" : "false") + "},\n";
     doc += " \"decode\": {\"ran\": " + std::string(decode_ran ? "true" : "false") + ", \"tiled\": " +
            std::string(decode_tiled ? "true" : "false") +
            ", \"schedule\": " + str(vae_decode_label(r)) + ", \"planned_tiled\": " +
@@ -873,6 +899,24 @@ int run_main(const std::vector<std::string>& argv) {
     std::signal(SIGINT, on_sigint);
     const SignalGuard signal_guard;
     g_interrupt.store(false);
+    // A process-local cache shared by the main prompt and its --then-prompt follow-ups: the unchanged negative
+    // prompt's embedding is reused, and a request whose every sequence hits skips the encoder's load entirely.
+    // The prefix carries everything the encoder's output bits depend on besides the token ids themselves.
+    auto cache = std::make_shared<hip::EmbeddingCache>();
+    std::string cache_prefix = util::path_utf8(a.model) + "|" + util::path_utf8(a.te);
+    for (const char* name : {"MI_HIP_TE_EXACT_DEQUANT", "MI_HIP_TE_PACKED_GEMM", "MI_HIP_TE_DEVICE_DEQUANT"}) {
+      const char* value = std::getenv(name);
+      cache_prefix += "|";
+      cache_prefix += value != nullptr ? value : "";
+    }
+    a.embedding_lookup = [cache, cache_prefix](const std::vector<std::int32_t>& ids,
+                                               std::vector<std::uint16_t>& out) {
+      return cache->find(hip::embedding_key(cache_prefix, ids), out);
+    };
+    a.embedding_store = [cache, cache_prefix](const std::vector<std::int32_t>& ids,
+                                              const std::vector<std::uint16_t>& emb) {
+      cache->insert(hip::embedding_key(cache_prefix, ids), emb);
+    };
     const bool report = !a.json_report.empty();
     std::string main_doc;
     const int first_rc = run(a, report ? &main_doc : nullptr);

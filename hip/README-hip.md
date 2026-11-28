@@ -14,7 +14,16 @@ SageAttention. The gfx1103 (and other matrix-core) paths are unchanged.
 
 - `--tier high`: INT8 ConvRot DiT with native gfx11 WMMA intrinsics (RDNA3/4) or RDNA2 dot-product kernels
 - Runtime LoRA on all four DiT GEMMs; the delta is fused into the base GEMM's
-  fp32 accumulator before bf16 rounding
+  fp32 accumulator before bf16 rounding. `--lora` may be repeated with a
+  `--lora-scale` per file; several adapters on one site are concatenated into
+  one higher-rank side branch and summed by the same two GEMMs
+- Euler keeps its original bit-checked path; `ab2`, `euler_ancestral`, `heun`,
+  `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde` and `res_multistep` are also available.
+  The stochastic samplers use a host RNG, so they are not bit-identical to CUDA
+- `--preview <png> [--preview-every N]` writes a fitted linear latent-preview
+  PNG every N steps without decoding, as on CUDA
+- A process-local embedding cache reuses prompt sequences across
+  `--then-prompt` follow-ups; an all-hit request skips the text encoder entirely
 - INT8 SageAttention-style attention: u8 probabilities on matrix-core devices, int8 Q/K with fp16 V on RDNA2
 - Accepts the `moss-infer generate` flag set, UTF-8 prompts, single-file
   `--dit`/`--te`/`--vae` overrides, varlen batches and high-resolution support.
