@@ -696,7 +696,48 @@ const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuf
   }
   mark(-1);
 
+  // First-Block Cache (opt-in). Snapshot the video tokens before block 0; after block 0 decide from its residual
+  // whether the remaining 41 blocks can be replaced by the cached tail residual from the last full forward.
+  const bool fb = options_.step_cache_threshold > 0.0f;
+  const std::int64_t video = static_cast<std::int64_t>(hw) * kDim;  // bf16 elements per row's video tokens
+  bool cache_hit = false;
+  bool cache_identity = false;
+  if (fb) {
+    const std::size_t need = static_cast<std::size_t>(video) * rows.size() * kBf16;
+    scratch(cache_x0_, need);
+    scratch(cache_x1_, need);
+    scratch(cache_r0_, need);
+    scratch(cache_r0_prev_, need);
+    scratch(cache_R_, need);
+    scratch(cache_diff_, 2 * sizeof(float));
+    for (std::size_t r = 0; r < rows.size(); ++r)
+      copy_async(at(cache_x0_, r * video * kBf16), at(x, off[r] * kDim * kBf16), video * kBf16, st);
+    cache_identity = cache_valid_ && cache_text_.size() == rows.size() && cache_skip_.size() == rows.size();
+    for (std::size_t r = 0; cache_identity && r < rows.size(); ++r)
+      cache_identity = cache_text_[r] == rows[r].text && cache_skip_[r] == rows[r].skip;
+  }
+
   for (int l = 0; l < kDiTLayers; ++l) {
+    if (fb && l == 1) {
+      for (std::size_t r = 0; r < rows.size(); ++r) {
+        const bf16* xr = at(x, off[r] * kDim * kBf16);
+        copy_async(at(cache_x1_, r * video * kBf16), xr, video * kBf16, st);
+        hip_block::cache_sub(xr, at(cache_x0_, r * video * kBf16), at(cache_r0_, r * video * kBf16), video, st);
+      }
+      cache_diff_.fill(0, st);
+      hip_block::cache_diff(cache_r0_.as<bf16>(), cache_r0_prev_.as<bf16>(), cache_diff_.as<float>(),
+                            video * static_cast<std::int64_t>(rows.size()), st);
+      stream_.synchronize();  // the reuse decision is one host read per forward
+      float sums[2] = {0.0f, 0.0f};
+      cache_diff_.download(sums, sizeof(sums));
+      cache_hit = cache_identity && sums[1] > 0.0f &&
+                  static_cast<double>(sums[0]) < static_cast<double>(options_.step_cache_threshold) * sums[1];
+      if (cache_hit) {
+        for (std::size_t r = 0; r < rows.size(); ++r)
+          hip_block::cache_add_inplace(at(x, off[r] * kDim * kBf16), at(cache_R_, r * video * kBf16), video, st);
+        break;
+      }
+    }
     const int s = slot_of_[static_cast<std::size_t>(l)];
     if (s >= 0) {
       // The copy waits until the slot's previous block has run; this block's ops wait for the copy. The host queues
@@ -796,6 +837,21 @@ const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuf
       }
     }
     if (s >= 0) slot_free_[s]->record(st);
+  }
+
+  if (fb && !cache_hit) {
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      const bf16* xr = at(x, off[r] * kDim * kBf16);
+      hip_block::cache_sub(xr, at(cache_x1_, r * video * kBf16), at(cache_R_, r * video * kBf16), video, st);
+      copy_async(at(cache_r0_prev_, r * video * kBf16), at(cache_r0_, r * video * kBf16), video * kBf16, st);
+    }
+    cache_text_.clear();
+    cache_skip_.clear();
+    for (const Row& r : rows) {
+      cache_text_.push_back(r.text);
+      cache_skip_.push_back(r.skip);
+    }
+    cache_valid_ = true;
   }
 
   // Head (P:256-259): final norm with the head modulation (shift = head[0], scale = head[1]), linear, transpose.

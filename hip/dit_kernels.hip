@@ -261,4 +261,50 @@ void cfg_velocity_euler(float* lat, const bf16_bits* pred, int c, int hw, float 
   check_launch("cfg_velocity_euler");
 }
 
+struct CacheVecArgs {
+  const bf16_bits* x, *y;
+  bf16_bits* out;
+  bool sub;
+};
+
+__global__ void cache_vec_kernel(const CacheVecArgs a, std::int64_t n) {
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    a.out[i] = bf(a.sub ? f(a.x[i]) - f(a.y[i]) : f(a.x[i]) + f(a.y[i]));
+  }
+}
+
+void cache_vec(const bf16_bits* x, const bf16_bits* y, bf16_bits* out, std::int64_t n, bool sub, hipStream_t stream) {
+  if (n <= 0) return;
+  const CacheVecArgs a{x, y, out, sub};
+  const std::int64_t wanted = (n + 255) / 256;
+  cache_vec_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(a, n);
+  check_launch("cache_vec");
+}
+
+void cache_sub(const bf16_bits* x, const bf16_bits* base, bf16_bits* out, std::int64_t n, hipStream_t stream) {
+  cache_vec(x, base, out, n, true, stream);
+}
+
+void cache_add_inplace(bf16_bits* x, const bf16_bits* delta, std::int64_t n, hipStream_t stream) {
+  cache_vec(x, delta, x, n, false, stream);
+}
+
+__global__ void cache_diff_kernel(const bf16_bits* r, const bf16_bits* prev, float* sums, std::int64_t n) {
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    const float a = f(r[i]), b = f(prev[i]);
+    ::atomicAdd(&sums[0], fabsf(a - b));
+    ::atomicAdd(&sums[1], fabsf(b));
+  }
+}
+
+void cache_diff(const bf16_bits* r, const bf16_bits* prev, float* sums, std::int64_t n, hipStream_t stream) {
+  if (n <= 0) return;
+  const std::int64_t wanted = (n + 255) / 256;
+  cache_diff_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(r, prev,
+                                                                                                            sums, n);
+  check_launch("cache_diff");
+}
+
 }  // namespace hip_block

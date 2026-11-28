@@ -436,8 +436,7 @@ Args parse(const std::vector<std::string>& argv) {
   if (a.attention != "auto") note("--attention");
   if (a.dit_blocks != "fused") note("--dit-blocks");
   if (!a.cache_dir.empty()) note("--cache-dir");
-  if (a.step_cache != "off") note("--step-cache");
-  if (a.step_cache_threshold != 0) note("--step-cache-threshold");
+
   if (a.direct_io || a.buffered_io) note("--direct-io/--buffered-io");
   if (a.vram_reserve != 0) note("--vram-reserve");
   if (a.host_ram_budget != 0) note("--host-ram-budget");
@@ -580,6 +579,7 @@ int run(const Args& a) {
   g.timesteps = schedule.timesteps;
   g.cfg = static_cast<float>(a.cfg);
   g.cfg_truncation = static_cast<float>(a.cfg_truncation);
+  if (a.step_cache == "fbcache") g.step_cache_threshold = a.step_cache_threshold > 0 ? static_cast<float>(a.step_cache_threshold) : 0.03f;
   for (const int l : a.skip) g.uncond_skip.set(static_cast<std::size_t>(l));
   g.vram_budget = a.vram_budget;
   g.int8_dit = (a.tier == "high");

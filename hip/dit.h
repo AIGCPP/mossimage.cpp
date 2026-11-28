@@ -41,6 +41,8 @@ struct DitOptions {
   bool time_ops = false;
   // Optional runtime LoRA stack, applied as a bf16 side branch to the block GEMMs. The object must outlive the Dit.
   const Lora* lora = nullptr;
+  // First-Block Cache: skip blocks 1..N when block 0's residual barely changed. 0 disables it (the default).
+  float step_cache_threshold = 0.0f;
 };
 
 class Dit {
@@ -138,6 +140,12 @@ class Dit {
   DeviceBuffer i8_y_, i8_ffn_, i8_scale_, i8_ug_;  // the INT8 block's scratch
   DeviceBuffer i8_q_, i8_k_, i8_v_, i8_q_scale_, i8_k_scale_, i8_v_scale_, i8_part_, i8_v_fp16_;
   DeviceBuffer lora_t32_, lora_delta_;  // the LoRA side branch: x · Aᵀ and (x · Aᵀ) · Bᵀ
+
+  // First-Block Cache (opt-in): video-token snapshots and residuals, one entry per row of the last full forward.
+  DeviceBuffer cache_x0_, cache_x1_, cache_r0_, cache_r0_prev_, cache_R_, cache_diff_;
+  std::vector<const DeviceBuffer*> cache_text_;
+  std::vector<SkipSet> cache_skip_;
+  bool cache_valid_ = false;
 
   std::vector<std::unique_ptr<Event>> events_;  // time_ops
   std::vector<int> event_what_;

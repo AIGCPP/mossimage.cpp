@@ -67,6 +67,17 @@ table is mapped read-only instead of one syscall per token. On Windows, set
 and a filesystem that refuses unbuffered I/O silently falls back to buffered
 reads. A final partial sector is always read through the buffered handle.
 
+### Optional accelerators
+
+Both switches are off by default (bit-identical to the unaccelerated path) and
+change the image when enabled:
+`--cfg-truncation X` drops the uncond row after the first `X` fraction of the
+steps (1 = off), and `--step-cache fbcache --step-cache-threshold T` enables the
+First-Block Cache, which skips blocks 1..41 when block 0's residual changes by
+less than `T`. With `--step-cache fbcache` alone, `T` defaults to 0.03. Larger
+`T` means more reuse and a larger quality change; 0.3 gives about 1.5x denoise
+on a short run but is visibly lossy.
+
 ### VAE tiling
 
 The decoder runs a full-frame decode by default. If that fails, the run retries

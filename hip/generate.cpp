@@ -276,6 +276,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     DitOptions options;
     options.device_budget = p.weights;  // >= Dit::minimum_weight_bytes(), so never 0 (every block resident)
     options.lora = lora.has_value() ? &*lora : nullptr;
+    options.step_cache_threshold = r.step_cache_threshold;
     Dit dit(device, component(r.dit_file, "transformer"), options);
     out.dit_resident_blocks = dit.resident_blocks();
     // What is left must hold the activations; the reserve absorbs the runtime's own allocations and the rounding.
