@@ -40,12 +40,25 @@ class File {
   // `bytes` bytes of tensor `t` from byte `rel` of it into `dst`.
   void read(const TensorInfo& t, void* dst, std::uint64_t rel, std::uint64_t bytes) const;
   void read(const TensorInfo& t, void* dst) const { read(t, dst, 0, t.bytes); }
+  // Map a whole tensor read-only; the view lives as long as this File. Used for the text encoder's embedding table,
+  // where one syscall per token would otherwise dominate a short prompt.
+  const void* map(const TensorInfo& t) const;
   // A whole F32 or BF16 tensor as fp32 values (bf16 widened exactly), or throws.
   std::vector<float> read_f32(const std::string& name) const;
 
  private:
   std::string path_;
+#ifdef _WIN32
+  void* handle_ = nullptr;  // CreateFileW with FILE_FLAG_OVERLAPPED: positional reads, no shared file position
+  bool direct_ = false;     // FILE_FLAG_NO_BUFFERING, opt-in with MI_HIP_DIRECT_IO; falls back if unsupported
+  void* handle_buffered_ = nullptr;  // for the final partial sector (unbuffered I/O needs whole sectors)
+  std::uint64_t file_size_ = 0;
+  mutable void* map_handle_ = nullptr;
+#else
   int fd_ = -1;
+#endif
+  mutable void* map_base_ = nullptr;
+  mutable std::uint64_t map_bytes_ = 0;
   std::vector<TensorInfo> tensors_;
   std::map<std::string, std::size_t> by_name_;
   std::map<std::string, std::string> metadata_;

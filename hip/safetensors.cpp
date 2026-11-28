@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -10,10 +11,10 @@
 #include <string_view>
 
 #ifdef _WIN32
-#include <io.h>
-
-#include <mutex>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -222,26 +223,77 @@ std::uint64_t dtype_bytes(const std::string& dtype) {
   return 0;
 }
 
-#ifdef _WIN32
-std::mutex g_read_mutex;  // _lseeki64 + _read share the descriptor's position
-#endif
-
 std::string utf8(const std::filesystem::path& p) {
   const std::u8string u = p.u8string();
   return std::string(u.begin(), u.end());
 }
 
+#ifdef _WIN32
+// CreateFileW with FILE_FLAG_OVERLAPPED: each call carries its own offset and event, so the reader threads in the text
+// encoder and LoRA loader can keep several reads in flight on one handle instead of serializing on a file position.
+void read_at(HANDLE h, void* dst, std::uint64_t offset, std::uint64_t bytes, const std::string& path, bool direct,
+             HANDLE fallback, std::uint64_t file_size) {
+  constexpr std::uint64_t kSector = 512;
+  // The last sector of a file is usually partial and unbuffered I/O cannot read it; use the buffered handle for that
+  // one request instead of truncating the tensor.
+  const std::uint64_t first = offset / kSector * kSector;
+  if (direct && file_size != 0 && first + (offset - first + bytes + kSector - 1) / kSector * kSector > file_size) {
+    h = fallback;
+    direct = false;
+  }
+  // FILE_FLAG_NO_BUFFERING needs sector-aligned offsets, sizes and memory. Safetensors tensor offsets are not aligned
+  // (the JSON header has a variable size), so round the request out to sectors, read into an aligned scratch buffer,
+  // then copy just the requested bytes to the caller.
+  std::vector<char> scratch;
+  std::uint64_t aligned_offset = offset, aligned_bytes = bytes, delta = 0;
+  char* aligned = nullptr;
+  if (direct) {
+    aligned_offset = offset / kSector * kSector;
+    delta = offset - aligned_offset;
+    aligned_bytes = (delta + bytes + kSector - 1) / kSector * kSector;
+    scratch.resize(static_cast<std::size_t>(aligned_bytes + kSector));
+    const auto addr = reinterpret_cast<std::uintptr_t>(scratch.data());
+    aligned = scratch.data() + static_cast<std::size_t>((kSector - addr % kSector) % kSector);
+  }
+  auto* out = direct ? aligned : static_cast<char*>(dst);
+  std::uint64_t at = aligned_offset, left = aligned_bytes;
+  while (left > 0) {
+    const DWORD want = static_cast<DWORD>(left < (std::uint64_t{1} << 30) ? left : (std::uint64_t{1} << 30));
+    // One event per reader thread, not per read: the TE and LoRA readers issue many small reads and creating a kernel
+    // handle for each one costs more than the overlap saves on a warm cache.
+    struct ThreadEvent {
+      HANDLE e = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      ~ThreadEvent() {
+        if (e != nullptr) ::CloseHandle(e);
+      }
+    };
+    static thread_local ThreadEvent ev;
+    if (ev.e == nullptr) fail("CreateEvent failed for " + path);
+    OVERLAPPED ov{};
+    ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
+    ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+    ov.hEvent = ev.e;
+    ::ResetEvent(ev.e);
+    DWORD got = 0;
+    BOOL ok = ::ReadFile(h, out, want, nullptr, &ov);
+    if (!ok && ::GetLastError() == ERROR_IO_PENDING) ok = ::GetOverlappedResult(h, &ov, &got, TRUE);
+    if (!ok || got == 0) fail("read failed or hit the end of " + path);
+    out += got;
+    at += got;
+    left -= got;
+  }
+  if (direct) std::memcpy(dst, aligned + delta, static_cast<std::size_t>(bytes));
+}
+
+void close_handle(HANDLE h) {
+  if (h != nullptr && h != INVALID_HANDLE_VALUE) ::CloseHandle(h);
+}
+#else
 void read_at(int fd, void* dst, std::uint64_t offset, std::uint64_t bytes, const std::string& path) {
   auto* out = static_cast<char*>(dst);
   while (bytes > 0) {
     const std::uint64_t want = bytes < (std::uint64_t{1} << 30) ? bytes : (std::uint64_t{1} << 30);
-#ifdef _WIN32
-    std::lock_guard<std::mutex> lock(g_read_mutex);
-    if (_lseeki64(fd, static_cast<__int64>(offset), SEEK_SET) < 0) fail("seek failed in " + path);
-    const int got = _read(fd, out, static_cast<unsigned>(want));
-#else
     const ssize_t got = ::pread(fd, out, static_cast<std::size_t>(want), static_cast<off_t>(offset));
-#endif
     if (got <= 0) fail("read failed or hit the end of " + path);
     out += got;
     offset += static_cast<std::uint64_t>(got);
@@ -250,13 +302,9 @@ void read_at(int fd, void* dst, std::uint64_t offset, std::uint64_t bytes, const
 }
 
 void close_fd(int fd) {
-  if (fd < 0) return;
-#ifdef _WIN32
-  _close(fd);
-#else
-  ::close(fd);
-#endif
+  if (fd >= 0) ::close(fd);
 }
+#endif
 
 std::optional<double> parse_lora_alpha(const std::string& text) {
   const Json v = Parser(text).parse_document();
@@ -273,19 +321,60 @@ std::optional<double> parse_lora_alpha(const std::string& text) {
 File::File(const std::filesystem::path& file) : path_(utf8(file)) {
   const std::string& path = path_;
 #ifdef _WIN32
-  fd_ = _wopen(file.c_str(), _O_RDONLY | _O_BINARY);
+  const DWORD open_flags = FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED;
+  direct_ = std::getenv("MI_HIP_DIRECT_IO") != nullptr;
+  handle_ = ::CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                          OPEN_EXISTING, open_flags | (direct_ ? FILE_FLAG_NO_BUFFERING : 0U), nullptr);
+  if (handle_ == INVALID_HANDLE_VALUE && direct_) {  // a filesystem that refuses unbuffered I/O still works buffered
+    direct_ = false;
+    handle_ = ::CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, open_flags, nullptr);
+  }
+  if (handle_ == INVALID_HANDLE_VALUE) {
+    handle_ = nullptr;
+    fail("cannot open " + path);
+  }
+  if (direct_) {
+    handle_buffered_ = ::CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, open_flags, nullptr);
+    LARGE_INTEGER size{};
+    if (handle_buffered_ == INVALID_HANDLE_VALUE || !::GetFileSizeEx(static_cast<HANDLE>(handle_), &size)) {
+      direct_ = false;  // no fallback handle or no size: keep the simpler, fully buffered path
+      close_handle(static_cast<HANDLE>(handle_buffered_));
+      handle_buffered_ = nullptr;
+      close_handle(static_cast<HANDLE>(handle_));
+      handle_ = ::CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                              OPEN_EXISTING, open_flags, nullptr);
+      if (handle_ == INVALID_HANDLE_VALUE) {
+        handle_ = nullptr;
+        fail("cannot open " + path);
+      }
+    } else {
+      file_size_ = static_cast<std::uint64_t>(size.QuadPart);
+    }
+  }
+  const HANDLE h = static_cast<HANDLE>(handle_);
 #else
   fd_ = ::open(file.c_str(), O_RDONLY | O_CLOEXEC);
-#endif
   if (fd_ < 0) fail("cannot open " + path);
+  const int h = fd_;
+#endif
   try {
     std::uint64_t header_bytes = 0;
     unsigned char le[8];
-    read_at(fd_, le, 0, 8, path);
+#ifdef _WIN32
+    read_at(h, le, 0, 8, path, direct_, static_cast<HANDLE>(handle_buffered_), file_size_);
+#else
+    read_at(h, le, 0, 8, path);
+#endif
     for (int i = 7; i >= 0; --i) header_bytes = (header_bytes << 8) | le[i];
     if (header_bytes == 0 || header_bytes > (std::uint64_t{100} << 20)) fail("implausible header size in " + path);
     std::string header(static_cast<std::size_t>(header_bytes), '\0');
-    read_at(fd_, header.data(), 8, header_bytes, path);
+#ifdef _WIN32
+    read_at(h, header.data(), 8, header_bytes, path, direct_, static_cast<HANDLE>(handle_buffered_), file_size_);
+#else
+    read_at(h, header.data(), 8, header_bytes, path);
+#endif
     const Json root = Parser(header).parse_document();
     if (root.kind != Json::Kind::kObject) fail("header of " + path + " is not an object");
     const std::uint64_t data_start = 8 + header_bytes;
@@ -330,12 +419,29 @@ File::File(const std::filesystem::path& file) : path_(utf8(file)) {
       tensors_.push_back(std::move(t));
     }
   } catch (...) {
-    close_fd(fd_);  // the destructor does not run for a constructor that throws
+#ifdef _WIN32
+    close_handle(static_cast<HANDLE>(handle_buffered_));  // no destructor for a constructor that throws
+    close_handle(static_cast<HANDLE>(handle_));
+#else
+    close_fd(fd_);
+#endif
     throw;
   }
 }
 
-File::~File() { close_fd(fd_); }
+#ifdef _WIN32
+File::~File() {
+  if (map_base_ != nullptr) ::UnmapViewOfFile(map_base_);
+  if (map_handle_ != nullptr) ::CloseHandle(static_cast<HANDLE>(map_handle_));
+  close_handle(static_cast<HANDLE>(handle_buffered_));
+  close_handle(static_cast<HANDLE>(handle_));
+}
+#else
+File::~File() {
+  if (map_base_ != nullptr) ::munmap(map_base_, map_bytes_);
+  close_fd(fd_);
+}
+#endif
 
 const std::string* File::metadata(const std::string& key) const {
   const auto it = metadata_.find(key);
@@ -360,7 +466,37 @@ const TensorInfo& File::at(const std::string& name) const {
 
 void File::read(const TensorInfo& t, void* dst, std::uint64_t rel, std::uint64_t bytes) const {
   if (rel > t.bytes || bytes > t.bytes - rel) fail("read past the end of tensor " + t.name);
+#ifdef _WIN32
+  read_at(static_cast<HANDLE>(handle_), dst, t.offset + rel, bytes, path_, direct_, static_cast<HANDLE>(handle_buffered_),
+          file_size_);
+#else
   read_at(fd_, dst, t.offset + rel, bytes, path_);
+#endif
+}
+
+const void* File::map(const TensorInfo& t) const {
+  if (map_base_ != nullptr) fail("a second map of " + path_ + " is not supported");
+  // Windows views start at a 64 KiB allocation granularity, Linux at a page; both accept an unaligned tensor offset
+  // when the view starts at the aligned base and the caller adds the difference.
+  constexpr std::uint64_t kGran = 64 * 1024;
+  const std::uint64_t aligned = t.offset / kGran * kGran, delta = t.offset - aligned;
+  const std::uint64_t length = delta + t.bytes;
+#ifdef _WIN32
+  HANDLE mh = ::CreateFileMappingW(static_cast<HANDLE>(handle_), nullptr, PAGE_READONLY, 0, 0, nullptr);
+  if (mh == nullptr) fail("CreateFileMappingW failed for " + path_);
+  void* base = ::MapViewOfFile(mh, FILE_MAP_READ, static_cast<DWORD>(aligned >> 32), static_cast<DWORD>(aligned), 0);
+  if (base == nullptr) {
+    ::CloseHandle(mh);
+    fail("MapViewOfFile failed for " + path_);
+  }
+  map_handle_ = mh;
+#else
+  void* base = ::mmap(nullptr, static_cast<std::size_t>(length), PROT_READ, MAP_PRIVATE, fd_, static_cast<off_t>(aligned));
+  if (base == MAP_FAILED) fail("mmap failed for " + path_);
+#endif
+  map_base_ = base;
+  map_bytes_ = length;
+  return static_cast<const char*>(base) + delta;
 }
 
 std::map<std::string, int> convrot_groups(const std::string& json) {

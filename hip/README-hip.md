@@ -56,6 +56,17 @@ moss-infer-hip generate --model <bundle> --dit <file> --te <file> --vae <file> ^
 an explicit notice instead of being silently ignored. Launcher scripts are kept
 outside the repository.
 
+### Weight reads
+
+Safetensors tensors are read with positional, overlapped reads on Windows (no
+shared file position, so the text encoder's and LoRA's reader threads can keep
+several reads in flight), and `pread` elsewhere. The text encoder's embedding
+table is mapped read-only instead of one syscall per token. On Windows, set
+`MI_HIP_DIRECT_IO` (any value) to open the weight files with
+`FILE_FLAG_NO_BUFFERING`; this helps cold loads but is slower on a warm cache,
+and a filesystem that refuses unbuffered I/O silently falls back to buffered
+reads. A final partial sector is always read through the buffered handle.
+
 ### VAE tiling
 
 The decoder runs a full-frame decode by default. If that fails, the run retries
