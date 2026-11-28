@@ -78,6 +78,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   if (r.cond_ids.empty()) fail("the prompt has no tokens");
   const bool cfg = r.cfg != 1.0f;
   if (cfg && r.uncond_ids.empty()) fail("the negative prompt has no tokens");
+  const bool explicit_tile = std::getenv("MI_HIP_VAE_BAND_TILE_PX") != nullptr;
   const auto report = [&](const char* stage, int done, int total) {
     if (r.progress) r.progress(stage, done, total);
   };
@@ -115,7 +116,10 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     if (budget_limit != 0 && vae->weight_bytes() + vae->workspace_bytes(lh, lw) > budget_limit) {
       std::uint64_t tiled_bytes = 0;
       try {
-        tiled_bytes = VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px()).workspace_bytes;
+        const std::uint64_t budget = budget_limit > vae->weight_bytes() ? budget_limit - vae->weight_bytes() : 0;
+        tiled_bytes = explicit_tile
+                          ? VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px()).workspace_bytes
+                          : VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, budget).workspace_bytes;
       } catch (const std::exception& e) {
         std::fprintf(stderr, "moss-infer-hip: no tiled VAE schedule: %s\n", e.what());
       }
@@ -330,7 +334,11 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     // --vae-tiled requests tiling up front; a full decode that throws is retried the same way. This is an error
     // fallback, not a memory prediction. The exact band decoder is byte-identical to the full decode.
     const auto tiled = [&]() -> VaeDecodeStats {
-      const VaeTilePlan plan = VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px());
+      // An explicit band height in MI_HIP_VAE_BAND_TILE_PX still fixes it; otherwise pick the cheapest exact schedule
+      // that fits the memory left after the weights, instead of the smallest-memory one.
+      const VaeTilePlan plan = explicit_tile
+                                   ? VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px())
+                                   : VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, device.free_memory());
       std::fprintf(stderr, "moss-infer-hip: exact band-tiled VAE: %s\n", plan.describe().c_str());
       return vae->decode_tiled_exact(out.latents.data(), lh, lw, out.rgb, plan);
     };

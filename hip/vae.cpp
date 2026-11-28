@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -1099,6 +1100,40 @@ VaeTilePlan VaeDecoder::plan_tiled_min_memory(int base_channels, std::uint32_t h
   std::vector<PlanSeg> segs;
   for (const PlanSeg* o : path) segs.push_back(*o);
   return p.finish(tile, segs);
+}
+
+VaeTilePlan VaeDecoder::plan_tiled(int base_channels, std::uint32_t h, std::uint32_t w, std::size_t budget_bytes) {
+  require(base_channels > 0 && base_channels % 32 == 0, "decoder widths must be multiples of 32");
+  const Planner p(base_channels, h, w);
+  const std::uint64_t fixed = p.fixed().total();
+  // One candidate band height per band count, 8-image-row aligned, as in the engine's tiled planner.
+  std::vector<int> tiles;
+  const std::int64_t rows = p.geometry().rows(3);  // image rows
+  for (std::int64_t n = rows / 8; n >= 1; --n) {
+    const int tile = static_cast<int>(((rows + n - 1) / n + 7) / 8 * 8);
+    if (tiles.empty() || tiles.back() != tile) tiles.push_back(tile);
+  }
+  std::optional<VaeTilePlan> best;
+  for (const int tile : tiles) {
+    const std::vector<PlanSeg> opts = p.options(tile);
+    for (const std::uint64_t raw_cap : block_caps(opts, p.geometry(), p.infos())) {
+      const std::uint64_t cap = std::max(raw_cap, p.fixed().head_x);
+      if (cap + fixed >= budget_bytes) break;
+      const std::uint64_t work_cap = budget_bytes - fixed - cap;
+      const auto path = Planner::best_path(opts, cap, work_cap, p.geometry(), p.infos());
+      if (path.empty()) continue;
+      VaeTilePlan plan = p.finish(tile, [&] {
+        std::vector<PlanSeg> segs;
+        for (const PlanSeg* o : path) segs.push_back(*o);
+        return segs;
+      }());
+      if (!best || plan.relative_cost < best->relative_cost ||
+          (plan.relative_cost == best->relative_cost && plan.workspace_bytes < best->workspace_bytes))
+        best = std::move(plan);
+    }
+  }
+  if (!best) throw std::runtime_error("hip vae: no tiled schedule fits " + std::to_string(budget_bytes) + " bytes");
+  return *best;
 }
 
 VaeTilePlan VaeDecoder::plan_tiled_uniform(int base_channels, std::uint32_t h, std::uint32_t w, int tile) {
