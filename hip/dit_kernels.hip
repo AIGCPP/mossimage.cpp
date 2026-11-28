@@ -203,4 +203,62 @@ void rope_table(bf16_bits* out, int height, int width, int text_length, hipStrea
   check_launch("rope_table");
 }
 
+// The host's latent-to-token loop, on the device. lat[c, p] -> tokens[p, c], rounded once to bf16 in the same order.
+__global__ void latents_to_tokens_kernel(const float* lat, bf16_bits* tokens, int c, int hw) {
+  const std::int64_t n = static_cast<std::int64_t>(c) * hw;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    const int p = static_cast<int>(i % hw), ch = static_cast<int>(i / hw);
+    tokens[static_cast<std::int64_t>(p) * c + ch] = bf(lat[i]);
+  }
+}
+
+void latents_to_tokens(const float* lat, bf16_bits* tokens, int c, int hw, hipStream_t stream) {
+  const std::int64_t n = static_cast<std::int64_t>(c) * hw;
+  if (n <= 0) return;
+  const std::int64_t wanted = (n + 255) / 256;
+  latents_to_tokens_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(
+      lat, tokens, c, hw);
+  check_launch("latents_to_tokens");
+}
+
+struct CfgEulerArgs {
+  float* lat;
+  const bf16_bits* pred;
+  int c, hw;
+  float cfg, h;
+  bool use_cfg;
+};
+
+// sampler_kernels.h's cfg_velocity + velocity_euler, in that order and with the same fp32 rounding. pred is laid out
+// [row, c, hw] but indexed as the host's [row][c * hw + p] so each element's read order is unchanged.
+__global__ void cfg_euler_kernel(const CfgEulerArgs a) {
+  const std::int64_t n = static_cast<std::int64_t>(a.c) * a.hw;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    const int p = static_cast<int>(i % a.hw), ch = static_cast<int>(i / a.hw);
+    const std::int64_t at = static_cast<std::int64_t>(p) * a.c + ch;  // pred is [row, hw, c]
+    const float c = f(a.pred[at]);
+    float v = c;
+    if (a.use_cfg) {
+      const float u = f(a.pred[n + at]);
+      const float diff = c - u;
+      const float scaled = a.cfg * diff;
+      v = u + scaled;
+    }
+    const float step = a.h * v;
+    a.lat[i] = a.lat[i] + step;
+  }
+}
+
+void cfg_velocity_euler(float* lat, const bf16_bits* pred, int c, int hw, float cfg, float h, bool use_cfg,
+                        hipStream_t stream) {
+  const std::int64_t n = static_cast<std::int64_t>(c) * hw;
+  if (n <= 0) return;
+  const CfgEulerArgs a{lat, pred, c, hw, cfg, h, use_cfg};
+  const std::int64_t wanted = (n + 255) / 256;
+  cfg_euler_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(a);
+  check_launch("cfg_velocity_euler");
+}
+
 }  // namespace hip_block

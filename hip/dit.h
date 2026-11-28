@@ -83,6 +83,13 @@ class Dit {
   // prediction, f32 [128, height, width].
   std::vector<std::vector<float>> forward(const std::vector<float>& latents, std::uint32_t height, std::uint32_t width,
                                           float timestep, const std::vector<Row>& rows);
+  // The same step with the sampler's latents already on the device. Returns the bf16 head projection bits
+  // [rows, 128, height * width] in the DiT's scratch; the caller runs cfg_velocity_euler on it before the next step.
+  const DeviceBuffer& forward(const DeviceBuffer& latents, std::uint32_t height, std::uint32_t width, float timestep,
+                              const std::vector<Row>& rows);
+  // CFG + Euler on the DiT's stream, immediately after forward()'s bf16 head output.
+  void apply_sampler(DeviceBuffer& latents, const DeviceBuffer& pred, std::uint32_t height, std::uint32_t width,
+                     float cfg, float h, bool use_cfg);
 
   // With DitOptions::time_ops, the last forward()'s device milliseconds per op kind summed over its blocks
   // (hip_block::block_op_name order), then the time the stream waited for streamed blocks' copies, then the rest (time
@@ -99,6 +106,8 @@ class Dit {
         *down_w, *down_b;
   };
   DeviceBuffer& scratch(DeviceBuffer& b, std::size_t bytes);
+  const DeviceBuffer& forward_impl(const float* host_latents, const DeviceBuffer* dev_latents, std::uint32_t height,
+                                   std::uint32_t width, float timestep, const std::vector<Row>& rows);
   // Set at the start of an operation; scratch() then syncs at most once, just before its first reallocation.
   bool scratch_sync_pending_ = true;
   void stage_time(float timestep);  // the time sinusoid to the device, the time scratch sized

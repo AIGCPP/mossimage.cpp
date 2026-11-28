@@ -16,6 +16,7 @@
 #include <windows.h>
 #endif
 
+#include "dit_kernels.h"
 #include "lora.h"
 #include "text_encoder.h"
 #include "vae.h"
@@ -302,25 +303,19 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     t0 = now_s();
     std::vector<float> latents = r.noise;
     const int steps = static_cast<int>(r.timesteps.size());
+    DeviceBuffer lat_dev(latents.size() * sizeof(float));
+    lat_dev.upload(latents.data(), latents.size() * sizeof(float));
     report("denoise", 0, steps);
     for (int s = 0; s < steps; ++s) {
       const auto si = static_cast<std::size_t>(s);
-      const std::vector<std::vector<float>> pred = dit.forward(latents, lh, lw, r.timesteps[si], rows);
-      // CFG then the official Euler step in the engine's op order (sampler_kernels.cu): u + g (c - u); x + h v, with
-      // h = sigma_next - sigma rounded once from double. The fp32 expressions below compile without contraction.
+      // The latents and the prediction stay on the device; CFG and Euler run on the DiT's stream right after its head.
+      // h is sigma_next - sigma rounded once from double, as in the engine's sampler.
+      const DeviceBuffer& pred = dit.forward(lat_dev, lh, lw, r.timesteps[si], rows);
       const float h = static_cast<float>(static_cast<double>(r.sigmas[si + 1]) - static_cast<double>(r.sigmas[si]));
-      for (std::size_t i = 0; i < latents.size(); ++i) {
-        float v = pred[0][i];
-        if (cfg) {
-          const float diff = pred[0][i] - pred[1][i];
-          const float scaled = r.cfg * diff;
-          v = pred[1][i] + scaled;
-        }
-        const float step = h * v;
-        latents[i] = latents[i] + step;
-      }
+      dit.apply_sampler(lat_dev, pred, lh, lw, r.cfg, h, cfg);
       report("denoise", s + 1, steps);
     }
+    lat_dev.download(latents.data(), latents.size() * sizeof(float));
     out.denoise_s = now_s() - t0;
     out.latents = std::move(latents);
   }

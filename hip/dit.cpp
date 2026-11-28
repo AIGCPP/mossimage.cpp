@@ -584,10 +584,12 @@ void Dit::time_modulation() {
   hip_block::gemm_bias(head.as<bf16>(), 2 * kDim, time.as<bf16>(), kDim, g_.head_w, kDim, g_.head_b, 1, 2 * kDim, kDim, st);
 }
 
-std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, std::uint32_t height, std::uint32_t width,
-                                             float timestep, const std::vector<Row>& rows) {
+const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuffer* dev_latents, std::uint32_t height,
+                                      std::uint32_t width, float timestep, const std::vector<Row>& rows) {
   const std::uint64_t hw = std::uint64_t{height} * width;
-  if (rows.empty() || hw == 0 || latents.size() != hw * kDiTLatentChannels) fail("forward: latents must be [128, h, w]");
+  if (rows.empty() || hw == 0 ||
+      (dev_latents != nullptr && dev_latents->bytes() < hw * kDiTLatentChannels * sizeof(float)))
+    fail("forward: latents must be [128, h, w]");
   std::vector<std::uint64_t> off{0};
   for (const Row& r : rows) {
     if (r.text == nullptr || r.length == 0 || r.text->bytes() < std::uint64_t{r.length} * kDim * kBf16) {
@@ -641,11 +643,18 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
   }
 
   // The video tokens [hw, 128] in bf16 (the reference's .to(bf16) of the transposed latents), the same for every row.
-  std::vector<bf16> host_tokens(hw * kDiTLatentChannels);
-  for (std::uint64_t p = 0; p < hw; ++p) {
-    for (std::uint32_t c = 0; c < kDiTLatentChannels; ++c) host_tokens[p * kDiTLatentChannels + c] = to_bf16(latents[c * hw + p]);
+  // With device-resident sampling this transpose+round is a kernel: neither the fp32 latents nor the bf16 tokens
+  // leave the device between steps.
+  if (dev_latents != nullptr) {
+    hip_block::latents_to_tokens(dev_latents->as<float>(), tokens.as<bf16>(), kDiTLatentChannels, static_cast<int>(hw), st);
+  } else {
+    std::vector<bf16> host_tokens(hw * kDiTLatentChannels);
+    for (std::uint64_t p = 0; p < hw; ++p) {
+      for (std::uint32_t c = 0; c < kDiTLatentChannels; ++c)
+        host_tokens[p * kDiTLatentChannels + c] = to_bf16(host_latents[c * hw + p]);
+    }
+    tokens.upload(host_tokens.data(), host_tokens.size() * kBf16);
   }
-  tokens.upload(host_tokens.data(), host_tokens.size() * kBf16);
 
   // Each block's runs: the maximal runs of consecutive rows that execute it, each one varlen batch over its contiguous
   // tokens. Their sequence offsets go to the device once.
@@ -797,16 +806,6 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
                     static_cast<int>(hw), kDiTLatentChannels, kDim, st);
   }
   mark(-1);
-  stream_.synchronize();
-  std::vector<bf16> host_proj(rows.size() * hw * kDiTLatentChannels);
-  proj.download(host_proj.data(), host_proj.size() * kBf16);
-  std::vector<std::vector<float>> out(rows.size(), std::vector<float>(hw * kDiTLatentChannels));
-  for (std::size_t r = 0; r < rows.size(); ++r) {
-    const bf16* pr = host_proj.data() + r * hw * kDiTLatentChannels;
-    for (std::uint64_t p = 0; p < hw; ++p) {
-      for (std::uint32_t c = 0; c < kDiTLatentChannels; ++c) out[r][c * hw + p] = from_bf16(pr[p * kDiTLatentChannels + c]);
-    }
-  }
   if (options_.time_ops) {
     // Per op kind, then the waits for streamed copies, then the rest (time embedding, embedders, head) as the last entry.
     op_ms_.assign(hip_block::kBlockOps + 2, 0.0);
@@ -819,6 +818,36 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
       std::fprintf(stderr, "[op-time]");
       for (std::size_t i = 0; i < op_ms_.size(); ++i) std::fprintf(stderr, " %zu=%.0fms", i, op_ms_[i]);
       std::fprintf(stderr, "\n");
+    }
+  }
+  return proj;
+}
+
+const DeviceBuffer& Dit::forward(const DeviceBuffer& latents, std::uint32_t height, std::uint32_t width, float timestep,
+                                 const std::vector<Row>& rows) {
+  return forward_impl(nullptr, &latents, height, width, timestep, rows);
+}
+
+void Dit::apply_sampler(DeviceBuffer& latents, const DeviceBuffer& pred, std::uint32_t height, std::uint32_t width,
+                        float cfg, float h, bool use_cfg) {
+  device_.make_current();
+  hip_block::cfg_velocity_euler(latents.as<float>(), pred.as<bf16>(), kDiTLatentChannels,
+                                static_cast<int>(std::uint64_t{height} * width), cfg, h, use_cfg, stream_.get());
+}
+
+std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, std::uint32_t height,
+                                             std::uint32_t width, float timestep, const std::vector<Row>& rows) {
+  const std::uint64_t hw = std::uint64_t{height} * width;
+  if (latents.size() != hw * kDiTLatentChannels) fail("forward: latents must be [128, h, w]");
+  const DeviceBuffer& proj = forward_impl(latents.data(), nullptr, height, width, timestep, rows);
+  stream_.synchronize();
+  std::vector<bf16> host_proj(rows.size() * hw * kDiTLatentChannels);
+  proj.download(host_proj.data(), host_proj.size() * kBf16);
+  std::vector<std::vector<float>> out(rows.size(), std::vector<float>(hw * kDiTLatentChannels));
+  for (std::size_t r = 0; r < rows.size(); ++r) {
+    const bf16* pr = host_proj.data() + r * hw * kDiTLatentChannels;
+    for (std::uint64_t p = 0; p < hw; ++p) {
+      for (std::uint32_t c = 0; c < kDiTLatentChannels; ++c) out[r][c * hw + p] = from_bf16(pr[p * kDiTLatentChannels + c]);
     }
   }
   return out;

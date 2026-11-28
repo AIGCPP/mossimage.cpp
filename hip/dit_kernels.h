@@ -17,6 +17,15 @@ namespace hip_block {
 void gemm_bias(bf16_bits* out, std::int64_t ldo, const bf16_bits* x, std::int64_t ldx, const bf16_bits* w, std::int64_t ldw,
                const bf16_bits* bias, int m, int n, int k, hipStream_t stream);
 
+// The sampler's latent round trip, on the device: lat is the sampler's fp32 [c, hw], tokens the DiT's bf16 [hw, c]
+// (transposed and rounded exactly as the host's to_bf16 did).
+void latents_to_tokens(const float* lat, bf16_bits* tokens, int c, int hw, hipStream_t stream);
+
+// One Euler step with CFG, in the sampler's op order: v = u + cfg * (c - u); lat += h * v. pred holds row 0's (cond)
+// and row 1's (uncond) bf16 [c, hw] head outputs; use_cfg false skips row 1 entirely.
+void cfg_velocity_euler(float* lat, const bf16_bits* pred, int c, int hw, float cfg, float h, bool use_cfg,
+                        hipStream_t stream);
+
 // residual[m, n] = bf16(residual + bf16(x · wᵀ + bias)): that linear, then a residual add (torch's x + y in bf16).
 void gemm_bias_residual(bf16_bits* residual, std::int64_t ldr, const bf16_bits* x, std::int64_t ldx, const bf16_bits* w,
                         std::int64_t ldw, const bf16_bits* bias, int m, int n, int k, hipStream_t stream);
