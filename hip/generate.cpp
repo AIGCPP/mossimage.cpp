@@ -71,6 +71,13 @@ int band_tile_px() {
 }  // namespace
 
 GenerateResult generate(Device& device, const GenerateRequest& r) {
+  const double t_start = now_s();
+  const std::uint64_t total_mem = device.info().total_memory;
+  GenerateResult out;
+  const auto sample_peak = [&] {
+    const std::uint64_t free = device.free_memory();
+    out.peak_device_bytes = std::max(out.peak_device_bytes, total_mem > free ? total_mem - free : 0);
+  };
   if (r.width == 0 || r.height == 0 || r.width % 16 != 0 || r.height % 16 != 0) fail("width and height must be multiples of 16");
   const std::uint32_t lh = r.height / 16, lw = r.width / 16;
   if (r.noise.size() != std::size_t{kDiTLatentChannels} * lh * lw) fail("noise must be [128, height / 16, width / 16]");
@@ -83,7 +90,6 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     if (r.progress) r.progress(stage, done, total);
   };
 
-  GenerateResult out;
   out.width = r.width;
   out.height = r.height;
   // A component may be a single safetensors file (--dit/--te/--vae) instead of the bundle's directory.
@@ -328,6 +334,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     }
     const std::vector<Dit::Row> cond_rows = {rows[0]};  // CFG truncation drops the uncond row in later steps
     out.dit_load_s = now_s() - t0;
+    sample_peak();
 
     t0 = now_s();
     std::vector<float> latents = r.noise;
@@ -336,6 +343,10 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     lat_dev.upload(latents.data(), latents.size() * sizeof(float));
     report("denoise", 0, steps);
     for (int s = 0; s < steps; ++s) {
+      if (r.cancelled && r.cancelled()) {
+        out.cancelled = true;
+        break;
+      }
       const auto si = static_cast<std::size_t>(s);
       // The latents and the prediction stay on the device; CFG and Euler run on the DiT's stream right after its head.
       // h is sigma_next - sigma rounded once from double, as in the engine's sampler.
@@ -343,17 +354,19 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       const DeviceBuffer& pred = dit.forward(lat_dev, lh, lw, r.timesteps[si], guided ? rows : cond_rows);
       const float h = static_cast<float>(static_cast<double>(r.sigmas[si + 1]) - static_cast<double>(r.sigmas[si]));
       dit.apply_sampler(lat_dev, pred, lh, lw, r.cfg, h, guided);
+      out.steps_run = s + 1;
       report("denoise", s + 1, steps);
     }
     lat_dev.download(latents.data(), latents.size() * sizeof(float));
     out.denoise_s = now_s() - t0;
+    sample_peak();
     out.latents = std::move(latents);
   }
   device.synchronize();
 
   // VAE decode, after handing the final latents to the caller (a failed decode keeps them).
   if (r.on_latents) r.on_latents(out.latents);
-  if (r.decode) {
+  if (r.decode && !out.cancelled) {
     const double t0 = now_s();
     report("vae", 0, 1);
     VaeDecodeStats vst;
@@ -371,38 +384,40 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
           return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, 8);
         return VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, workspace_budget);
       }();
-      std::fprintf(stderr, "moss-infer-hip: exact band-tiled VAE: %s\n", plan.describe().c_str());
+      if (r.verbose) std::fprintf(stderr, "moss-infer-hip: exact band-tiled VAE: %s\n", plan.describe().c_str());
       return vae->decode_tiled_exact(out.latents.data(), lh, lw, out.rgb, plan);
     };
     if (r.vae_tiled || force_tiled) {
-      std::fprintf(stderr, "moss-infer-hip: VAE decode: exact band tiling (%s)\n",
-                   r.vae_tiled ? "--vae-tiled"
-                               : r.memory_mode == MemoryMode::kMinMemory ? "--mode min_memory" : "explicit VRAM budget");
+      if (r.verbose)
+        std::fprintf(stderr, "moss-infer-hip: VAE decode: exact band tiling (%s)\n",
+                     r.vae_tiled ? "--vae-tiled"
+                                 : r.memory_mode == MemoryMode::kMinMemory ? "--mode min_memory" : "explicit VRAM budget");
       out.vae_decode_path = r.vae_tiled ? GenerateResult::VaeDecodePath::kTiledRequested
                             : r.memory_mode == MemoryMode::kMinMemory ? GenerateResult::VaeDecodePath::kTiledMinMemory
                                                                       : GenerateResult::VaeDecodePath::kTiledBudget;
       vst = tiled();
     } else {
-      std::fprintf(stderr, "moss-infer-hip: VAE decode: full frame\n");
+      if (r.verbose) std::fprintf(stderr, "moss-infer-hip: VAE decode: full frame\n");
       try {
         vst = vae->decode(out.latents.data(), lh, lw, out.rgb);
         out.vae_decode_path = GenerateResult::VaeDecodePath::kFull;
       } catch (const std::exception& e) {
-        std::fprintf(stderr, "moss-infer-hip: full VAE decode failed (%s); falling back to exact band tiling\n",
-                     e.what());
+        std::fprintf(stderr, "warning: full VAE decode failed (%s); falling back to exact band tiling\n", e.what());
         out.vae_decode_note = e.what();
         out.vae_decode_path = GenerateResult::VaeDecodePath::kTiledFallback;
         vst = tiled();
       }
     }
-    if (!vst.profile.empty()) {
+    if (r.verbose && !vst.profile.empty()) {
       std::fprintf(stderr, "[vae-op]");
       for (const auto& [name, ms] : vst.profile) std::fprintf(stderr, " %s=%.0fms", name.c_str(), ms);
       std::fprintf(stderr, "\n");
     }
     out.vae_s = now_s() - t0;
+    sample_peak();
     report("vae", 1, 1);
   }
+  out.total_s = now_s() - t_start;
   return out;
 }
 

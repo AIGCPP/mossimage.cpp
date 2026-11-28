@@ -49,11 +49,14 @@ struct GenerateRequest {
   // ("reference") DiT does not allocate those buffers.
   bool int8_dit = true;
   bool decode = true;  // false: stop at the final latents
+  bool verbose = false;  // print the HIP-only device/copy/progress details (off matches the CUDA CLI's output)
   bool vae_tiled = false;  // --vae-tiled: decode in tiles; MI_HIP_VAE_BAND_TILE_PX sets the band height
   // Called with the final latents before the decode.
   std::function<void(const std::vector<float>& latents)> on_latents;
   // stage: "text encoder", "denoise", "vae"; done of total within it.
   std::function<void(const char* stage, int done, int total)> progress;
+  // Called before each sampling step; returning true stops the loop (SIGINT in the CLI).
+  std::function<bool()> cancelled;
 };
 
 struct GenerateResult {
@@ -61,6 +64,10 @@ struct GenerateResult {
   std::vector<std::uint8_t> rgb;  // [height, width, 3]; empty without the decode
   std::vector<float> latents;     // the final latents, f32 [128, height / 16, width / 16]
   double text_encoder_s = 0, text_encoder_load_s = 0, dit_load_s = 0, denoise_s = 0, vae_s = 0;
+  bool cancelled = false;                 // stopped by GenerateRequest::cancelled
+  int steps_run = 0;                      // sampling steps actually executed
+  double total_s = 0;                     // wall time of generate(), as in the CUDA CLI's summary
+  std::uint64_t peak_device_bytes = 0;    // largest observed device footprint, sampled after each phase
   // Which VAE path actually ran, including the reason when tiling was used instead of a full decode.
   enum class VaeDecodePath { kNone, kFull, kTiledRequested, kTiledBudget, kTiledMinMemory, kTiledFallback };
   VaeDecodePath vae_decode_path = VaeDecodePath::kNone;
