@@ -53,6 +53,7 @@ class File {
   bool direct_ = false;     // FILE_FLAG_NO_BUFFERING, opt-in with MI_HIP_DIRECT_IO; falls back if unsupported
   void* handle_buffered_ = nullptr;  // for the final partial sector (unbuffered I/O needs whole sectors)
   std::uint64_t file_size_ = 0;
+  std::uint32_t sector_ = 512;  // queried from the volume; unbuffered I/O must be a multiple of it
   mutable void* map_handle_ = nullptr;
 #else
   int fd_ = -1;

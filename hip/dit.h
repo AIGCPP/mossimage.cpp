@@ -86,7 +86,7 @@ class Dit {
   std::vector<std::vector<float>> forward(const std::vector<float>& latents, std::uint32_t height, std::uint32_t width,
                                           float timestep, const std::vector<Row>& rows);
   // The same step with the sampler's latents already on the device. Returns the bf16 head projection bits
-  // [rows, 128, height * width] in the DiT's scratch; the caller runs cfg_velocity_euler on it before the next step.
+  // [rows, height * width, 128] in the DiT's scratch; the caller runs cfg_velocity_euler on it before the next step.
   const DeviceBuffer& forward(const DeviceBuffer& latents, std::uint32_t height, std::uint32_t width, float timestep,
                               const std::vector<Row>& rows);
   // CFG + Euler on the DiT's stream, immediately after forward()'s bf16 head output.
@@ -142,9 +142,10 @@ class Dit {
   DeviceBuffer lora_t32_, lora_delta_;  // the LoRA side branch: x · Aᵀ and (x · Aᵀ) · Bᵀ
 
   // First-Block Cache (opt-in): video-token snapshots and residuals, one entry per row of the last full forward.
-  DeviceBuffer cache_x0_, cache_x1_, cache_r0_, cache_r0_prev_, cache_R_, cache_diff_;
+  DeviceBuffer cache_x0_, cache_x1_, cache_r0_, cache_r0_prev_, cache_R_, cache_diff_, cache_sums_;
   std::vector<const DeviceBuffer*> cache_text_;
   std::vector<SkipSet> cache_skip_;
+  std::vector<std::uint32_t> cache_length_;
   bool cache_valid_ = false;
 
   std::vector<std::unique_ptr<Event>> events_;  // time_ops

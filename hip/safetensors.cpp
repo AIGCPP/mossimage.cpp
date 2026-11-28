@@ -232,57 +232,66 @@ std::string utf8(const std::filesystem::path& p) {
 // CreateFileW with FILE_FLAG_OVERLAPPED: each call carries its own offset and event, so the reader threads in the text
 // encoder and LoRA loader can keep several reads in flight on one handle instead of serializing on a file position.
 void read_at(HANDLE h, void* dst, std::uint64_t offset, std::uint64_t bytes, const std::string& path, bool direct,
-             HANDLE fallback, std::uint64_t file_size) {
-  constexpr std::uint64_t kSector = 512;
-  // The last sector of a file is usually partial and unbuffered I/O cannot read it; use the buffered handle for that
-  // one request instead of truncating the tensor.
-  const std::uint64_t first = offset / kSector * kSector;
-  if (direct && file_size != 0 && first + (offset - first + bytes + kSector - 1) / kSector * kSector > file_size) {
-    h = fallback;
-    direct = false;
-  }
-  // FILE_FLAG_NO_BUFFERING needs sector-aligned offsets, sizes and memory. Safetensors tensor offsets are not aligned
-  // (the JSON header has a variable size), so round the request out to sectors, read into an aligned scratch buffer,
-  // then copy just the requested bytes to the caller.
+             HANDLE fallback, std::uint64_t file_size, std::uint32_t sector) {
+  // One event per reader thread, not per read: the TE and LoRA readers issue many small reads and creating a kernel
+  // handle for each one costs more than the overlap saves on a warm cache.
+  struct ThreadEvent {
+    HANDLE e = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    ~ThreadEvent() {
+      if (e != nullptr) ::CloseHandle(e);
+    }
+  };
+  static thread_local ThreadEvent ev;
+  if (ev.e == nullptr) fail("CreateEvent failed for " + path);
+
+  const std::uint64_t first = offset / sector * sector;
+  const bool partial_tail = file_size != 0 &&
+                            first + (offset - first + bytes + sector - 1) / sector * sector > file_size;
   std::vector<char> scratch;
-  std::uint64_t aligned_offset = offset, aligned_bytes = bytes, delta = 0;
-  char* aligned = nullptr;
-  if (direct) {
-    aligned_offset = offset / kSector * kSector;
-    delta = offset - aligned_offset;
-    aligned_bytes = (delta + bytes + kSector - 1) / kSector * kSector;
-    scratch.resize(static_cast<std::size_t>(aligned_bytes + kSector));
-    const auto addr = reinterpret_cast<std::uintptr_t>(scratch.data());
-    aligned = scratch.data() + static_cast<std::size_t>((kSector - addr % kSector) % kSector);
-  }
-  auto* out = direct ? aligned : static_cast<char*>(dst);
-  std::uint64_t at = aligned_offset, left = aligned_bytes;
-  while (left > 0) {
-    const DWORD want = static_cast<DWORD>(left < (std::uint64_t{1} << 30) ? left : (std::uint64_t{1} << 30));
-    // One event per reader thread, not per read: the TE and LoRA readers issue many small reads and creating a kernel
-    // handle for each one costs more than the overlap saves on a warm cache.
-    struct ThreadEvent {
-      HANDLE e = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-      ~ThreadEvent() {
-        if (e != nullptr) ::CloseHandle(e);
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    // The last sector is usually partial, and a filesystem may reject unbuffered I/O at read time even though the
+    // handle opened; both fall back once to the buffered handle instead of failing the load.
+    const bool use_direct = direct && attempt == 0 && !partial_tail;
+    HANDLE use_h = use_direct ? h : (fallback != nullptr ? fallback : h);
+    std::uint64_t aligned_offset = offset, aligned_bytes = bytes, delta = 0;
+    char* aligned = nullptr;
+    if (use_direct) {
+      aligned_offset = first;
+      delta = offset - aligned_offset;
+      aligned_bytes = (delta + bytes + sector - 1) / sector * sector;
+      scratch.resize(static_cast<std::size_t>(aligned_bytes + sector));
+      const auto addr = reinterpret_cast<std::uintptr_t>(scratch.data());
+      aligned = scratch.data() + static_cast<std::size_t>((sector - addr % sector) % sector);
+    }
+    char* out = use_direct ? aligned : static_cast<char*>(dst);
+    std::uint64_t at = aligned_offset, left = aligned_bytes;
+    bool ok = true;
+    while (left > 0) {
+      const DWORD want = static_cast<DWORD>(left < (std::uint64_t{1} << 30) ? left : (std::uint64_t{1} << 30));
+      OVERLAPPED ov{};
+      ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
+      ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+      ov.hEvent = ev.e;
+      ::ResetEvent(ev.e);
+      // An overlapped ReadFile may complete synchronously (TRUE with the byte count in lpNumberOfBytesRead); only the
+      // pending path needs GetOverlappedResult. Passing nullptr for the count used to turn that into a failure.
+      DWORD got = 0;
+      BOOL done = ::ReadFile(use_h, out, want, &got, &ov);
+      if (!done && ::GetLastError() == ERROR_IO_PENDING) done = ::GetOverlappedResult(use_h, &ov, &got, TRUE);
+      if (!done || got == 0) {
+        ok = false;
+        break;
       }
-    };
-    static thread_local ThreadEvent ev;
-    if (ev.e == nullptr) fail("CreateEvent failed for " + path);
-    OVERLAPPED ov{};
-    ov.Offset = static_cast<DWORD>(at & 0xFFFFFFFFu);
-    ov.OffsetHigh = static_cast<DWORD>(at >> 32);
-    ov.hEvent = ev.e;
-    ::ResetEvent(ev.e);
-    DWORD got = 0;
-    BOOL ok = ::ReadFile(h, out, want, nullptr, &ov);
-    if (!ok && ::GetLastError() == ERROR_IO_PENDING) ok = ::GetOverlappedResult(h, &ov, &got, TRUE);
-    if (!ok || got == 0) fail("read failed or hit the end of " + path);
-    out += got;
-    at += got;
-    left -= got;
+      out += got;
+      at += got;
+      left -= got;
+    }
+    if (ok) {
+      if (use_direct) std::memcpy(dst, aligned + delta, static_cast<std::size_t>(bytes));
+      return;
+    }
+    if (!use_direct || attempt == 1) fail("read failed or hit the end of " + path);
   }
-  if (direct) std::memcpy(dst, aligned + delta, static_cast<std::size_t>(bytes));
 }
 
 void close_handle(HANDLE h) {
@@ -351,6 +360,12 @@ File::File(const std::filesystem::path& file) : path_(utf8(file)) {
       }
     } else {
       file_size_ = static_cast<std::uint64_t>(size.QuadPart);
+      DWORD per_cluster = 0, bytes_per_sector = 0, free_clusters = 0, total_clusters = 0;
+      const std::wstring root = file.root_path().wstring();
+      if (!root.empty() && ::GetDiskFreeSpaceW(root.c_str(), &per_cluster, &bytes_per_sector, &free_clusters,
+                                                &total_clusters) &&
+          bytes_per_sector != 0 && (bytes_per_sector & (bytes_per_sector - 1)) == 0)
+        sector_ = bytes_per_sector;  // 4Kn volumes reject the 512-byte assumption
     }
   }
   const HANDLE h = static_cast<HANDLE>(handle_);
@@ -363,7 +378,7 @@ File::File(const std::filesystem::path& file) : path_(utf8(file)) {
     std::uint64_t header_bytes = 0;
     unsigned char le[8];
 #ifdef _WIN32
-    read_at(h, le, 0, 8, path, direct_, static_cast<HANDLE>(handle_buffered_), file_size_);
+    read_at(h, le, 0, 8, path, direct_, static_cast<HANDLE>(handle_buffered_), file_size_, sector_);
 #else
     read_at(h, le, 0, 8, path);
 #endif
@@ -371,7 +386,7 @@ File::File(const std::filesystem::path& file) : path_(utf8(file)) {
     if (header_bytes == 0 || header_bytes > (std::uint64_t{100} << 20)) fail("implausible header size in " + path);
     std::string header(static_cast<std::size_t>(header_bytes), '\0');
 #ifdef _WIN32
-    read_at(h, header.data(), 8, header_bytes, path, direct_, static_cast<HANDLE>(handle_buffered_), file_size_);
+    read_at(h, header.data(), 8, header_bytes, path, direct_, static_cast<HANDLE>(handle_buffered_), file_size_, sector_);
 #else
     read_at(h, header.data(), 8, header_bytes, path);
 #endif
@@ -467,8 +482,8 @@ const TensorInfo& File::at(const std::string& name) const {
 void File::read(const TensorInfo& t, void* dst, std::uint64_t rel, std::uint64_t bytes) const {
   if (rel > t.bytes || bytes > t.bytes - rel) fail("read past the end of tensor " + t.name);
 #ifdef _WIN32
-  read_at(static_cast<HANDLE>(handle_), dst, t.offset + rel, bytes, path_, direct_, static_cast<HANDLE>(handle_buffered_),
-          file_size_);
+  read_at(static_cast<HANDLE>(handle_), dst, t.offset + rel, bytes, path_, direct_,
+          static_cast<HANDLE>(handle_buffered_), file_size_, sector_);
 #else
   read_at(fd_, dst, t.offset + rel, bytes, path_);
 #endif

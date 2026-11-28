@@ -490,6 +490,9 @@ Args parse(const std::vector<std::string>& argv) {
   if (!std::isfinite(a.flow_multiplier) || a.flow_multiplier <= 0) usage("--flow-multiplier must be positive and finite.");
   if (a.eta < 0 || a.s_noise < 0) usage("--eta and --s-noise must be nonnegative.");
   if (a.cfg_truncation < 0 || a.cfg_truncation > 1) usage("--cfg-truncation must be between 0 and 1.");
+  if (a.step_cache != "off" && a.step_cache != "fbcache") usage("--step-cache takes off or fbcache.");
+  if (a.step_cache_threshold < 0) usage("--step-cache-threshold must be nonnegative.");
+  if (a.step_cache == "off" && a.step_cache_threshold != 0) note("--step-cache-threshold (without --step-cache fbcache)");
   if (a.slg_scale < 0 || a.slg_start < 0 || a.slg_stop > 1 || a.slg_start >= a.slg_stop) {
     usage("--slg-scale must be nonnegative and 0 <= --slg-start < --slg-stop <= 1.");
   }

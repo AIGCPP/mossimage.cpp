@@ -16,7 +16,6 @@
 #include <windows.h>
 #endif
 
-#include "dit_kernels.h"
 #include "lora.h"
 #include "text_encoder.h"
 #include "vae.h"
@@ -178,7 +177,12 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       text_rows += length;
       longest = std::max(longest, length);
     }
-    return Dit::activation_bytes(tokens, lengths.size(), hw, int8, lora.has_value()) +
+    // The opt-in First-Block Cache keeps five bf16 video-token snapshots per row (x0, x1, r0, prev r0, tail residual),
+    // plus a two-float reduction; charge them so an FBCache run cannot be planned out of memory.
+    const std::uint64_t fb = r.step_cache_threshold > 0
+                                 ? 5 * hw * std::uint64_t{kDiTDim} * kBf16 * lengths.size() + 2 * sizeof(float)
+                                 : 0;
+    return Dit::activation_bytes(tokens, lengths.size(), hw, int8, lora.has_value()) + fb +
            longest * (kDiTTextDim + 2 * std::uint64_t{kDiTFfnDim}) * kBf16 + text_rows * kDiTDim * kBf16;
   };
   struct DitPlan {
@@ -338,10 +342,13 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     // fallback, not a memory prediction. The exact band decoder is byte-identical to the full decode.
     const auto tiled = [&]() -> VaeDecodeStats {
       // An explicit band height in MI_HIP_VAE_BAND_TILE_PX still fixes it; otherwise pick the cheapest exact schedule
-      // that fits the memory left after the weights, instead of the smallest-memory one.
+      // that fits the remaining workspace: a hard --vram-budget must be respected, otherwise what the device has free.
+      const std::uint64_t workspace_budget =
+          budget_limit != 0 && budget_limit > vae->weight_bytes() ? budget_limit - vae->weight_bytes()
+                                                                  : device.free_memory();
       const VaeTilePlan plan = explicit_tile
                                    ? VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px())
-                                   : VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, device.free_memory());
+                                   : VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, workspace_budget);
       std::fprintf(stderr, "moss-infer-hip: exact band-tiled VAE: %s\n", plan.describe().c_str());
       return vae->decode_tiled_exact(out.latents.data(), lh, lw, out.rgb, plan);
     };

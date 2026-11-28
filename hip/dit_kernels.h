@@ -22,15 +22,17 @@ void gemm_bias(bf16_bits* out, std::int64_t ldo, const bf16_bits* x, std::int64_
 void latents_to_tokens(const float* lat, bf16_bits* tokens, int c, int hw, hipStream_t stream);
 
 // One Euler step with CFG, in the sampler's op order: v = u + cfg * (c - u); lat += h * v. pred holds row 0's (cond)
-// and row 1's (uncond) bf16 [c, hw] head outputs; use_cfg false skips row 1 entirely.
+// and row 1's (uncond) bf16 [hw, c] head outputs; use_cfg false skips row 1 entirely.
 void cfg_velocity_euler(float* lat, const bf16_bits* pred, int c, int hw, float cfg, float h, bool use_cfg,
                         hipStream_t stream);
 
-// First-Block Cache helpers on bf16 bits: out = bf16(x - base), x = bf16(x + delta), and
-// sums[0] = sum |r - prev|, sums[1] = sum |prev| (sums must be zeroed by the caller).
+// First-Block Cache helpers on bf16 bits: out = bf16(x - base), x = bf16(x + delta), and the relative residual
+// change: partials[2 * block] = sum |r - prev|, partials[2 * block + 1] = sum |prev|, reduced into
+// sums[0] / sums[1]. A per-block private accumulation avoids two contended global atomics per element.
 void cache_sub(const bf16_bits* x, const bf16_bits* base, bf16_bits* out, std::int64_t n, hipStream_t stream);
 void cache_add_inplace(bf16_bits* x, const bf16_bits* delta, std::int64_t n, hipStream_t stream);
-void cache_diff(const bf16_bits* r, const bf16_bits* prev, float* sums, std::int64_t n, hipStream_t stream);
+void cache_diff(const bf16_bits* r, const bf16_bits* prev, float* partials, float* sums, int blocks, std::int64_t n,
+                hipStream_t stream);
 
 // residual[m, n] = bf16(residual + bf16(x · wᵀ + bias)): that linear, then a residual add (torch's x + y in bf16).
 void gemm_bias_residual(bf16_bits* residual, std::int64_t ldr, const bf16_bits* x, std::int64_t ldx, const bf16_bits* w,

@@ -230,8 +230,8 @@ struct CfgEulerArgs {
   bool use_cfg;
 };
 
-// sampler_kernels.h's cfg_velocity + velocity_euler, in that order and with the same fp32 rounding. pred is laid out
-// [row, c, hw] but indexed as the host's [row][c * hw + p] so each element's read order is unchanged.
+// sampler_kernels.h's cfg_velocity + velocity_euler, in that order and with the same fp32 rounding. The head produces
+// bf16 [row, hw, c]; i = c * hw + p addresses pred[i] = pred[p * c + ch], matching the host's [row][c * hw + p].
 __global__ void cfg_euler_kernel(const CfgEulerArgs a) {
   const std::int64_t n = static_cast<std::int64_t>(a.c) * a.hw;
   for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
@@ -290,20 +290,33 @@ void cache_add_inplace(bf16_bits* x, const bf16_bits* delta, std::int64_t n, hip
   cache_vec(x, delta, x, n, false, stream);
 }
 
-__global__ void cache_diff_kernel(const bf16_bits* r, const bf16_bits* prev, float* sums, std::int64_t n) {
+__global__ void cache_diff_partial(const bf16_bits* r, const bf16_bits* prev, float* partials, std::int64_t n) {
+  float num = 0.0f, den = 0.0f;
   for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
        i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
     const float a = f(r[i]), b = f(prev[i]);
-    ::atomicAdd(&sums[0], fabsf(a - b));
-    ::atomicAdd(&sums[1], fabsf(b));
+    num += fabsf(a - b);
+    den += fabsf(b);
   }
+  partials[2 * blockIdx.x] = num;
+  partials[2 * blockIdx.x + 1] = den;
 }
 
-void cache_diff(const bf16_bits* r, const bf16_bits* prev, float* sums, std::int64_t n, hipStream_t stream) {
-  if (n <= 0) return;
-  const std::int64_t wanted = (n + 255) / 256;
-  cache_diff_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(r, prev,
-                                                                                                            sums, n);
+__global__ void cache_diff_finish(const float* partials, float* sums, int blocks) {
+  float num = 0.0f, den = 0.0f;
+  for (int b = 0; b < blocks; ++b) {
+    num += partials[2 * b];
+    den += partials[2 * b + 1];
+  }
+  sums[0] = num;
+  sums[1] = den;
+}
+
+void cache_diff(const bf16_bits* r, const bf16_bits* prev, float* partials, float* sums, int blocks, std::int64_t n,
+                hipStream_t stream) {
+  if (n <= 0 || blocks <= 0) return;
+  cache_diff_partial<<<dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream>>>(r, prev, partials, n);
+  cache_diff_finish<<<dim3(1), dim3(1), 0, stream>>>(partials, sums, blocks);
   check_launch("cache_diff");
 }
 
