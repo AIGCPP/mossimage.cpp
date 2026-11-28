@@ -24,6 +24,7 @@ struct GenerateRequest {
   std::filesystem::path model_dir;  // MOSS-Image directory: tokenizer/ and the configs
   // Optional single-file overrides; empty: the corresponding directory under model_dir.
   std::filesystem::path dit_file, te_file, vae_file;
+  std::filesystem::path time_embedding_file;  // optional distill-bundle step embedder replacement
   struct LoraSpec {
     std::filesystem::path file;
     float strength = 1.0f;

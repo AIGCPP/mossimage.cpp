@@ -56,6 +56,7 @@ The flags are those of `moss-infer generate` that the backend runs, with the sam
 | `--tier reference\|high` | bf16 GEMMs and exact attention, or the loaded file's GEMMs with 8-bit attention (`turbo` is not a HIP tier) |
 | `--sampler NAME` | `euler`, `ab2`, `euler_ancestral`, `heun`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde`, `res_multistep` (`--eta`, `--s-noise` for the stochastic ones) |
 | `--lora FILE [--lora-scale S]` | repeatable; adapters on the same site are summed in one side branch |
+| `--time-embedding FILE` | a distill bundle's replacement step embedder (fp32 MLP and modulation) |
 | `--preview FILE [--preview-every N]` | rewrite a linear latent-preview PNG every N steps, without a VAE decode |
 | `--mode max_speed\|balanced\|min_memory` | resident DiT blocks; `min_memory` streams them all from the file and tiles the VAE |
 | `--cfg-truncation X`, `--step-cache off\|fbcache` | opt-in lossy accelerators (off by default) |

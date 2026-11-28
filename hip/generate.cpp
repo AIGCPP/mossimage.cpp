@@ -22,6 +22,7 @@
 #include "sampler.h"
 #include "safetensors.h"
 #include "text_encoder.h"
+#include "time_embedding.h"
 #include "vae.h"
 
 namespace mi::hip {
@@ -336,6 +337,10 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     return out;
   }
 
+  // The replacement step embedder is loaded once and kept alive through the DiT's steps.
+  std::optional<TimeEmbedding> time_embedding;
+  if (!r.time_embedding_file.empty()) time_embedding.emplace(load_time_embedding(r.time_embedding_file));
+
   // DiT: resident, the text refiner once per prompt, then the steps.
   {
     double t0 = now_s();
@@ -346,6 +351,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     options.device_budget = p.weights;  // >= Dit::minimum_weight_bytes(), so never 0 (every block resident)
     options.lora = lora.has_value() ? &*lora : nullptr;
     options.step_cache_threshold = r.step_cache_threshold;
+    options.time_embedding = time_embedding.has_value() ? &*time_embedding : nullptr;
     Dit dit(device, component(r.dit_file, "transformer"), options);
     out.dit_resident_blocks = dit.resident_blocks();
     // What is left must hold the activations; the reserve absorbs the runtime's own allocations and the rounding.

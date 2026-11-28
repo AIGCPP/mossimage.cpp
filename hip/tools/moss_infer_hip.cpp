@@ -90,7 +90,7 @@ struct LoraSpec {
 };
 
 struct Args {
-  fs::path model, out_png, out_latent, dit, te, vae, json_report, params;
+  fs::path model, out_png, out_latent, dit, te, vae, json_report, params, time_embedding;
   std::string prompt, negative;
   std::vector<LoraSpec> loras;  // --lora may be repeated; --lora-scale sets the most recent file's strength
   std::string lora_placement;
@@ -100,7 +100,7 @@ struct Args {
   // backend (they are recorded and reported); the ones that change the sampling maths are passed to generate().
   std::string sampler = "euler", scheduler = "moss", noise_layout = "official", noise_source = "philox";
   std::string mode = "max_speed", attention = "auto", dit_blocks = "fused", cache_dir, te_host_pin = "auto";
-  std::string init_image, mask, resize = "crop", hires, distill, time_embedding, dataspace;
+  std::string init_image, mask, resize = "crop", hires, distill, dataspace;
   double flow_multiplier = 1.0, eta = 0.0, s_noise = 1.0;
   double slg_scale = 0.0, slg_start = 0.0, slg_stop = 1.0, cfg_truncation = 1.0;
   double step_cache_threshold = 0.0;
@@ -421,7 +421,7 @@ void apply_flag(Args& a, const std::string& f, const std::string& v) {
     else if (f == "--hires-strength") a.hires_strength = static_cast<float>(number(f, v));
     else if (f == "--hires-steps") a.hires_steps = int32(f, v);
     else if (f == "--distill") a.distill = v;
-    else if (f == "--time-embedding") a.time_embedding = v;
+    else if (f == "--time-embedding") a.time_embedding = util::path_from_utf8(v);
     else if (f == "--dataspace") a.dataspace = v;
     else if (f == "--then-prompt") a.then_prompts.push_back(v);
     else if (f == "--control") a.control_files.push_back(v);
@@ -492,7 +492,7 @@ Args parse(const std::vector<std::string>& argv) {
   if (!a.references.empty()) note("--reference");
   if (!a.init_image.empty() || !a.mask.empty()) note("--init-image/--mask");
   if (!a.hires.empty()) note("--hires");
-  if (!a.distill.empty() || !a.time_embedding.empty()) note("--distill/--time-embedding");
+  if (!a.distill.empty()) note("--distill");
   if (!a.dataspace.empty()) note("--dataspace");
   if (a.noise_source != "philox") note("--noise-source");
   const bool stochastic = a.sampler == "euler_ancestral" || a.sampler == "dpmpp_2m_sde" || a.sampler == "er_sde";
@@ -591,7 +591,7 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   if (a.verbose && !a.quiet)
     std::fprintf(stderr, "hip: device %d, %s (%s); kernels: %s, %s\n", device.info().index, device.info().name.c_str(),
                  device.info().arch.c_str(), hip::build_target(), hip_block::leaf_name());
-  for (const fs::path* p : {&a.dit, &a.te, &a.vae}) {
+  for (const fs::path* p : {&a.dit, &a.te, &a.vae, &a.time_embedding}) {
     if (!p->empty() && !fs::is_regular_file(*p)) {
       throw std::runtime_error("moss-infer-hip: file not found: " + util::path_utf8(*p));
     }
@@ -613,6 +613,7 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   g.dit_file = a.dit;
   g.te_file = a.te;
   g.vae_file = a.vae;
+  g.time_embedding_file = a.time_embedding;
   for (const LoraSpec& l : a.loras) g.loras.push_back({l.file, l.strength});
   tok::PromptTokenReport cond_report, uncond_report;
   g.cond_ids = tok::encode_moss_prompt_report(tokenizer, a.prompt, static_cast<std::size_t>(a.max_seq), cond_report);
@@ -729,6 +730,8 @@ int run(const Args& a, std::string* report_doc = nullptr) {
       m.width = a.width;
       m.height = a.height;
       m.extra.emplace_back("noise_layout", pipeline::noise_layout_name(pipeline::parse_noise_layout(a.noise_layout)));
+      if (!a.time_embedding.empty())
+        m.extra.emplace_back("time_embedding", util::path_utf8(util::path_key(a.time_embedding).filename()));
       m.extra.emplace_back("attention", g.int8_dit ? "q8_fp16" : "exact");
       m.extra.emplace_back("backend", "hip " + device.info().arch);
       text = pipeline::generation_text_chunks(m);
@@ -793,7 +796,9 @@ int run(const Args& a, std::string* report_doc = nullptr) {
            str(lossy ? (a.step_cache == "off" ? "cfg_truncation" : "fbcache") : "off") +
            ", \"step_cache_threshold\": " + (a.step_cache == "off" ? "null" : num(a.step_cache_threshold)) +
            ", \"cfg_truncated_steps\": 0, \"step_cache_calls\": 0, \"step_cache_reused\": 0, \"warnings\": []},\n";
-    doc += " \"quality\": {\"tier\": " + str(a.tier) + ", \"config\": {\"dit_precision\": " +
+    doc += " \"quality\": {\"tier\": " + str(a.tier) + ", \"time_embedding\": " +
+           (a.time_embedding.empty() ? std::string("null") : path(a.time_embedding)) +
+           ", \"config\": {\"dit_precision\": " +
            str(g.int8_dit ? "int8_convrot" : "bf16") + ", \"attention\": " + str(attention) +
            ", \"te_precision\": \"int8_convrot\"}, \"gpu_arch\": " + str(device.info().arch) +
            ", \"dit\": {\"path\": " + str(dit_path) + ", \"bytes\": " + std::to_string(bytes(a.dit)) +

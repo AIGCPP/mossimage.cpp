@@ -7,12 +7,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_map>
 #include <string>
 
 #include "bf16_gemm.h"
 #include "dit_kernels.h"
 #include "safetensors.h"
 #include "te_dequant.h"
+#include "time_embedding.h"
+#include "time_embedding_kernels.h"
 #include "weights/quant/quant_codec.h"
 
 namespace mi::hip {
@@ -271,6 +274,37 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
                        "text_embedder.proj.bias"},
                       global_shapes());
   g_ = {a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]};
+
+  // A replacement embedder needs the modulation biases as fp32: the file's, or the model's own widened from bf16.
+  // These are tiny (8 * 3072 floats) and are uploaded once; the model's bf16 weights stay on the device.
+  if (options_.time_embedding != nullptr) {
+    const TimeEmbedding& te = *options_.time_embedding;
+    // Validate a caller-supplied replacement before dereferencing it; the CLI's loader already checks these, but
+    // DitOptions is a public API and a malformed struct must fail with a clear message, not read out of bounds.
+    const auto sized = [](const std::vector<float>& v, std::size_t n) { return v.size() == n; };
+    if (!sized(te.w0, static_cast<std::size_t>(kDim) * kDiTFreqDim) || !sized(te.b0, kDim) ||
+        !sized(te.w2, static_cast<std::size_t>(kDim) * kDim) || !sized(te.b2, kDim) ||
+        !(te.mod_bias.empty() || sized(te.mod_bias, static_cast<std::size_t>(6) * kDim)) ||
+        !(te.head_bias.empty() || sized(te.head_bias, static_cast<std::size_t>(2) * kDim)))
+      fail("time embedding replacement tensors have unexpected sizes");
+    std::vector<float> biases(static_cast<std::size_t>(8) * kDim);
+    const auto own = [&](const std::uint16_t* dev, std::size_t at, std::size_t count) {
+      std::vector<std::uint16_t> raw(count);
+      check(hipMemcpy(raw.data(), dev, count * sizeof(std::uint16_t), hipMemcpyDeviceToHost), "hipMemcpy time bias");
+      for (std::size_t i = 0; i < count; ++i) biases[at + i] = mi::quant::bf16_to_float(raw[i]);
+    };
+    if (te.mod_bias.empty())
+      own(g_.mod_b, 0, static_cast<std::size_t>(6) * kDim);
+    else
+      std::copy(te.mod_bias.begin(), te.mod_bias.end(), biases.begin());
+    if (te.head_bias.empty())
+      own(g_.head_b, static_cast<std::size_t>(6) * kDim, static_cast<std::size_t>(2) * kDim);
+    else
+      std::copy(te.head_bias.begin(), te.head_bias.end(), biases.begin() + static_cast<std::size_t>(6) * kDim);
+    te_bias_ = DeviceBuffer(biases.size() * sizeof(float));
+    te_bias_.upload(biases.data(), biases.size() * sizeof(float));
+    te_time_ = DeviceBuffer(static_cast<std::size_t>(kDim) * sizeof(float));
+  }
 
   // The refiner's ffn_up and ffn_gate (and their biases) back to back form the [hidden | gate] weight of one GEMM, as the
   // engine fuses them.
@@ -599,6 +633,29 @@ DeviceBuffer Dit::encode_text(const std::vector<std::uint16_t>& embeds, std::uin
 }
 
 void Dit::stage_time(float timestep) {
+  te_active_ = options_.time_embedding != nullptr;
+  if (te_active_) {
+    // The published distill embedder: fp32 sinusoid and MLP with double sums, then fp32 modulation matvecs against
+    // the model's bf16 weights and the replacement biases, rounding to bf16 once at the end.
+    // As in the CUDA engine: one fp32 time vector per distinct timestep, cached for the run (256 entries).
+    std::uint32_t key = 0;
+    std::memcpy(&key, &timestep, sizeof key);
+    auto it = te_cache_.find(key);
+    if (it == te_cache_.end()) {
+      if (te_cache_.size() >= 256) te_cache_.clear();
+      it = te_cache_.emplace(key, time_vector_fp32(*options_.time_embedding, timestep)).first;
+    }
+    const std::vector<float>& time = it->second;
+    te_time_.upload(time.data(), time.size() * sizeof(float));
+    DeviceBuffer& mod = scratch(mod_, static_cast<std::size_t>(6) * kDim * kBf16);
+    DeviceBuffer& head = scratch(head_, static_cast<std::size_t>(2) * kDim * kBf16);
+    const hipStream_t st = stream_.get();
+    const float* bias = te_bias_.as<float>();
+    time_modulate_f32(g_.mod_w, te_time_.as<float>(), bias, mod.as<bf16>(), 6 * kDim, static_cast<int>(kDim), st);
+    time_modulate_f32(g_.head_w, te_time_.as<float>(), bias + 6 * kDim, head.as<bf16>(), 2 * kDim, static_cast<int>(kDim),
+                      st);
+    return;
+  }
   // P:232-241: a float64 sinusoid rounded to fp32 then bf16 (the .float() and back are exact); time_modulation() runs the
   // bf16 MLP on it.
   constexpr int kHalf = kDiTFreqDim / 2;
@@ -617,6 +674,7 @@ void Dit::stage_time(float timestep) {
 }
 
 void Dit::time_modulation() {
+  if (te_active_) return;  // stage_time() already computed mod and head in fp32 for the replacement embedder
   DeviceBuffer &t_in = t_in_, &hidden = hidden_, &time = time_, &mod = mod_, &head = head_;
   const hipStream_t st = stream_.get();
   hip_block::gemm_bias(hidden.as<bf16>(), kDim, t_in.as<bf16>(), kDiTFreqDim, g_.time0_w, kDiTFreqDim, g_.time0_b, 1, kDim,

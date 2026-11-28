@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 #include "hip_block.h"
@@ -42,6 +43,8 @@ inline constexpr int kDiTLatentChannels = 128;
 
 using SkipSet = std::bitset<kDiTLayers>;
 
+struct TimeEmbedding;
+
 struct DitOptions {
   // Device memory the weights may take, in bytes; 0: every block resident. Blocks past it are copied into a device slot
   // before they run (two slots, counted in the budget), every step: INT8 from the file ring, bf16 from pinned host copies.
@@ -52,6 +55,8 @@ struct DitOptions {
   const Lora* lora = nullptr;
   // First-Block Cache: skip blocks 1..N when block 0's residual barely changed. 0 disables it (the default).
   float step_cache_threshold = 0.0f;
+  // Optional replacement step embedder from a distill bundle, computed in fp32. The object must outlive the Dit.
+  const TimeEmbedding* time_embedding = nullptr;
 };
 
 class Dit {
@@ -157,6 +162,9 @@ class Dit {
 
   DeviceBuffer x_, y_, qkv_, attn_, ffn_, rope_, tokens_, proj_, up_gate_, embeds_, pack_, pack_attn_, cu_;
   DeviceBuffer mod_, head_, t_in_, hidden_, time_;
+  DeviceBuffer te_time_, te_bias_;  // replacement embedder's fp32 time vector and the 8 kDim modulation biases
+  std::unordered_map<std::uint32_t, std::vector<float>> te_cache_;  // fp32 time vectors, keyed by timestep bits
+  bool te_active_ = false;
   DeviceBuffer i8_y_, i8_ffn_, i8_scale_, i8_ug_;  // the INT8 block's scratch
   DeviceBuffer i8_q_, i8_k_, i8_v_, i8_q_scale_, i8_k_scale_, i8_v_scale_, i8_part_, i8_v_fp16_;
   DeviceBuffer lora_t32_, lora_delta_;  // the LoRA side branch: x · Aᵀ and (x · Aᵀ) · Bᵀ

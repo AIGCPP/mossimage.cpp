@@ -24,6 +24,8 @@ SageAttention. The gfx1103 (and other matrix-core) paths are unchanged.
   PNG every N steps without decoding, as on CUDA
 - A process-local embedding cache reuses prompt sequences across
   `--then-prompt` follow-ups; an all-hit request skips the text encoder entirely
+- `--time-embedding FILE` installs a distill bundle's replacement step embedder,
+  computed in fp32 with the published bf16 modulation rounding
 - INT8 SageAttention-style attention: u8 probabilities on matrix-core devices, int8 Q/K with fp16 V on RDNA2
 - Accepts the `moss-infer generate` flag set, UTF-8 prompts, single-file
   `--dit`/`--te`/`--vae` overrides, varlen batches and high-resolution support.
