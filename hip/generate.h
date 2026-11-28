@@ -56,6 +56,10 @@ struct GenerateRequest {
   bool vae_tiled = false;  // --vae-tiled: decode in tiles; MI_HIP_VAE_BAND_TILE_PX sets the band height
   // Called with the final latents before the decode.
   std::function<void(const std::vector<float>& latents)> on_latents;
+  // Latent preview (opt-in): after step `step` of `total`, on every Nth step and always on the last, called with the
+  // preview image [width, height, 3]. No VAE decode is involved. 0 disables it; the default path pays no extra work.
+  int preview_every = 0;
+  std::function<void(int step, int total, int width, int height, const std::uint8_t* rgb)> on_preview;
   // stage: "text encoder", "denoise", "vae"; done of total within it.
   std::function<void(const char* stage, int done, int total)> progress;
   // Called before each sampling step; returning true stops the loop (SIGINT in the CLI).

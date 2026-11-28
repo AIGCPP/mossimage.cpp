@@ -17,6 +17,7 @@
 #include <windows.h>
 #endif
 
+#include "latent_preview.h"
 #include "lora.h"
 #include "sampler.h"
 #include "safetensors.h"
@@ -391,6 +392,45 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
                                static_cast<int>(hw), st);
       }
     };
+    // Latent preview is opt-in: its buffers and the per-step copy of the previous latents exist only when the caller
+    // asked for a preview, so the default path keeps its exact kernel sequence and memory footprint.
+    const int preview_every = std::max(1, r.preview_every);  // the CUDA engine clamps, rather than rejecting, small values
+    const bool preview_on = r.on_preview != nullptr;
+    const std::size_t preview_bytes = static_cast<std::size_t>(r.width) * r.height * 3;
+    DeviceBuffer prev_lat_dev, x0_dev, preview_rgb_dev, preview_ws;
+    std::vector<std::uint8_t> preview_host;
+    if (preview_on) {
+      prev_lat_dev = DeviceBuffer(bytes);
+      x0_dev = DeviceBuffer(bytes);
+      preview_rgb_dev = DeviceBuffer(preview_bytes);
+      preview_ws = DeviceBuffer(latent_preview::workspace_bytes(static_cast<int>(lh), static_cast<int>(lw)));
+      preview_host.resize(preview_bytes);
+      check(hipMemcpyAsync(prev_lat_dev.data(), lat_dev.data(), bytes, hipMemcpyDeviceToDevice, st),
+            "hipMemcpyAsync preview seed");
+    }
+    // The CUDA CLI estimates x0 from this step's effective velocity (the last step's latents are their own x0), writes
+    // the preview every N steps and on the last one, then keeps the current latents as the next step's `prev`.
+    const auto finish_step = [&](int step) {
+      out.steps_run = step;
+      report("denoise", step, steps);
+      if (!preview_on) return;
+      const std::size_t si = static_cast<std::size_t>(step);
+      if (step % preview_every == 0 || step == steps) {
+        const double s_now = r.sigmas[si], s_prev = r.sigmas[si - 1];
+        const float c = s_prev != s_now ? static_cast<float>(s_now / (s_prev - s_now)) : 0.0f;
+        latent_preview::extrapolate(lat_dev.as<float>(), prev_lat_dev.as<float>(), c, x0_dev.as<float>(), n, st);
+        latent_preview::preview(x0_dev.as<float>(), static_cast<int>(lh), static_cast<int>(lw),
+                                preview_rgb_dev.as<std::uint8_t>(), static_cast<int>(r.height),
+                                static_cast<int>(r.width), preview_ws.data(), preview_ws.bytes(), st);
+        check(hipMemcpyAsync(preview_host.data(), preview_rgb_dev.data(), preview_bytes, hipMemcpyDeviceToHost, st),
+              "hipMemcpyAsync preview readback");
+        check(hipStreamSynchronize(st), "hipStreamSynchronize preview");  // the callback reads the host image now
+        r.on_preview(step, steps, static_cast<int>(r.width), static_cast<int>(r.height), preview_host.data());
+      }
+      if (step < steps)
+        check(hipMemcpyAsync(prev_lat_dev.data(), lat_dev.data(), bytes, hipMemcpyDeviceToDevice, st),
+              "hipMemcpyAsync preview prev");
+    };
     report("denoise", 0, steps);
     double h_prev = 0;
     for (int s = 0; s < steps; ++s) {
@@ -406,8 +446,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
         // Keep the original, bit-checked Euler path; the generic sampler path below is for the other algorithms.
         const float h0 = static_cast<float>(static_cast<double>(sigma_next) - static_cast<double>(sigma));
         dit.apply_sampler(lat_dev, head, lh, lw, r.cfg, h0, guided);
-        out.steps_run = s + 1;
-        report("denoise", s + 1, steps);
+        finish_step(s + 1);
         continue;
       }
       combine(head, guided, sigma, cur);
@@ -428,8 +467,6 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
           std::swap(cur, prev);
           break;
         }
-          std::swap(cur, prev);
-          break;
         case sampler::Kind::kEulerAncestral:
           if (c[0] != 0.0f) {
             sampler::copy_float(cur, lat_dev.as<float>(), n, st);
@@ -486,8 +523,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
           std::swap(cur, prev);
           break;
       }
-      out.steps_run = s + 1;
-      report("denoise", s + 1, steps);
+      finish_step(s + 1);
     }
     lat_dev.download(latents.data(), latents.size() * sizeof(float));
     out.denoise_s = now_s() - t0;

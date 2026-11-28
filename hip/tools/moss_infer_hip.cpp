@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <limits>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -481,7 +482,6 @@ Args parse(const std::vector<std::string>& argv) {
   if (!a.hires.empty()) note("--hires");
   if (!a.distill.empty() || !a.time_embedding.empty()) note("--distill/--time-embedding");
   if (!a.dataspace.empty()) note("--dataspace");
-  if (!a.preview.empty()) note("--preview");
   if (a.noise_source != "philox") note("--noise-source");
   const bool stochastic = a.sampler == "euler_ancestral" || a.sampler == "dpmpp_2m_sde" || a.sampler == "er_sde";
   if (!stochastic && a.eta != 0) note("--eta");
@@ -537,7 +537,6 @@ Args parse(const std::vector<std::string>& argv) {
     usage("--lora-placement takes default, merge or side_branch.");
   if (a.vram_reserve < 0) usage("--vram-reserve must be nonnegative.");
   if (a.host_ram_budget < 0) usage("--host-ram-budget must be nonnegative.");
-  if (a.preview_every < 1) usage("--preview-every must be positive.");
   if (a.strength <= 0 || a.strength > 1 || a.hires_strength <= 0 || a.hires_strength > 1)
     usage("--strength and --hires-strength must be between 0 and 1.");
   if (a.strength != 0.75f && a.init_image.empty()) usage("--strength needs --init-image.");
@@ -650,6 +649,14 @@ int run(const Args& a, std::string* report_doc = nullptr) {
     g.on_latents = [&](const std::vector<float>& latents) {
       hip::npy::save(a.out_latent, "<f4", {hip::kDiTLatentChannels, a.height / 16, a.width / 16}, latents.data(),
                      latents.size() * sizeof(float));
+    };
+  }
+  if (!a.preview.empty()) {
+    g.preview_every = a.preview_every;
+    g.on_preview = [&](int, int, int width, int height, const std::uint8_t* rgb) {
+      pipeline::write_png_rgb8(a.preview,
+                               std::span<const std::uint8_t>(rgb, static_cast<std::size_t>(width) * height * 3), width,
+                               height);
     };
   }
   double last = 0;
