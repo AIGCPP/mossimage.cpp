@@ -454,7 +454,6 @@ Args parse(const std::vector<std::string>& argv) {
   if (a.eta != 0) note("--eta");
   if (a.s_noise != 1) note("--s-noise");
   if (a.slg_scale != 0 || !a.slg.empty()) note("--slg-*");
-  if (a.cfg_truncation != 1.0) note("--cfg-truncation");
   if (a.list) return a;
   if (a.model.empty() || !a.have_prompt) usage("--model and --prompt are required");
   if (a.out_png.empty() && a.out_latent.empty()) usage("at least one of -o / --latent-out is required");
@@ -580,6 +579,7 @@ int run(const Args& a) {
   g.sigmas = schedule.sigmas;
   g.timesteps = schedule.timesteps;
   g.cfg = static_cast<float>(a.cfg);
+  g.cfg_truncation = static_cast<float>(a.cfg_truncation);
   for (const int l : a.skip) g.uncond_skip.set(static_cast<std::size_t>(l));
   g.vram_budget = a.vram_budget;
   g.int8_dit = (a.tier == "high");

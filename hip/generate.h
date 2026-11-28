@@ -31,6 +31,8 @@ struct GenerateRequest {
   std::vector<float> sigmas;             // steps + 1
   std::vector<float> timesteps;          // steps
   float cfg = 3.0f;
+  // Opt-in (1 = off): run the uncond row only for the first fraction of the steps, as the engine's CFG truncation.
+  float cfg_truncation = 1.0f;
   SkipSet uncond_skip;
   // The run's device memory in bytes, as the engine's --vram-budget: the VAE's and the DiT's weights, the DiT's
   // activations and a reserve for the code objects and the runtime. The DiT's blocks past what it leaves stream from

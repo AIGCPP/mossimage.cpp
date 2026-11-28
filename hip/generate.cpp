@@ -302,6 +302,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       texts.push_back(dit.encode_text(embeds[i], length));
       rows.push_back({&texts.back(), length, i == 0 ? SkipSet{} : r.uncond_skip});
     }
+    const std::vector<Dit::Row> cond_rows = {rows[0]};  // CFG truncation drops the uncond row in later steps
     out.dit_load_s = now_s() - t0;
 
     t0 = now_s();
@@ -314,9 +315,10 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       const auto si = static_cast<std::size_t>(s);
       // The latents and the prediction stay on the device; CFG and Euler run on the DiT's stream right after its head.
       // h is sigma_next - sigma rounded once from double, as in the engine's sampler.
-      const DeviceBuffer& pred = dit.forward(lat_dev, lh, lw, r.timesteps[si], rows);
+      const bool guided = cfg && static_cast<double>(s) / steps < r.cfg_truncation;
+      const DeviceBuffer& pred = dit.forward(lat_dev, lh, lw, r.timesteps[si], guided ? rows : cond_rows);
       const float h = static_cast<float>(static_cast<double>(r.sigmas[si + 1]) - static_cast<double>(r.sigmas[si]));
-      dit.apply_sampler(lat_dev, pred, lh, lw, r.cfg, h, cfg);
+      dit.apply_sampler(lat_dev, pred, lh, lw, r.cfg, h, guided);
       report("denoise", s + 1, steps);
     }
     lat_dev.download(latents.data(), latents.size() * sizeof(float));
