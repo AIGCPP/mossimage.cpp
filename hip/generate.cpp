@@ -17,6 +17,7 @@
 #endif
 
 #include "lora.h"
+#include "safetensors.h"
 #include "text_encoder.h"
 #include "vae.h"
 
@@ -225,16 +226,28 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     // The DiT's pinned host memory must be there to pin, with 1 GiB to spare for the rest of the process: the streamed
     // blocks, and the block-sized staging buffer the resident ones are uploaded through.
     const int resident = Dit::resident_blocks_for(weights);
-    // INT8 blocks stream from the file through a small pinned ring; bf16 blocks still keep a full pinned copy each.
+    // The file decides the actual dtype: --tier is only a request, and --dit can override it. INT8 blocks stream from
+    // the file through a pinned ring plus one reused staging block; bf16 blocks keep a full pinned copy each.
+    const bool actual_int8 = [&] {
+      try {
+        const st::Index probe(component(r.dit_file, "transformer"));
+        const std::string qkv = "layers.0.proj.qkv.weight";
+        return probe.has(qkv) ? probe.at(qkv).dtype == "I8" : probe.at("layers.0.proj.q.weight").dtype == "I8";
+      } catch (...) {
+        return r.int8_dit;  // the real loader will report a malformed file
+      }
+    }();
     const std::uint64_t pinned =
-        r.int8_dit ? kFileRingBytes + Dit::block_bytes()
-                   : std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();
+        actual_int8 ? kFileRingBytes + Dit::block_bytes()
+                    : std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();
     constexpr std::uint64_t kHostSpare = std::uint64_t{1} << 30;
     if (const std::uint64_t available = host_available_bytes(); pinned + kHostSpare > available) {
       std::snprintf(msg, sizeof msg,
-                    "%s keeps %d of the DiT's %d blocks on the device; loading it pins %.2f GiB of host memory (the other "
-                    "%d blocks and a staging block) and leaves 1 GiB, this machine has %.2f GiB available",
-                    budget, resident, kDiTLayers, gib(pinned), kDiTLayers - resident, gib(available));
+                    "%s keeps %d of the DiT's %d blocks on the device; loading it pins %.2f GiB of host memory (%s) and "
+                    "leaves 1 GiB, this machine has %.2f GiB available",
+                    budget, resident, kDiTLayers, gib(pinned),
+                    actual_int8 ? "a pinned file ring and a staging block" : "the other blocks and a staging block",
+                    gib(available));
       throw std::runtime_error(msg);
     }
     return DitPlan{activations, weights};

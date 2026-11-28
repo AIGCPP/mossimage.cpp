@@ -284,7 +284,8 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
     text_blocks_.push_back({t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[10], t[12], t[13]});
   }
 
-  // The blocks: the first `resident` on the device, the rest in pinned host memory, all packed on the host.
+  // The blocks: the first `resident` on the device; INT8 blocks past that stream from the file through a pinned ring,
+  // bf16 ones keep packed pinned host copies.
   // The official bf16 bundle keeps proj.q/k/v.weight apart (the engine fuses them at load); the converted
   // INT8 ConvRot bundle stores one proj.qkv.weight. Accept both so --tier reference works with either file.
   const bool fused_qkv = index.has("layers.0.proj.qkv.weight");
@@ -307,11 +308,13 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
          " the DiT takes at least (its embedders, modulations and text refiner, and two block slots)");
   }
   const int resident = resident_blocks_for(options.device_budget);
-  HostBuffer staging(resident > 0 ? kBlock.bytes : 0);
+  HostBuffer staging;      // only a resident bf16 block needs this (about 226 MiB)
+  HostBuffer i8_staging;   // reused by resident INT8 blocks (about 108 MiB), one at a time
   std::vector<bf16> row_major;
   is_int8_.assign(kDiTLayers, false);
   int8_blocks_.resize(kDiTLayers);
   block_reads_.resize(kDiTLayers);
+  bool has_file_blocks = false;
   // INT8 blocks use the same resident/streaming split as bf16 blocks. An INT8 block is about half the size of a packed
   // bf16 one, so a budget sized from bf16 blocks is conservative; the slots take the larger of the two layouts so a
   // mixed model can stream either kind.
@@ -365,16 +368,15 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
       add(p + "proj.ffn_down.weight", kInt8.down_q, static_cast<std::uint64_t>(d) * f);
       add(p + "proj.ffn_down.weight_scale", kInt8.down_scale, static_cast<std::uint64_t>(d) * 4);
       if (l < resident) {
-        HostBuffer staged(i8_block_bytes);
-        char* dst = static_cast<char*>(staged.data());
+        if (i8_staging.bytes() < i8_block_bytes) i8_staging = HostBuffer(i8_block_bytes);
+        char* dst = static_cast<char*>(i8_staging.data());
         std::memset(dst, 0, i8_block_bytes);
         for (const BlockRead& r : reads) index.read_range(r.name, dst + r.rel, 0, r.bytes);
         owned_.emplace_back(i8_block_bytes);
-        owned_.back().upload(staged.data(), i8_block_bytes);
+        owned_.back().upload(i8_staging.data(), i8_block_bytes);
         weight_bytes_ += i8_block_bytes;
         int8_blocks_[l] = int8_weights_at(reinterpret_cast<const char*>(at(owned_.back(), 0)));
         slot_of_.push_back(-1);
-        host_blocks_.emplace_back();  // resident blocks need no pinned host copy
       } else {
         const int s = (l - resident) % 2;
         if (slots_[s].bytes() == 0) {
@@ -390,7 +392,7 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
           }
         }
         block_reads_[l] = std::move(reads);
-        host_weight_bytes_ = std::max(host_weight_bytes_, std::uint64_t{kFileRingBytes});
+        has_file_blocks = true;
         slot_of_.push_back(s);
       }
       // Keep blocks_ aligned with the layer index: a model with mixed INT8/bf16 blocks indexes this vector by l.
@@ -428,6 +430,7 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
     }
     const bf16* base = nullptr;
     if (on_device) {
+      if (staging.bytes() < kBlock.bytes) staging = HostBuffer(kBlock.bytes);
       owned_.emplace_back(kBlock.bytes);
       owned_.back().upload(staging.data(), kBlock.bytes);
       weight_bytes_ += kBlock.bytes;
@@ -455,6 +458,7 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
     w.down_packed = p(kBlock.down);
     blocks_.push_back(w);
   }
+  if (has_file_blocks) host_weight_bytes_ += kFileRingBytes;
   resident_blocks_ = resident;
 }
 

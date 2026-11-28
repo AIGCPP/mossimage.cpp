@@ -5,8 +5,9 @@
 //     attention is one varlen call per run of rows. A block that some rows skip runs on the other rows' token ranges only.
 // Each op follows the reference's order and bf16/fp32 rounding, as the engine's CUDA forward (src/models/moss_dit).
 // bf16 blocks run hip_block's packed path (weights packed on the host at load into pack_fragments' layout); INT8 ConvRot
-// blocks run int8_block's path instead. Blocks past the device budget stay in pinned host memory and are copied into one
-// of two device slots on a copy stream while the block before them runs.
+// blocks run int8_block's path instead. Blocks past the device budget are copied into one of two device slots on a copy
+// stream while the block before them runs: INT8 blocks stream from the file through a small pinned ring, bf16 blocks
+// stay in pinned host memory.
 #pragma once
 
 #include <bitset>
@@ -23,9 +24,10 @@
 
 namespace mi::hip {
 
-// File-backed INT8 block streaming: four 16 MiB pinned slots, read from the safetensors file on demand, replace a full
-// pinned copy of every non-resident block (several GiB at a small device budget).
-inline constexpr std::size_t kFileRingSlots = 4;
+// File-backed INT8 block streaming: eight 16 MiB pinned slots, read from the safetensors file on demand, replace a full
+// pinned copy of every non-resident block (several GiB at a small device budget). Eight slots cover a block's seven
+// chunks, so a slot's next use is in the following block, hiding the host wait behind that block's compute.
+inline constexpr std::size_t kFileRingSlots = 8;
 inline constexpr std::size_t kFileChunkBytes = 16u << 20;
 inline constexpr std::uint64_t kFileRingBytes = kFileRingSlots * kFileChunkBytes;
 
@@ -41,8 +43,8 @@ inline constexpr int kDiTLatentChannels = 128;
 using SkipSet = std::bitset<kDiTLayers>;
 
 struct DitOptions {
-  // Device memory the weights may take, in bytes; 0: every block resident. Blocks past it stay in pinned host memory and
-  // are copied into a device slot before they run (two slots, counted in the budget), every step.
+  // Device memory the weights may take, in bytes; 0: every block resident. Blocks past it are copied into a device slot
+  // before they run (two slots, counted in the budget), every step: INT8 from the file ring, bf16 from pinned host copies.
   std::uint64_t device_budget = 0;
   // Time each op of every forward with events on the stream (last_op_ms()).
   bool time_ops = false;
