@@ -17,6 +17,7 @@
 #include <windows.h>
 #endif
 
+#include "encoder_kernels.h"
 #include "latent_preview.h"
 #include "lora.h"
 #include "sampler.h"
@@ -179,7 +180,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   const std::uint64_t hw = std::uint64_t{lh} * lw;
   // img2img loads the encoder alongside the decoder; both stay until the latents are ready, before the DiT loads.
   std::optional<VaeEncoder> encoder;
-  if (!r.init_image.empty() && r.denoise_strength < 1.0f) {
+  if (!r.init_image.empty() && (r.denoise_strength < 1.0f || !r.latent_mask.empty())) {
     const std::size_t need = static_cast<std::size_t>(r.width) * r.height * 3;
     if (r.init_image.size() != need) fail("the init image must be [height, width, 3]");
     encoder.emplace(device, component(r.vae_file, "vae/diffusion_pytorch_model.safetensors"));
@@ -447,6 +448,20 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     float* prev = old_dev.as<float>();
     float* dd = dd_dev.as<float>();
     float* old_dd = olddd_dev.as<float>();
+    // Inpainting keeps the init image's trajectory in the masked region at every step, with the seed's original noise.
+    const bool inpaint = !r.latent_mask.empty() && !z0.empty();
+    DeviceBuffer z0_dev, mask_dev, inpaint_noise_dev;
+    std::size_t mask_plane = 0;
+    if (inpaint) {
+      mask_plane = r.latent_mask.size();
+      if (mask_plane != static_cast<std::size_t>(lh) * lw) fail("the inpaint mask must have the latent grid's size");
+      z0_dev = DeviceBuffer(bytes);
+      z0_dev.upload(z0.data(), bytes);
+      mask_dev = DeviceBuffer(mask_plane * sizeof(float));
+      mask_dev.upload(r.latent_mask.data(), mask_plane * sizeof(float));
+      inpaint_noise_dev = DeviceBuffer(bytes);
+      inpaint_noise_dev.upload(r.noise.data(), bytes);
+    }
     std::mt19937_64 rng(r.seed);
     std::normal_distribution<float> normal(0.0f, 1.0f);
     const auto draw_noise = [&] {
@@ -494,6 +509,11 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     const auto finish_step = [&](int step) {
       out.steps_run = step;
       report("denoise", step, steps);
+      if (inpaint) {
+        const float sigma_now = sigmas[static_cast<std::size_t>(step)];
+        encoder_kernels::inpaint_blend(lat_dev.as<float>(), z0_dev.as<float>(), inpaint_noise_dev.as<float>(),
+                                       mask_dev.as<float>(), sigma_now, n, mask_plane, st);
+      }
       if (!preview_on) return;
       const std::size_t si = static_cast<std::size_t>(step);
       if (step % preview_every == 0 || step == steps) {

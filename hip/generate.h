@@ -58,6 +58,7 @@ struct GenerateRequest {
   // img2img: an RGB8 image [height, width, 3] to VAE-encode into the starting latents. strength < 1 skips the first
   // steps of the schedule and mixes the image's latents into the initial noise, as in the CUDA engine.
   std::vector<std::uint8_t> init_image;
+  std::vector<float> latent_mask;  // [height / 16, width / 16], 0 = keep the init image, 1 = regenerate that region
   float denoise_strength = 1.0f;
   bool decode = true;  // false: stop at the final latents
   bool verbose = false;  // print the HIP-only device/copy/progress details (off matches the CUDA CLI's output)

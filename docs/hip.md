@@ -10,8 +10,8 @@ classifier-free guidance with the uncond skip layers, and the euler sampler (bit
 `euler_ancestral`, `heun`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde` and `res_multistep`. The tier is `reference` (bf16) or
 `high` (the file's own INT8 or bf16 GEMMs). It also runs multiple LoRA files, `--preview` latent previews, lossy
 CFG truncation and First-Block Cache, and the `--mode` memory settings. img2img (`--init-image`) is supported;
-inpainting masks, hires fix, control adapters, references, GGUF and the CUDA engine's data-space path are accepted with
-a no-effect notice because their kernels or assets are not in this backend. The tokenizer, the seed's initial noise and the schedule are
+inpainting (`--mask`) and hires fix (`--hires`) are supported too; control adapters, references, GGUF and the CUDA
+engine's data-space path are accepted with a no-effect notice because their kernels or assets are not in this backend. The tokenizer, the seed's initial noise and the schedule are
 the engine's own, so a seed gives the same inputs as on CUDA.
 
 ```sh
@@ -57,7 +57,8 @@ The flags are those of `moss-infer generate` that the backend runs, with the sam
 | `--sampler NAME` | `euler`, `ab2`, `euler_ancestral`, `heun`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde`, `res_multistep` (`--eta`, `--s-noise` for the stochastic ones) |
 | `--lora FILE [--lora-scale S]` | repeatable; adapters on the same site are summed in one side branch |
 | `--time-embedding FILE` | a distill bundle's replacement step embedder (fp32 MLP and modulation) |
-| `--init-image FILE [--strength X] [--resize crop\|fit\|stretch]` | img2img: VAE-encode the image and start the schedule at its strength (0 = VAE round trip). `--mask` is not ported yet |
+| `--init-image FILE [--strength X] [--resize crop\|fit\|stretch] [--mask FILE]` | img2img / inpainting: VAE-encode the image and start the schedule at its strength (0 = VAE round trip); the mask is blended every step |
+| `--hires WxH\|<scale> [--hires-strength X] [--hires-steps N]` | decode, Lanczos-upscale, re-encode and refine in a second pass |
 | `--preview FILE [--preview-every N]` | rewrite a linear latent-preview PNG every N steps, without a VAE decode |
 | `--mode max_speed\|balanced\|min_memory` | resident DiT blocks; `min_memory` streams them all from the file and tiles the VAE |
 | `--cfg-truncation X`, `--step-cache off\|fbcache` | opt-in lossy accelerators (off by default) |

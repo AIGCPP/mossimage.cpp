@@ -29,7 +29,9 @@ SageAttention. The gfx1103 (and other matrix-core) paths are unchanged.
 - `--init-image FILE [--strength X] [--resize crop|fit|stretch]` runs img2img:
   the image is VAE-encoded to the DiT latent grid, the schedule is truncated by
   the strength, and the initial latent mixes that image with the seed's noise.
-  `--mask` (inpainting) is not ported yet.
+  `--mask` adds inpainting: the mask is downsampled to the latent grid and blended at every step
+- `--hires WxH|<scale> [--hires-strength X] [--hires-steps N]` runs hires fix: the first pass is decoded,
+  upscaled with Lanczos, VAE-encoded at the target size and refined in a second pass
 - INT8 SageAttention-style attention: u8 probabilities on matrix-core devices, int8 Q/K with fp16 V on RDNA2
 - Accepts the `moss-infer generate` flag set, UTF-8 prompts, single-file
   `--dit`/`--te`/`--vae` overrides, varlen batches and high-resolution support.

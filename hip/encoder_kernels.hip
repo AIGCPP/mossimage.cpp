@@ -60,6 +60,16 @@ __global__ void latent_out_kernel(const float* __restrict__ moments, const float
   y[i] = __fdiv_rn(__fsub_rn(z, bn_mean[k]), sd);
 }
 
+__global__ void inpaint_kernel(float* __restrict__ x, const float* __restrict__ z0, const float* __restrict__ noise,
+                               const float* __restrict__ mask, float sigma, std::int64_t n, std::int64_t plane) {
+  const std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float m = mask[i % plane];
+  const float keep = 1.0f - sigma;
+  const float proper = sigma * noise[i] + keep * z0[i];
+  x[i] = (1.0f - m) * proper + m * x[i];
+}
+
 }  // namespace
 
 void pad_right_bottom(const float* x, float* y, int h, int w, int c, hipStream_t stream) {
@@ -79,6 +89,14 @@ void latent_out(const float* moments, const float* bn_mean, const float* bn_var,
   const std::int64_t total = static_cast<std::int64_t>(128) * (mh / 2) * (mw / 2);
   latent_out_kernel<<<blocks(total), kThreads, 0, stream>>>(moments, bn_mean, bn_var, eps, latents, mh, mw, total);
   check("latent_out");
+}
+
+void inpaint_blend(float* x, const float* z0, const float* noise, const float* mask, float sigma, std::size_t n,
+                   std::size_t plane, hipStream_t stream) {
+  if (n == 0 || plane == 0) return;
+  inpaint_kernel<<<blocks(n), kThreads, 0, stream>>>(x, z0, noise, mask, sigma, static_cast<std::int64_t>(n),
+                                                    static_cast<std::int64_t>(plane));
+  check("inpaint_blend");
 }
 
 }  // namespace mi::hip::encoder_kernels

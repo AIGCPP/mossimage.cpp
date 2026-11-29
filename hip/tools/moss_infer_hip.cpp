@@ -102,6 +102,8 @@ struct Args {
   std::string sampler = "euler", scheduler = "moss", noise_layout = "official", noise_source = "philox";
   std::string mode = "max_speed", attention = "auto", dit_blocks = "fused", cache_dir, te_host_pin = "auto";
   std::string init_image, mask, resize = "crop", hires, distill, dataspace;
+  int hires_width = 0, hires_height = 0;
+  double hires_scale = 0;
   double flow_multiplier = 1.0, eta = 0.0, s_noise = 1.0;
   double slg_scale = 0.0, slg_start = 0.0, slg_stop = 1.0, cfg_truncation = 1.0;
   double step_cache_threshold = 0.0;
@@ -257,6 +259,16 @@ void apply_params(Args& a, const json::Value& doc) {
     if (image.is_relative() && !a.params.empty()) image = a.params.parent_path() / image;
     a.init_image = util::path_utf8(image);
   }
+  if (const json::Value* v = p.find("mask"); v != nullptr && v->is_string()) {
+    fs::path mask = util::path_from_utf8(v->as_string());
+    if (mask.is_relative() && !a.params.empty()) mask = a.params.parent_path() / mask;
+    a.mask = util::path_utf8(mask);
+  }
+  if (const json::Value* v = p.find("hires"); v != nullptr && v->is_string()) a.hires = v->as_string();
+  if (const json::Value* v = p.find("hires_strength"); v != nullptr && v->is_number())
+    a.hires_strength = static_cast<float>(v->as_double());
+  if (const json::Value* v = p.find("hires_steps"); v != nullptr && v->is_int())
+    a.hires_steps = static_cast<int>(v->as_int());
   if (const json::Value* v = p.find("denoise_strength"); v != nullptr && v->is_number())
     a.strength = static_cast<float>(v->as_double());
   checked_int("steps", a.steps);
@@ -502,8 +514,9 @@ Args parse(const std::vector<std::string>& argv) {
   if (a.te_host_pin != "auto") note("--te-host-pin");
   if (!a.control_files.empty() || !a.control_images.empty()) note("--control");
   if (!a.references.empty()) note("--reference");
-  if (!a.mask.empty()) note("--mask (inpainting needs mask blending, not ported yet)");
-  if (!a.hires.empty()) note("--hires");
+
+  if (!a.mask.empty() && a.init_image.empty()) usage("--mask needs --init-image.");
+  if (!a.hires.empty() && a.out_png.empty()) usage("--hires needs -o (the first pass must be decoded and upscaled).");
   if (!a.distill.empty()) note("--distill");
   if (!a.dataspace.empty()) note("--dataspace");
   if (a.noise_source != "philox") note("--noise-source");
@@ -526,6 +539,22 @@ Args parse(const std::vector<std::string>& argv) {
   }
   if (a.steps < 1) usage("Steps and image count must be positive.");
   if (a.steps > kMaxSteps) usage("Steps must be at most " + std::to_string(kMaxSteps) + ".");
+  if (!a.hires.empty()) {
+    const std::size_t x = a.hires.find('x');
+    if (x != std::string::npos) {
+      a.hires_width = int32("--hires", a.hires.substr(0, x));
+      a.hires_height = int32("--hires", a.hires.substr(x + 1));
+      a.hires_scale = 0;
+    } else {
+      a.hires_scale = number("--hires", a.hires);
+      if (!std::isfinite(a.hires_scale) || a.hires_scale <= 0)
+        usage("--hires: the scale must be positive and finite.");
+    }
+    if (a.hires_width != 0 && (a.hires_width % 16 != 0 || a.hires_height % 16 != 0))
+      usage("--hires: the target size must be positive multiples of 16.");
+  }
+  if (a.hires_steps < 0 || a.hires_steps > kMaxSteps)
+    usage("--hires-steps must be between 0 and " + std::to_string(kMaxSteps) + ".");
   // These arrive as doubles but the sampler stores floats: a finite double above FLT_MAX would become inf here and
   // poison the latents, so reject it as a usage error rather than silently producing NaNs.
   const auto finite_f32 = [&](double v, const char* what) {
@@ -600,6 +629,7 @@ fs::path followup_path(const fs::path& out, std::size_t n) {
 // With report_doc set, the JSON body (without the closing brace) is returned to run_main, which adds the followups.
 int run(Args a, std::string* report_doc = nullptr) {
   std::string report_init;  // the init image path, when img2img actually ran
+  pipeline::Image mask_image;  // kept for a hires pass at the target size
   hip::Device device(a.device);
   if (a.verbose && !a.quiet)
     std::fprintf(stderr, "hip: device %d, %s (%s); kernels: %s, %s\n", device.info().index, device.info().name.c_str(),
@@ -652,7 +682,7 @@ int run(Args a, std::string* report_doc = nullptr) {
   g.width = static_cast<std::uint32_t>(a.width);
   g.height = static_cast<std::uint32_t>(a.height);
   g.denoise_strength = static_cast<float>(a.strength);
-  if (!a.init_image.empty() && a.strength < 1.0f) {
+  if (!a.init_image.empty() && (a.strength < 1.0f || !a.mask.empty())) {
     const pipeline::Image image = pipeline::load_image(a.init_image, 3);
     if (!a.size_given) {
       // As the CUDA CLI, an init image without an explicit --size sets the output size (a multiple of 16).
@@ -664,7 +694,26 @@ int run(Args a, std::string* report_doc = nullptr) {
     const pipeline::Image sized = pipeline::resize_to(image, static_cast<int>(g.width), static_cast<int>(g.height),
                                                       pipeline::parse_resize_mode(a.resize));
     g.init_image.assign(sized.pixels.begin(), sized.pixels.end());
+    if (!a.mask.empty()) {
+      mask_image = pipeline::load_image(a.mask, 1);
+      if (mask_image.width != image.width || mask_image.height != image.height)
+        usage("--mask must have the init image's size (" + std::to_string(image.width) + "x" +
+              std::to_string(image.height) + "), not " + std::to_string(mask_image.width) + "x" +
+              std::to_string(mask_image.height) + ")");
+      const pipeline::Image mask_sized = pipeline::resize_to(mask_image, static_cast<int>(g.width),
+                                                             static_cast<int>(g.height),
+                                                             pipeline::parse_resize_mode(a.resize));
+      g.latent_mask = pipeline::latent_mask(mask_sized, static_cast<int>(g.height / 16),
+                                            static_cast<int>(g.width / 16));
+    }
   }
+  if (!a.hires.empty() && a.hires_scale > 0) {
+    a.hires_width = std::max(16, static_cast<int>(std::lround(a.width * a.hires_scale / 16)) * 16);
+    a.hires_height = std::max(16, static_cast<int>(std::lround(a.height * a.hires_scale / 16)) * 16);
+  }
+  if (!a.hires.empty() && (a.hires_width <= 0 || a.hires_height <= 0 || a.hires_width > kMaxSide ||
+                           a.hires_height > kMaxSide || std::int64_t{a.hires_width} * a.hires_height > kMaxPixels))
+    usage("--hires: the target size is outside the image size limit.");
   g.noise = pipeline::initial_noise(pipeline::parse_noise_layout(a.noise_layout), seed, hip::kDiTLatentChannels,
                                     a.height / 16, a.width / 16);
   const pipeline::FlowSampling flow{a.shift, a.flow_multiplier};
@@ -722,7 +771,48 @@ int run(Args a, std::string* report_doc = nullptr) {
   hip::GenerateResult r;
   try {
     r = hip::generate(device, g);
-    if (r.img2img && !r.cancelled) report_init = util::path_utf8(a.init_image);
+    if (!a.hires.empty() && !r.cancelled && !r.rgb.empty()) {
+      if (a.verbose) std::fprintf(stderr, "hires\n");
+      // CUDA's hires fix: decode the first pass, Lanczos-upscale it in pixel space, VAE-encode at the target size,
+      // then run a second pass from the image's latents with its own strength and schedule.
+      pipeline::Image first;
+      first.width = r.width;
+      first.height = r.height;
+      first.channels = 3;
+      first.pixels = r.rgb;
+      const pipeline::Image up = pipeline::resize_to(first, a.hires_width, a.hires_height,
+                                                     pipeline::parse_resize_mode(a.resize));
+      hip::GenerateRequest g2 = g;
+      g2.width = static_cast<std::uint32_t>(a.hires_width);
+      g2.height = static_cast<std::uint32_t>(a.hires_height);
+      g2.noise = pipeline::initial_noise(pipeline::parse_noise_layout(a.noise_layout), seed,
+                                         hip::kDiTLatentChannels, a.hires_height / 16, a.hires_width / 16);
+      const int steps2 = a.hires_steps > 0 ? a.hires_steps : a.steps;
+      const pipeline::Schedule sched2 = pipeline::make_schedule(pipeline::parse_scheduler(a.scheduler), steps2, flow);
+      g2.sigmas = sched2.sigmas;
+      g2.timesteps = sched2.timesteps;
+      g2.init_image = up.pixels;
+      if (!a.mask.empty()) {
+        const pipeline::Image m2 = pipeline::resize_to(mask_image, a.hires_width, a.hires_height,
+                                                       pipeline::parse_resize_mode(a.resize));
+        g2.latent_mask = pipeline::latent_mask(m2, a.hires_height / 16, a.hires_width / 16);
+      }
+      g2.on_latents = nullptr;  // save the final latents below with the target shape
+      g2.denoise_strength = a.hires_strength;
+      hip::GenerateResult r2 = hip::generate(device, g2);
+      const bool cancelled = r2.cancelled;
+      r = std::move(r2);
+      if (!cancelled) {
+        a.width = a.hires_width;
+        a.height = a.hires_height;
+        if (!a.out_latent.empty())
+          hip::npy::save(a.out_latent, "<f4", {hip::kDiTLatentChannels, a.hires_height / 16, a.hires_width / 16},
+                         r.latents.data(), r.latents.size() * sizeof(float));
+      }
+      if (a.verbose) std::fprintf(stderr, "hires done\n");
+    }
+    if (r.img2img && !r.cancelled)
+      report_init = a.init_image.empty() ? std::string("hires upscale") : util::path_utf8(a.init_image);
   } catch (const std::invalid_argument& e) {
     throw std::runtime_error(e.what());  // an internal check, not a usage error: the request was checked above
   }
@@ -759,10 +849,13 @@ int run(Args a, std::string* report_doc = nullptr) {
       m.height = a.height;
       m.extra.emplace_back("noise_layout", pipeline::noise_layout_name(pipeline::parse_noise_layout(a.noise_layout)));
       if (!report_init.empty()) {
-        m.extra.emplace_back("init_image", util::path_utf8(util::path_key(a.init_image).filename()));
+        m.extra.emplace_back("init_image", util::path_utf8(util::path_key(fs::path(report_init)).filename()));
         char strength_buf[32];
-        std::snprintf(strength_buf, sizeof strength_buf, "%g", a.strength);
+        std::snprintf(strength_buf, sizeof strength_buf, "%g",
+                          a.init_image.empty() && !a.hires.empty() ? a.hires_strength : a.strength);
         m.extra.emplace_back("denoise_strength", strength_buf);
+        if (!a.mask.empty())
+          m.extra.emplace_back("mask", util::path_utf8(util::path_key(a.mask).filename()));
       }
       if (!a.time_embedding.empty())
         m.extra.emplace_back("time_embedding", util::path_utf8(util::path_key(a.time_embedding).filename()));
@@ -775,7 +868,7 @@ int run(Args a, std::string* report_doc = nullptr) {
   }
   if (!a.json_report.empty() || report_doc != nullptr) {
     // The same six-significant-digit formatting and nested layout as the CUDA CLI's report, for fields this backend
-    // actually knows. Fields for CUDA-only machinery (img2img, hires, control, references, GGUF) stay null/empty.
+    // actually knows. Fields for CUDA-only machinery (control, references, GGUF) stay null/empty.
     const auto num = [](double x) { char b[32]; std::snprintf(b, sizeof b, "%.6g", x); return std::string(b); };
     const auto str = [](const std::string& s) { return json_escape(s); };
     const auto path = [](const fs::path& p) { return json_escape(util::path_utf8(p)); };
@@ -827,8 +920,8 @@ int run(Args a, std::string* report_doc = nullptr) {
            (a.out_latent.empty() ? "null" : path(a.out_latent)) + ",\n";
     doc += " \"mode\": " + str(a.mode) + ", \"img2img\": " +
            (report_init.empty() ? std::string("null")
-                                : "{\"init_image\": " + str(report_init) + ", \"denoise_strength\": " + num(a.strength) +
-                                      ", \"encoded\": true}") +
+                                : "{\"init_image\": " + str(report_init) + ", \"mask\": " + (a.mask.empty() ? std::string("null") : path(a.mask)) + ", \"denoise_strength\": " + num(!a.hires.empty() ? a.hires_strength : a.strength) +
+                                      ", \"encoded\": true, \"hires\": " + (a.hires.empty() ? std::string("null") : "{\"width\": " + std::to_string(a.hires_width) + ", \"height\": " + std::to_string(a.hires_height) + ", \"strength\": " + num(a.hires_strength) + ", \"steps\": " + std::to_string(a.hires_steps > 0 ? a.hires_steps : a.steps) + ", \"upscaler\": \"lanczos\"}") + "}") +
            ", \"control\": null, \"references\": null,\n";
     doc += " \"accelerators\": {\"lossy\": " + std::string(lossy ? "true" : "false") + ", \"active\": " +
            str(lossy ? (a.step_cache == "off" ? "cfg_truncation" : "fbcache") : "off") +

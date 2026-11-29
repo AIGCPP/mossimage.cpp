@@ -21,4 +21,9 @@ void gather_down(const float* y, float* out, int h, int w, int n, hipStream_t st
 void latent_out(const float* moments, const float* bn_mean, const float* bn_var, float eps, float* latents, int h, int w,
                 hipStream_t stream);
 
+// Inpainting: x = (1 - m) * (sigma * noise + (1 - sigma) * z0) + m * x, with mask [plane] broadcast over the latent
+// channels and x, noise, z0 all [channels, plane] fp32. `sigma` is the current latent's sigma (0 after the last step).
+void inpaint_blend(float* x, const float* z0, const float* noise, const float* mask, float sigma, std::size_t n,
+                   std::size_t plane, hipStream_t stream);
+
 }  // namespace mi::hip::encoder_kernels
