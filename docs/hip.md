@@ -8,8 +8,8 @@ On a supported NVIDIA GPU, use `moss-infer`; on a GPU this program does not supp
 It runs txt2img with the official Base and SFT bf16 files or a single-file INT8 ConvRot DiT, the engine's schedulers,
 classifier-free guidance with the uncond skip layers, and the euler sampler (bit-checked) plus `ab2`,
 `euler_ancestral`, `heun`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde` and `res_multistep`. The tier is a request: `reference` asks for bf16 GEMMs and exact attention where the loaded file allows,
-`high` for the file's own GEMMs; an INT8 ConvRot DiT uses its INT8 kernels under either tier. It also runs multiple LoRA files, `--preview` latent previews, lossy
-CFG truncation and First-Block Cache, and the `--mode` memory settings. img2img (`--init-image`) is supported;
+`high` for the file's own GEMMs; an INT8 ConvRot DiT uses its INT8 kernels under either tier. It also runs multiple LoRA files, `--preview` latent previews, SLG
+(`--slg-*`), lossy CFG truncation and First-Block Cache, and the `--mode` memory settings. img2img (`--init-image`) is supported;
 inpainting (`--mask`) and hires fix (`--hires`) are supported too; control adapters, references, GGUF and the CUDA
 engine's data-space path are accepted with a no-effect notice because their kernels or assets are not in this backend. The tokenizer, text tokens, the seed's initial noise layout and the schedule are
 the engine's own, so a seed gives the same inputs as on CUDA in that sense: stochastic samplers use a host RNG and are not bit-identical to CUDA.
@@ -66,6 +66,7 @@ The flags are those of `moss-infer generate` that the backend runs, with the sam
 | `--size WxH`, `--width N`, `--height N` | multiples of 16, at most 4096 a side and 4.2 megapixels (default 1024x1024) |
 | `--steps N`, `--cfg X`, `--shift X`, `--seed N` | default 50, 3, 5, 42; `--seed -1` picks a random seed (below) |
 | `--skip-layers "22"`, `--max-seq N` | the uncond row's skipped blocks, the text tokens per prompt (default 4096) |
+| `--slg-layers "22" [--slg-scale S] [--slg-start X] [--slg-stop X]` | skip-layer guidance: a third cond row with those blocks skipped runs on the steps in `[start, stop)` (default 0, 1) and adds `scale * (cond - skipped)` to the prediction. Off by default; costs a third DiT forward on those steps, as on CUDA. |
 | `--tier reference\|high` | a request: `reference` asks for bf16 GEMMs and exact attention where the file allows, `high` for the loaded file's GEMMs with 8-bit attention; the file's dtype wins, so an INT8 ConvRot DiT uses its INT8 kernels under either tier (`turbo` is not a HIP tier) |
 | `--sampler NAME` | `euler`, `ab2`, `euler_ancestral`, `heun`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde`, `res_multistep` (`--eta`, `--s-noise` for the stochastic ones) |
 | `--lora FILE [--lora-scale S]` | repeatable; adapters on the same site are summed in one side branch |

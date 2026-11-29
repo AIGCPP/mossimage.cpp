@@ -151,6 +151,7 @@ LoadHint hint_from_request(const GenerateRequest& r) {
   h.cond_tokens = r.cond_ids.size();
   h.uncond_tokens = r.uncond_ids.size();
   h.cfg = r.cfg != 1.0f;
+  h.slg = r.slg.any() && r.slg_scale > 0;
   h.step_cache_threshold = r.step_cache_threshold;
   return h;
 }
@@ -192,6 +193,7 @@ DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, st
   const std::uint64_t hw = lh * lw;
   std::vector<std::uint64_t> lengths{hint.cond_tokens};
   if (hint.cfg) lengths.push_back(hint.uncond_tokens);
+  if (hint.slg) lengths.push_back(hint.cond_tokens);  // the SLG row reuses the cond tokens
   const std::uint64_t activations = activation_bytes_for(hint.width, hint.height, lengths, cfg.int8_dit,
                                                          lora_rank > 0, lora_rank, hint.step_cache_threshold);
   const std::uint64_t need = activations + kReserve;
@@ -385,6 +387,10 @@ GenerateResult Engine::run(const GenerateRequest& r) {
   if (r.cond_ids.empty()) fail("the prompt has no tokens");
   const bool cfg = r.cfg != 1.0f;
   if (cfg && r.uncond_ids.empty()) fail("the negative prompt has no tokens");
+  const bool slg_enabled = r.slg.any() && r.slg_scale > 0;
+  if (slg_enabled && !(r.slg_start >= 0 && r.slg_start < r.slg_stop && r.slg_stop <= 1)) {
+    fail("SLG needs 0 <= slg_start < slg_stop <= 1");
+  }
   const bool explicit_tile = std::getenv("MI_HIP_VAE_BAND_TILE_PX") != nullptr;
   const auto report = [&](const char* stage, int done, int total) {
     if (r.progress) r.progress(stage, done, total);
@@ -574,6 +580,7 @@ GenerateResult Engine::run(const GenerateRequest& r) {
   {
     std::vector<std::uint64_t> lengths;
     for (const auto& e : embeds) lengths.push_back(e.size() / kDiTTextDim);
+    if (slg_enabled) lengths.push_back(embeds[0].size() / kDiTTextDim);  // the SLG row's third activation set
     // A new generation must not inherit the previous run's First-Block Cache snapshots or streaming event state.
     state.dit->set_step_cache_threshold(r.step_cache_threshold);
     state.dit->begin_run(state.run_pending_drain);
@@ -605,6 +612,8 @@ GenerateResult Engine::run(const GenerateRequest& r) {
       rows.push_back({&texts.back(), length, i == 0 ? SkipSet{} : r.uncond_skip});
     }
     const std::vector<Dit::Row> cond_rows = {rows[0]};  // CFG truncation drops the uncond row in later steps
+    // The SLG row reads the cond prompt's text with the listed blocks skipped; it exists only inside the window.
+    const Dit::Row slg_row{rows[0].text, rows[0].length, r.slg};
     sample_peak();
     if (r.cancelled && r.cancelled()) {
       out.cancelled = true;
@@ -644,7 +653,7 @@ GenerateResult Engine::run(const GenerateRequest& r) {
     const int per = sampler::coefficients_per_step(sk);
     const std::vector<float> coef = sampler::coefficients(sk, sigmas, r.eta, st);
     const auto bytes = n * sizeof(float);
-    DeviceBuffer lat_dev(bytes), pred_dev(bytes), old_dev(bytes), vc_dev(bytes), vu_dev(bytes), den2_dev(bytes),
+    DeviceBuffer lat_dev(bytes), pred_dev(bytes), old_dev(bytes), vc_dev(bytes), vu_dev(bytes), vs_dev(bytes), den2_dev(bytes),
                   tmp1(bytes), tmp2(bytes), noise_dev(bytes), dd_dev(bytes), olddd_dev(bytes);
     lat_dev.upload(latents.data(), bytes);
     float* cur = pred_dev.as<float>();
@@ -672,8 +681,9 @@ GenerateResult Engine::run(const GenerateRequest& r) {
       for (float& v : host) v = normal(rng);
       noise_dev.upload(host.data(), bytes);
     };
-    // The DiT head emits bf16 velocities; convert and combine them into the sampler's prediction buffer.
-    const auto combine = [&](const DeviceBuffer& head, bool guided, float sigma, float* out,
+    // The DiT head emits bf16 velocities; convert and combine them into the sampler's prediction buffer. `slg_index`
+    // is the head's row index of the optional SLG row (-1 when absent), matching CUDA's guide_prediction().
+    const auto combine = [&](const DeviceBuffer& head, bool guided, int slg_index, float sigma, float* out,
                              const float* model_input = nullptr) {
       const float* xi = model_input != nullptr ? model_input : lat_dev.as<float>();
       const auto* bits = reinterpret_cast<const std::uint16_t*>(head.data());
@@ -685,10 +695,23 @@ GenerateResult Engine::run(const GenerateRequest& r) {
         } else {
           sampler::velocity_to_denoised(xi, vc_dev.as<float>(), sigma, out, n, st);
         }
+        if (slg_index >= 0) {
+          sampler::bf16_to_float(bits + slg_index * n, vs_dev.as<float>(), n, kDiTLatentChannels, static_cast<int>(hw),
+                                 st);
+          sampler::slg_denoised(xi, vc_dev.as<float>(), vs_dev.as<float>(), sigma, r.slg_scale, out, n, st);
+        }
       } else {
         const bool two_rows = guided && cfg;
         sampler::bf16_velocity(bits, two_rows ? bits + n : bits, two_rows ? r.cfg : 0.0f, out, n, kDiTLatentChannels,
                                static_cast<int>(hw), st);
+        if (slg_index >= 0) {
+          sampler::bf16_to_float(bits + slg_index * n, vs_dev.as<float>(), n, kDiTLatentChannels, static_cast<int>(hw),
+                                 st);
+          // CUDA's guide_prediction() starts SLG from v_skip when there is no CFG row, and from the CFG prediction
+          // otherwise. Without this copy cfg=1 + SLG would start from the cond row instead.
+          if (!two_rows) sampler::copy_float(vs_dev.as<float>(), out, n, st);
+          sampler::slg_velocity(out, vc_dev.as<float>(), vs_dev.as<float>(), r.slg_scale, n, st);
+        }
       }
     };
     // Latent preview is opt-in: its buffers and the per-step copy of the previous latents exist only when the caller
@@ -744,16 +767,28 @@ GenerateResult Engine::run(const GenerateRequest& r) {
       }
       const auto si = static_cast<std::size_t>(s);
       const float sigma = sigmas[si], sigma_next = sigmas[si + 1];
-      const bool guided = cfg && static_cast<double>(s) / steps < r.cfg_truncation;
-      const DeviceBuffer& head = dit.forward(lat_dev, lh, lw, timesteps[si], guided ? rows : cond_rows);
-      if (sk == sampler::Kind::kEuler) {
-        // Keep the original, bit-checked Euler path; the generic sampler path below is for the other algorithms.
+      const double pos = static_cast<double>(s) / steps;
+      const bool guided = cfg && pos < r.cfg_truncation;
+      // CUDA's skip window, and the SLG row only when cfg_active() == do_cfg() (cfg 1 runs SLG-simple too).
+      const bool slg = slg_enabled && r.slg_start <= pos && pos < r.slg_stop && guided == cfg;
+      std::vector<Dit::Row> slg_rows;
+      int slg_index = -1;
+      if (slg) {
+        slg_rows.push_back(rows[0]);
+        if (guided && cfg) slg_rows.push_back(rows[1]);
+        slg_index = static_cast<int>(slg_rows.size());
+        slg_rows.push_back(slg_row);
+      }
+      const DeviceBuffer& head = dit.forward(lat_dev, lh, lw, timesteps[si],
+                                             slg ? slg_rows : (guided ? rows : cond_rows));
+      if (sk == sampler::Kind::kEuler && !slg) {
+        // Keep the original, bit-checked Euler path; SLG and the other algorithms use the generic path below.
         const float h0 = static_cast<float>(static_cast<double>(sigma_next) - static_cast<double>(sigma));
         dit.apply_sampler(lat_dev, head, lh, lw, r.cfg, h0, guided);
         finish_step(s + 1);
         continue;
       }
-      combine(head, guided, sigma, cur);
+      combine(head, guided, slg_index, sigma, cur);
       const float* c = coef.empty() ? nullptr : coef.data() + si * per;
       const float h = static_cast<float>(static_cast<double>(sigma_next) - static_cast<double>(sigma));
       switch (sk) {
@@ -785,8 +820,8 @@ GenerateResult Engine::run(const GenerateRequest& r) {
             sampler::euler_denoised(lat_dev.as<float>(), cur, c[0], c[2], n, st);
           } else {
             sampler::heun_predict(lat_dev.as<float>(), cur, c[0], c[2], tmp1.as<float>(), tmp2.as<float>(), n, st);
-            const DeviceBuffer& head2 = dit.forward(tmp2, lh, lw, sigma_next * 1000.0f, rows);
-            combine(head2, guided, sigma_next, den2_dev.as<float>(), tmp2.as<float>());
+            const DeviceBuffer& head2 = dit.forward(tmp2, lh, lw, sigma_next * 1000.0f, slg ? slg_rows : rows);
+            combine(head2, guided, slg_index, sigma_next, den2_dev.as<float>(), tmp2.as<float>());
             sampler::heun_correct(lat_dev.as<float>(), tmp1.as<float>(), tmp2.as<float>(), den2_dev.as<float>(), c[1],
                                   c[2], n, st);
           }

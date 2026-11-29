@@ -32,6 +32,10 @@ void velocity_euler(float* x, const float* v, float h, std::int64_t n, hipStream
 void velocity_to_denoised(const float* x, const float* v, float sigma, float* out, std::int64_t n, hipStream_t stream);
 void cfg_denoised(const float* x, const float* vc, const float* vu, float sigma, float cfg, float* out,
                   std::int64_t n, hipStream_t stream);
+// Skip-layer guidance: CUDA's slg_velocity / slg_denoised, in that order and with the same fp32 rounding.
+void slg_velocity(float* pred, const float* cond, const float* skipped, float scale, std::int64_t n, hipStream_t stream);
+void slg_denoised(const float* x, const float* vc, const float* vs, float sigma, float scale, float* out,
+                  std::int64_t n, hipStream_t stream);
 void ab2(float* x, const float* v, const float* v_prev, float h, float a, float b, std::int64_t n, hipStream_t stream);
 void ancestral(float* x, const float* den, const float* noise, float ratio, float keep, float alpha, float renoise,
                float s_noise, std::int64_t n, hipStream_t stream);

@@ -46,6 +46,11 @@ struct GenerateRequest {
   // Opt-in First-Block Cache threshold; 0 disables it.
   float step_cache_threshold = 0.0f;
   SkipSet uncond_skip;
+  // SLG (skip-layer guidance): a third row with the cond prompt and these blocks skipped. On the steps in
+  // [slg_start, slg_stop) the prediction becomes pred + slg_scale * (cond - skipped), as in the CUDA engine.
+  // Off when the set is empty or slg_scale == 0.
+  SkipSet slg;
+  float slg_scale = 0.0f, slg_start = 0.0f, slg_stop = 1.0f;
   // The run's device memory in bytes, as the engine's --vram-budget: the VAE's and the DiT's weights, the DiT's
   // activations and a reserve for the code objects and the runtime. The DiT's blocks past what it leaves stream from
   // pinned host memory every step. 0: the automatic budget, what the device has free.
@@ -120,6 +125,7 @@ struct LoadHint {
   std::uint32_t width = 1024, height = 1024;
   std::size_t cond_tokens = 4096, uncond_tokens = 4096;
   bool cfg = true;
+  bool slg = false;  // budget the third DiT row of an SLG run
   float step_cache_threshold = 0;
 };
 

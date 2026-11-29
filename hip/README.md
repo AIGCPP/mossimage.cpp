@@ -24,6 +24,7 @@ An AMD build holds a code object for each architecture in `HIP_TARGET` (a CMake 
 - `--init-image FILE [--strength X] [--resize crop|fit|stretch] [--mask FILE]` runs img2img/inpainting: the image is VAE-encoded, the schedule truncated by strength, and the initial latent mixes image and noise; the mask is downsampled to the latent grid and blended every step
 - `--hires WxH|<scale> [--hires-strength X] [--hires-steps N]` decodes, Lanczos-upscales, re-encodes and refines in a second pass
 - `--cfg-truncation X` and `--step-cache fbcache --step-cache-threshold T` are opt-in and off by default
+- `--slg-layers "22" [--slg-scale S] [--slg-start X] [--slg-stop X]` runs skip-layer guidance like CUDA's: a third cond row with those blocks skipped on the steps in `[start, stop)`, added to the prediction by `scale * (cond - skipped)`. Off by default; `--eta` / `--s-noise` default to CUDA's 1.0 for the stochastic samplers
 - INT8 SageAttention-style attention: u8 probabilities on matrix-core devices, int8 Q/K with fp16 V on RDNA2
 - UTF-8 prompts, single-file `--dit`/`--te`/`--vae` overrides, ComfyUI's `model.diffusion_model.` / `diffusion_model.` tensor prefixes, StarNodes-style INT8 ConvRot globals dequantized to bf16 on load via `_quantization_metadata`. Flags needing CUDA-only machinery (control, references, GGUF, dataspace) are accepted but print a no-effect notice.
 

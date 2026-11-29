@@ -104,7 +104,7 @@ struct Args {
   std::string init_image, mask, resize = "crop", hires, distill, dataspace;
   int hires_width = 0, hires_height = 0;
   double hires_scale = 0;
-  double flow_multiplier = 1.0, eta = 0.0, s_noise = 1.0;
+  double flow_multiplier = 1.0, eta = 1.0, s_noise = 1.0;  // CUDA's defaults (pipeline::Request / mi_gen_params_init)
   double slg_scale = 0.0, slg_start = 0.0, slg_stop = 1.0, cfg_truncation = 1.0;
   double step_cache_threshold = 0.0;
   std::vector<int> slg;
@@ -515,9 +515,8 @@ Args parse(const std::vector<std::string>& argv) {
   if (!a.dataspace.empty()) note("--dataspace");
   if (a.noise_source != "philox") note("--noise-source");
   const bool stochastic = a.sampler == "euler_ancestral" || a.sampler == "dpmpp_2m_sde" || a.sampler == "er_sde";
-  if (!stochastic && a.eta != 0) note("--eta");
+  if (!stochastic && a.eta != 1) note("--eta");
   if (!stochastic && a.s_noise != 1) note("--s-noise");
-  if (a.slg_scale != 0 || !a.slg.empty()) note("--slg-*");
   if (a.list) return a;
   if (a.model.empty() || !a.have_prompt) usage("--model and --prompt are required");
   if (a.out_png.empty() && a.out_latent.empty()) usage("at least one of -o / --latent-out is required");
@@ -725,6 +724,10 @@ int run(Args a, std::string* report_doc = nullptr) {
                                          : mi::hip::MemoryMode::kMaxSpeed;
   if (a.step_cache == "fbcache") g.step_cache_threshold = a.step_cache_threshold > 0 ? static_cast<float>(a.step_cache_threshold) : 0.03f;
   for (const int l : a.skip) g.uncond_skip.set(static_cast<std::size_t>(l));
+  for (const int l : a.slg) g.slg.set(static_cast<std::size_t>(l));
+  g.slg_scale = static_cast<float>(a.slg_scale);
+  g.slg_start = static_cast<float>(a.slg_start);
+  g.slg_stop = static_cast<float>(a.slg_stop);
   g.vram_budget = a.vram_budget;
   g.int8_dit = (a.tier == "high");
   g.vae_tiled = a.vae_tiled;

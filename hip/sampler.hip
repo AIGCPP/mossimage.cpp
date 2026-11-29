@@ -205,6 +205,15 @@ __global__ void cfg_den_kernel(Args<2> a, std::int64_t n) {
     a.c[i] = add(du, mul(sub(dc, du), a.f1));
   }
 }
+__global__ void slg_vel_kernel(Args<13> a, std::int64_t n) {
+  GRID_LOOP(i, n) { a.x[i] = add(a.x[i], mul(a.f0, sub(a.a[i], a.b[i]))); }
+}
+__global__ void slg_den_kernel(Args<14> a, std::int64_t n) {
+  GRID_LOOP(i, n) {
+    const float dc = sub(a.x[i], mul(a.a[i], a.f0)), ds = sub(a.x[i], mul(a.b[i], a.f0));
+    a.c[i] = add(a.c[i], mul(sub(dc, ds), a.f1));
+  }
+}
 __global__ void ab2_kernel(Args<3> a, std::int64_t n) {
   GRID_LOOP(i, n) {
     const float d = sub(mul(a.f1, a.a[i]), mul(a.f2, a.b[i]));
@@ -386,6 +395,17 @@ void cfg_denoised(const float* x, const float* vc, const float* vu, float sigma,
                   std::int64_t n, hipStream_t stream) {
   run<2, cfg_den_kernel>( n, stream,
          Args<2>{const_cast<float*>(x), const_cast<float*>(vc), const_cast<float*>(vu), out, nullptr, sigma, cfg, 0, 0, 0, 0, 0, 0, 0});
+}
+
+void slg_velocity(float* pred, const float* cond, const float* skipped, float scale, std::int64_t n, hipStream_t stream) {
+  run<13, slg_vel_kernel>(n, stream,
+          Args<13>{pred, const_cast<float*>(cond), const_cast<float*>(skipped), nullptr, nullptr, scale, 0, 0, 0, 0, 0, 0, 0, 0});
+}
+
+void slg_denoised(const float* x, const float* vc, const float* vs, float sigma, float scale, float* out,
+                  std::int64_t n, hipStream_t stream) {
+  run<14, slg_den_kernel>(n, stream,
+          Args<14>{const_cast<float*>(x), const_cast<float*>(vc), const_cast<float*>(vs), out, nullptr, sigma, scale, 0, 0, 0, 0, 0, 0, 0});
 }
 
 void ab2(float* x, const float* v, const float* v_prev, float h, float a, float b, std::int64_t n,

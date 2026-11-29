@@ -566,7 +566,7 @@ struct GenConfig {
   fs::path dit_file, te_file, vae_file;  // copied from the load config when a job starts
   std::string prompt, negative;
   int width = 1024, height = 1024, steps = 50, max_seq = 4096;
-  // The protocol's default eta is 1.0 (the HIP engine uses eta > 0 as its enable flag); the CLI keeps its own 0.0.
+  // eta and s_noise keep CUDA's defaults (protocol and CLI alike): eta > 0 also enables the HIP engine's noise.
   double cfg = 3.0, shift = 5.0, flow_multiplier = 1.0, eta = 1.0, s_noise = 1.0;
   double slg_scale = 0.0, slg_start = 0.0, slg_stop = 1.0, cfg_truncation = 1.0, step_cache_threshold = 0.0;
   double strength = 0.75, hires_strength = 0.45;
@@ -1732,6 +1732,10 @@ class Server {
         g.step_cache_threshold = w.gen.step_cache_threshold > 0 ? static_cast<float>(w.gen.step_cache_threshold) : 0.03f;
       }
       for (const int layer : w.gen.skip) g.uncond_skip.set(static_cast<std::size_t>(layer));
+      for (const int layer : w.gen.slg) g.slg.set(static_cast<std::size_t>(layer));
+      g.slg_scale = static_cast<float>(w.gen.slg_scale);
+      g.slg_start = static_cast<float>(w.gen.slg_start);
+      g.slg_stop = static_cast<float>(w.gen.slg_stop);
       g.vram_budget = static_cast<std::uint64_t>(std::max<std::int64_t>(0, w.engine.vram_budget));
       g.int8_dit = w.gen.tier == "high";
       g.decode = true;
