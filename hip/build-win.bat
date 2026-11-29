@@ -30,14 +30,20 @@ if not exist "%ROCM_SDK%\include\hip\hip_runtime.h" (
 rem HIP_TARGET defaults to both supported architectures in one exe: gfx1103 (RDNA3, WMMA) and gfx1035
 rem (RDNA2, dot-product leaves). Override it to build for a single architecture only.
 if not defined HIP_TARGET set "HIP_TARGET=gfx1103;gfx1035"
+rem Name the build directory after the toolchain and targets, as the CUDA presets do:
+rem windows-msvc-hip-gfx1035-gfx1103 by default, windows-msvc-hip-gfx1103 for a single-target override.
+set "HIP_TAG=%HIP_TARGET:;=-%"
+if /i "%HIP_TARGET%"=="gfx1103;gfx1035" set "HIP_TAG=gfx1035-gfx1103"
 set "SRC=%~dp0"
 if "%SRC:~-1%"=="\" set "SRC=%SRC:~0,-1%"
+rem The repository root, one level above hip/. Build outputs live beside the CUDA ones under build/ and dist/.
+for %%R in ("%SRC%\..") do set "ROOT=%%~fR"
 
-rem build-win/ holds all compile-time intermediates (CMake, Ninja, object files); it is git-ignored.
-set "BUILD=%SRC%\build-win"
+rem build\windows-msvc-hip-* holds all compile-time intermediates (CMake, Ninja, object files); it is git-ignored.
+set "BUILD=%ROOT%\build\windows-msvc-hip-%HIP_TAG%"
 set "CFG=%BUILD%\CMakeCache.txt"
-rem dist/ holds the final compiled artifacts; it is git-ignored.
-set "DIST=%SRC%\dist"
+rem dist\ holds the final compiled artifacts for both backends; it is git-ignored.
+set "DIST=%ROOT%\dist"
 
 rem Reconfigure when HIP_TARGET changes: an old cache would otherwise silently build only the previous architectures.
 set "RECONFIG="
@@ -65,6 +71,7 @@ if errorlevel 1 exit /b 1
 
 if not exist "%DIST%" mkdir "%DIST%"
 copy /y "%BUILD%\moss-infer-hip.exe" "%DIST%\" >nul
+copy /y "%BUILD%\moss-server-hip.exe" "%DIST%\" >nul
 rem The SDK's versioned amdhip64*.dll needs these two DLLs next to it (rocm_kpack, amd_comgr).
 copy /y "%BUILD%\amdhip64*.dll" "%DIST%\" >nul
 copy /y "%BUILD%\rocm_kpack.dll" "%DIST%\" >nul

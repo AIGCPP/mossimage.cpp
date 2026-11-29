@@ -1,7 +1,6 @@
 build/
 build-*/
-hip/build-win/
-hip/dist/
+dist/
 *.hipfb
 __pycache__/
 *.pyc
