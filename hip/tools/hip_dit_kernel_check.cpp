@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -105,6 +106,12 @@ void report_close(const std::string& name, const std::vector<bf16>& got, const s
       continue;
     }
     const double m = std::max(static_cast<double>(std::abs(w)), rms);
+    if (m <= 0.0) {
+      // ilogb(0) is invalid: with an all-zero replay, a signed-zero difference has no ULP distance, while a
+      // nonzero output where zero was wanted is unboundedly far away.
+      if (g != 0.0f) worst = std::numeric_limits<double>::infinity();
+      continue;
+    }
     const double ulp = std::ldexp(1.0, std::ilogb(m) - 7);
     worst = std::max(worst, std::abs(static_cast<double>(g) - w) / ulp);
   }

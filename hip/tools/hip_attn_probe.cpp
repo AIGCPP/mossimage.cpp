@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
   const float sc = 1.f / std::sqrt(128.f);
   int bad = 0;
   for (int r = 0; r < T; ++r) {
-    for (int h = 0; h < 1; ++h) {
+    for (int h = 0; h < heads; ++h) {
       std::vector<float> Q(D), s(T);
       for (int c = 0; c < D; ++c) Q[c] = from_bf(qkv[static_cast<std::size_t>(r) * K + h * D + c]);
       float mx = -1e30f;
@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
       for (int c = 0; c < D; ++c) err += std::abs(ref[c] - from_bf(out[static_cast<std::size_t>(r) * 3072 + h * D + c]));
       err /= D;
       if (err > 0.01) ++bad;
-      if (r < 20 || r == T - 1) {
+      if (h == 0 && (r < 20 || r == T - 1)) {  // one row of examples per row index; all heads are still checked
         std::printf("row %3d err %.6f ref", r, err);
         for (int c = 0; c < 4; ++c) std::printf(" %.4f", ref[c]);
         std::printf(" got");
@@ -111,6 +111,6 @@ int main(int argc, char** argv) {
       }
     }
   }
-  std::printf("T=%d packed=%d bad rows=%d/%d\n", T, (int)packed, bad, T);
+  std::printf("T=%d heads=%d packed=%d bad head-rows=%d/%d\n", T, heads, (int)packed, bad, T * heads);
   return 0;
 }

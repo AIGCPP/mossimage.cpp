@@ -41,13 +41,24 @@ struct Int8GemmArgs {
   int m, n, k;
   const bf16_bits* lora_delta;  // optional [m, n] bf16 low-rank term, added before the bf16 rounding
   std::int64_t ldl;
-  const bf16_bits* gate;        // optional [n] fp32 gate: y = residual + bf16(y)*gate, after the first bf16 rounding
+  const bf16_bits* gate;        // optional [n] bf16 gate: y = residual + bf16(y)*gate, after the first bf16 rounding
   const bf16_bits* residual;    // optional [m, ldr], may alias y
   std::int64_t ldr;
   int m_block0 = 0;  // first M block of this chunk when the grid is split over M
 };
 
 #if defined(__GFX10__)
+
+// A 16-byte sdot4 operand can straddle the end of a row whose K is not a multiple of 16. Zero-fill the missing bytes
+// (as TileStager's kTail specialization does for the WMMA kernels) instead of dropping the whole chunk.
+__device__ __forceinline__ int4 load_i8_chunk(const std::int8_t* p, int kbyte, int kbytes) {
+  int4 val = make_int4(0, 0, 0, 0);
+  if (kbyte >= kbytes) return val;
+  if (kbyte + 16 <= kbytes) return *reinterpret_cast<const int4*>(p);
+  unsigned char* d = reinterpret_cast<unsigned char*>(&val);
+  for (int b = 0; b < 16; ++b) d[b] = (kbyte + b < kbytes) ? static_cast<unsigned char>(p[b]) : 0;
+  return val;
+}
 
 // RDNA2 has no WMMA. This is comfy-kitchen's gfx1035 VALU tile (Apache-2.0, Copyright (c) 2025 Comfy Org), adapted to
 // this GEMM's scales/bias/LoRA/gate epilogue: a 128x128 block by 256 threads, each owning 16 rows x 4 columns, with
@@ -59,7 +70,8 @@ __global__ __launch_bounds__(256) void int8_gemm_valu(const Int8GemmArgs a, int 
   constexpr int VPR = BK / 16;             // 16-byte K chunks per row per k-tile
   constexpr int A_SIZE = BM * BK, B_SIZE = BN * BK, NBUFFERS = 2;
   static_assert((BM / TM) * (BN / TN) == THREADS, "thread tile must cover the block");
-  static_assert(NBUFFERS * (A_SIZE + B_SIZE) <= 64 * 1024, "LDS footprint would spill");
+  // Two 128x64-byte buffers per operand = 32 KB of the gfx103x workgroup's 64 KB LDS.
+  static_assert(NBUFFERS * (A_SIZE + B_SIZE) <= 32 * 1024, "LDS footprint would spill");
   __shared__ __align__(16) std::int8_t As[NBUFFERS][A_SIZE];
   __shared__ __align__(16) std::int8_t Bs[NBUFFERS][B_SIZE];
 
@@ -79,15 +91,15 @@ __global__ __launch_bounds__(256) void int8_gemm_valu(const Int8GemmArgs a, int 
     for (int i = tid; i < BM * VPR; i += THREADS) {
       const int r = i / VPR, c = i % VPR, gk = k0 + c * 16;
       int4 val = make_int4(0, 0, 0, 0);
-      if (m0 + r < a.m && gk + 15 < a.k)
-        val = *reinterpret_cast<const int4*>(a.x + static_cast<std::int64_t>(m0 + r) * a.ldx + gk);
+      if (m0 + r < a.m)
+        val = load_i8_chunk(a.x + static_cast<std::int64_t>(m0 + r) * a.ldx + gk, gk, a.k);
       *reinterpret_cast<int4*>(&As[buf][r * BK + c * 16]) = val;
     }
     for (int i = tid; i < BN * VPR; i += THREADS) {
       const int r = i / VPR, c = i % VPR, gk = k0 + c * 16;
       int4 val = make_int4(0, 0, 0, 0);
-      if (n0 + r < a.n && gk + 15 < a.k)
-        val = *reinterpret_cast<const int4*>(a.w + static_cast<std::int64_t>(n0 + r) * a.k + gk);
+      if (n0 + r < a.n)
+        val = load_i8_chunk(a.w + static_cast<std::int64_t>(n0 + r) * a.k + gk, gk, a.k);
       *reinterpret_cast<int4*>(&Bs[buf][(c * BN + r) * 16]) = val;
     }
   };
@@ -391,12 +403,26 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void int8_gemm_tiled(
 
 namespace mi::hip {
 
+namespace {
+bool aligned16(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 == 0; }
+constexpr int kMaxInt8GemmK = 131071;  // matches quant.h's kMaxInt8GemmK
+}  // namespace
+
 // Launch the INT8 ConvRot GEMM: y [m, n] = bf16((x @ w^T) * xs * ws + bias). x [m, k] int8, w [n, k] int8.
 void int8_gemm(hip_block::bf16_bits* y, std::int64_t ldy, const std::int8_t* x, std::int64_t ldx,
                        const float* x_scale, const std::int8_t* w, const float* w_scale, const float* bias, int m, int n,
                        int k, hipStream_t stream, const hip_block::bf16_bits* lora_delta, std::int64_t ldl,
                        const hip_block::bf16_bits* gate, const hip_block::bf16_bits* residual, std::int64_t ldr) {
   if (m == 0 || n == 0 || k == 0) return;
+  // Preconditions checked on the host as in int8_gemm.cu's check_operands. ldx need not be a multiple of 16 here: the
+  // kTail staging path deliberately supports the check tool's unaligned, short-K cases.
+  if (m < 0 || n < 0 || k < 0 || k > kMaxInt8GemmK || ldx < k || ldy < n ||
+      (lora_delta != nullptr && ldl < n) || (residual != nullptr && ldr < n) || x == nullptr || x_scale == nullptr ||
+      w == nullptr || w_scale == nullptr || y == nullptr || !aligned16(x) || !aligned16(x_scale) || !aligned16(w) ||
+      !aligned16(w_scale) || !aligned16(y) || (bias != nullptr && !aligned16(bias)) ||
+      (lora_delta != nullptr && (!aligned16(lora_delta) || ldl <= 0)) ||
+      (gate != nullptr && !aligned16(gate)) || (residual != nullptr && (!aligned16(residual) || ldr <= 0)))
+    throw std::invalid_argument("int8_gemm: bad dimensions, strides or 16-byte aligned device pointers");
   hip_block::Int8GemmArgs a{x, ldx, x_scale, w, w_scale, bias, y, ldy, m, n, k, lora_delta, ldl,
                             gate, residual, ldr};
   // Chunk the grid's y dimension so a multi-megapixel image's token count cannot exceed the device's grid limit.
@@ -414,8 +440,8 @@ void int8_gemm(hip_block::bf16_bits* y, std::int64_t ldy, const std::int8_t* x, 
     if (device_is_rdna2()) {
       hip_block::int8_gemm_valu<<<grid, 256, 0, stream>>>(a, xn);
     } else if (deep) {
-      // K is a multiple of 16 for every model GEMM; keep the original single-predicate staging path there and only
-      // pay for a masked tail when a caller supplies an unusual K.
+      // Model GEMMs have K a multiple of 16, so keep the original single-predicate WMMA staging path there and only
+      // pay for a masked tail when a caller supplies an unusual K. The RDNA2 VALU tile zero-pads its own tail.
       if (k % 16 != 0)
         hip_block::int8_gemm_tiled<128, 128, 128, 2, 2, 4, 4, true><<<grid, 128, 0, stream>>>(a, xn);
       else

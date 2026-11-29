@@ -315,7 +315,8 @@ __global__ __launch_bounds__(kThreads) void int8_attn_kernel(const AttnArgs a) {
   }
 
   const int num_iters = (seqlen + kCtaK - 1) / kCtaK;
-  const int interior = a.scale_log2 >= 0.0f ? seqlen / kCtaK : 0;
+  // Whether a tile needs masking depends only on whether it lies past the sequence end, not on the scale.
+  const int interior = seqlen / kCtaK;
   const v8i bias_acc = {kIntBias, kIntBias, kIntBias, kIntBias, kIntBias, kIntBias, kIntBias, kIntBias};
 
   auto run_iter = [&](auto boundary_tag, int iter) {

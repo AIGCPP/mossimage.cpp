@@ -1,7 +1,8 @@
 # HIP backend
 
 `moss-infer-hip` runs MOSS-Image on AMD Radeon GPUs through ROCm. It is a standalone program in its own package
-(`mossinfer-VERSION-linux-hip-x86_64.tar.gz`) for Linux x86-64; it needs ROCm 7 and neither CUDA nor an NVIDIA driver.
+(`mossinfer-VERSION-linux-hip-x86_64.tar.gz`) for Linux x86-64, together with the `moss-server-hip` sidecar; it needs
+ROCm 7 and neither CUDA nor an NVIDIA driver.
 On a supported NVIDIA GPU, use `moss-infer`; on a GPU this program does not support, `moss-infer-vulkan`
 ([vulkan.md](vulkan.md)).
 
@@ -24,9 +25,12 @@ moss-infer-hip --version
 on stdin/stdout with the same methods, events, error codes and `done.report` layout as the CUDA `moss-server`.
 Like the CUDA server it keeps one resident engine: `preload` loads the text encoder, VAE and DiT weights and later
 generations with the same model configuration reuse them; `release` frees the device memory without dropping the
-engine, so the next generation reloads without another `load`. HIP keeps no in-memory DiT copy, so `release` reports
-`host_copy_bytes` 0 and `dit_host_copy` false. The capabilities for CUDA-only machinery (control, references,
-components, GGUF, dataspace) are false.
+engine, so the next generation reloads without another `load`. Turning CFG, SLG or FBCache on after the weights are
+resident forces a reload: the activation plan must include the extra row/snapshots before a hard VRAM budget is
+applied. HIP keeps no in-memory DiT copy, so `release` reports `host_copy_bytes` 0 and `dit_host_copy` false; `unload`
+also drops the tokenizer, prefix and cached embeddings. The capabilities for CUDA-only machinery (control, references,
+components, GGUF, dataspace, distill) are false, and `generate` rejects `distill`; `--time-embedding` still accepts a
+distill bundle's step embedder through `load`.
 
 ## Supported GPUs
 
@@ -52,7 +56,7 @@ ROCm 7 must be installed (the HIP runtime, `libamdhip64.so.7`), as AMD's ROCm in
 distribution, with the user in the `render` and `video` groups. The program finds the runtime on `LD_LIBRARY_PATH`,
 then in `/opt/rocm/lib`, then in the system's library paths: for a ROCm installed elsewhere, put its `lib` directory on
 `LD_LIBRARY_PATH`. Without the runtime the program does not start (the loader reports `libamdhip64.so.7` missing).
-Unpack the archive anywhere; it holds `bin/moss-infer-hip` and the licence files.
+Unpack the archive anywhere; it holds `bin/moss-infer-hip`, `bin/moss-server-hip` and the licence files.
 
 ## Usage
 
@@ -84,8 +88,11 @@ The flags are those of `moss-infer generate` that the backend runs, with the sam
 The device and its kernels are printed at the start of every run with `--verbose`. Progress goes to stderr as a
 redrawn `step N/M  S s/step` line, with `wrote <path>` for each PNG and one CUDA-style summary line with the seed,
 stage times and peak device memory. The exit status is 0 on success, 130 on Ctrl-C, 2 for a usage error or an
-unsupported request, and 1 for any other failure. `--json-report FILE` writes the CUDA report layout, including
-`followups` for `--then-prompt`. The seed is in the summary line (not with `--quiet`) and in the PNG's metadata (not
+unsupported request (including a bad `--resize` or a `--mask` size mismatch, even when detected after an image is
+loaded), and 1 for any other failure. `--json-report FILE` writes the CUDA report layout, including `followups` for
+`--then-prompt` even if a follow-up fails. Fields the HIP engine cannot measure (the DiT stream's
+`bytes`/`copy_s`/`stall_s`/`stalls`) are `null`, not zeros; `decode.planned_tiled` and the reported DiT precision/source
+come from the plan and the file's real dtype, not from the post-run path or the requested tier. The seed is in the summary line (not with `--quiet`) and in the PNG's metadata (not
 with `--no-metadata`). The PNG's `generation` record has the fields of `moss-infer`'s with `backend: hip <architecture>`.
 
 ## Picking the program
@@ -119,9 +126,11 @@ blocks resident and at 1024x1024 with 2 and 17). A bf16 DiT's resident blocks ar
 and uploaded once at load; the streaming comparison above was measured on INT8 ConvRot models. With `--vram-budget`
 the VAE's decode must also fit in the budget.
 
-A run the device or the budget cannot hold is refused before the text encoder runs, with the sizes: a decode that does
-not fit, activations that do not fit, a budget below the DiT's minimum, or less available host memory than the
-streamed blocks pin. The DiT's part is checked again with the memory free when it loads.
+A run the device or the budget cannot hold is refused before the first sampling step (the text encoder is constructed
+first, then the decoder budget and the DiT's resident-block plan are checked), with the sizes: a decode that does not
+fit, activations that do not fit, a budget below the DiT's minimum, or less available host memory than the streamed
+blocks pin. The DiT's part is checked again with the memory free when it loads, and the server forces that reload when
+CFG, SLG or FBCache is switched on after the weights became resident.
 
 ## Speed and quality
 

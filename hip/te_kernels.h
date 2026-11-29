@@ -33,8 +33,8 @@ inline constexpr int kGdnChunk = 64;
 inline constexpr int kAttnHeadDim = 256;
 inline constexpr int kRopeDim = 64;  // the text RoPE rotates the first 64 dims of a head: pairs (c, c + 32)
 
-// Key tokens per step of the attention's online softmax: FlashAttention-2's kBlockN for head dim 256 (the 64x64 and
-// 128x64 tiles the engine runs). Part of the numerics, as hip_block::kAttentionStepN.
+// Key tokens per step of the attention's online softmax: FlashAttention-2's 64x64 tile for head dim 256. Part of the
+// numerics; unlike hip_block::kAttentionStepN (128, the 128x64 tile), this attention walks 64 keys per step.
 inline constexpr int kAttnStepN = 64;
 
 // torch's threads per row of a last-dim fp32 reduction over `rows` rows of length d (setReduceConfig with 4-wide vector
@@ -106,8 +106,10 @@ void gated_delta_rule(const bf16_bits* qkv, std::int64_t ld, const float* g, con
                       const GdnWorkspace& ws, hipStream_t stream);
 
 // Causal scaled-dot-product attention, head dim 256, query head h reading key/value head h / kv_group, fp32 online
-// softmax over key steps of kAttnStepN walked from the last down (FlashAttention-2's order and rounding points, as
-// hip_block::attention), sequences packed along the rows (cu). Rows hold [heads, 256] at the given head strides. With
+// softmax over key steps of kAttnStepN walked from the last down (FlashAttention-2's reverse iteration, as in
+// hip_block::attention, but with 64 -- not 128 -- keys per step and the device library's exp2f where hip_block uses
+// hw_exp2: the numerics are deliberately not identical), sequences packed along the rows (cu). Rows hold [heads, 256]
+// at the given head strides. With
 // `gate`: out = bf16(bf16(attention) * bf16(sigmoid(gate))) (Qwen3_5Attention's output gate, sigmoid_mul), gate row t at
 // gate + t * ldg + h * hsg.
 struct AttentionArgs {

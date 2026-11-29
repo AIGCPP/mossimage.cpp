@@ -72,6 +72,10 @@ std::map<std::string, std::string> read_index(const std::filesystem::path& path)
 // Other formats and unrotated modules are left out; the caller validates the group before using it.
 std::map<std::string, int> convrot_groups(const std::string& json);
 
+// A single `<module>.comfy_quant` U8 tensor's JSON config: true when it describes an INT8 ConvRot tensor, with its
+// group (256 when the field is absent). Uses the reader's own parser, so callers need no engine JSON library.
+bool convrot_config(const std::string& json, int& group);
+
 // The file holding every tensor name, for one .safetensors file, a directory with a weight_map index, or a directory
 // with exactly one .safetensors. Unlike Index, this keeps the file paths so a caller can open them itself.
 std::map<std::string, std::filesystem::path> index_files(const std::filesystem::path& path);

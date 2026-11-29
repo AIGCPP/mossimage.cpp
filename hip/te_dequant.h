@@ -13,7 +13,8 @@
 
 namespace mi::hip::te_dequant {
 
-// q: [n, k] int8, scale: [n] fp32, out: [n, k] bf16 bits; k a multiple of 256.
+// q: [n, k] int8, scale: [n] fp32, out: [n, k] bf16 bits; the butterfly needs n > 0, k > 0 and k a multiple of 256
+// (the ConvRot group). Other groups must use quant::dequantize_rows on the host; invalid arguments throw.
 void dequant_i8(const std::int8_t* q, const float* scale, std::uint16_t* out, int n, int k, hipStream_t stream);
 
 }  // namespace mi::hip::te_dequant

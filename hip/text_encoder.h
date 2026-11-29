@@ -42,8 +42,9 @@ struct TextEncoderOptions {
   // Threads reading a layer's weights from the files (several reads in flight are what a cold NVMe drive needs).
   int reader_threads = 4;
   // GEMMs on packed operands (pack_fragments' layout); false: on the row-major operands. Both give the same bits.
-  // Consulted only when tiled_gemm is false.
-  bool packed = true;
+  // Consulted only when tiled_gemm is false, so the default tiled path ignores it; callers opting out of tiled GEMMs
+  // have to set it explicitly.
+  bool packed = false;
   // Device time of every op into TextEncoderStats::op_ms (events around each op).
   bool time_ops = false;
   // Bit-exact reference Hadamard dequantization (O(g^2)) versus the fast radix-4 transform that differs from it at a

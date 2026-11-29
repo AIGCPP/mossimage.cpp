@@ -8,6 +8,7 @@
 #include <csignal>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -43,6 +44,7 @@
 #include "npy.h"
 #include "runtime.h"
 #include "sampler.h"
+#include "safetensors.h"
 
 namespace {
 
@@ -129,7 +131,13 @@ struct Args {
   std::vector<int> skip = {22};
 };
 
-[[noreturn]] void usage(const std::string& what) { throw std::invalid_argument(what); }
+// A usage error can be raised after parse() too (e.g. --mask's size is known only once the image is loaded). Keep the
+// type distinct so run_main maps it to exit 2 while an engine's own std::invalid_argument stays a run failure (1).
+struct UsageError : std::invalid_argument {
+  explicit UsageError(const std::string& what) : std::invalid_argument(what) {}
+};
+
+[[noreturn]] void usage(const std::string& what) { throw UsageError(what); }
 
 std::atomic<bool> g_interrupt{false};
 extern "C" void on_sigint(int) {
@@ -183,7 +191,7 @@ int int32(const std::string& flag, const std::string& v) {
   return static_cast<int>(i);
 }
 
-std::vector<int> layers(const std::string& v) {
+std::vector<int> layers(const std::string& v, const char* flag = "--skip-layers") {
   std::vector<int> out;
   std::size_t at = 0;
   while (at < v.size()) {
@@ -192,8 +200,8 @@ std::vector<int> layers(const std::string& v) {
     item.erase(0, item.find_first_not_of(' '));
     item.erase(item.find_last_not_of(' ') + 1);
     if (!item.empty()) {
-      const int l = int32("--skip-layers", item);
-      if (l < 0 || l >= hip::kDiTLayers) usage("--skip-layers takes block indices in [0, 41]");
+      const int l = int32(flag, item);
+      if (l < 0 || l >= hip::kDiTLayers) usage(std::string(flag) + " takes block indices in [0, 41]");
       out.push_back(l);
     }
     if (comma == std::string::npos) break;
@@ -215,7 +223,12 @@ std::string read_file(const fs::path& p) {
 void apply_params(Args& a, const json::Value& doc) {
   if (!doc.is_object()) usage("--params: expected a JSON object");
   const json::Value* params = doc.find("parameters");
+  std::int64_t version = 2;  // as pipeline::request_from_parameters: version 2 is the default
   if (params != nullptr) {
+    if (const json::Value* v = doc.find("schema_version"); v != nullptr) {
+      if (!v->is_int() || (v->as_int() != 1 && v->as_int() != 2)) usage("Unsupported generation metadata version.");
+      version = v->as_int();
+    }
     if (!params->is_object()) usage("--params: \"parameters\" must be an object");
   } else {
     params = &doc;
@@ -265,12 +278,20 @@ void apply_params(Args& a, const json::Value& doc) {
     a.mask = util::path_utf8(mask);
   }
   if (const json::Value* v = p.find("hires"); v != nullptr && v->is_string()) a.hires = v->as_string();
-  if (const json::Value* v = p.find("hires_strength"); v != nullptr && v->is_number())
-    a.hires_strength = static_cast<float>(v->as_double());
-  if (const json::Value* v = p.find("hires_steps"); v != nullptr && v->is_int())
-    a.hires_steps = static_cast<int>(v->as_int());
-  if (const json::Value* v = p.find("denoise_strength"); v != nullptr && v->is_number())
-    a.strength = static_cast<float>(v->as_double());
+  if (const json::Value* v = p.find("hires_strength"); v != nullptr && v->is_number()) {
+    const double d = v->as_double();
+    if (!std::isfinite(d) || d < 0 || d > 1) usage("hires_strength must be a finite number between 0 and 1");
+    a.hires_strength = static_cast<float>(d);
+  }
+  if (p.find("hires_steps") != nullptr) {
+    checked_int("hires_steps", a.hires_steps);
+    if (a.hires_steps < 0 || a.hires_steps > kMaxSteps) usage("hires-steps must be between 0 and " + std::to_string(kMaxSteps) + ".");
+  }
+  if (const json::Value* v = p.find("denoise_strength"); v != nullptr && v->is_number()) {
+    const double d = v->as_double();
+    if (!std::isfinite(d) || d < 0 || d > 1) usage("denoise_strength must be a finite number between 0 and 1");
+    a.strength = static_cast<float>(d);
+  }
   checked_int("steps", a.steps);
   if (const json::Value* s = p.find("seed"); s != nullptr) {
     if (s->is_null())
@@ -288,6 +309,11 @@ void apply_params(Args& a, const json::Value& doc) {
   num("slg_stop", a.slg_stop);
   num("cfg_truncation", a.cfg_truncation);
   num("step_cache_threshold", a.step_cache_threshold);
+  // Check here, not only in parse(): a non-finite value would slip through the later comparisons and reach the engine.
+  if (!std::isfinite(a.cfg_truncation) || a.cfg_truncation < 0 || a.cfg_truncation > 1)
+    usage("cfg_truncation must be a finite number between 0 and 1");
+  if (!std::isfinite(a.step_cache_threshold) || a.step_cache_threshold < 0 || a.step_cache_threshold > 1)
+    usage("step_cache_threshold must be a finite number between 0 and 1");
   str("step_cache", a.step_cache);
   const auto layer_list = [&](const char* key) {
     const json::Value* v = p.find(key);
@@ -301,8 +327,19 @@ void apply_params(Args& a, const json::Value& doc) {
     }
     return s;
   };
-  if (p.find("uncond_skip_layers") != nullptr) a.skip = layers(layer_list("uncond_skip_layers"));
-  else if (p.find("slg_layers") != nullptr) a.skip = layers(layer_list("slg_layers"));
+  if (version == 1) {
+    // Version 1 called negative-branch skipping "slg_layers" and could turn it off with "slg": false. It has no SLG
+    // row, whatever the slg_* scalars say; parse() still validates those scalars when they are present.
+    const json::Value* slg = p.find("slg");
+    const bool enabled = slg == nullptr || (slg->is_bool() && slg->as_bool());
+    a.skip = enabled && p.find("slg_layers") != nullptr ? layers(layer_list("slg_layers"), "slg_layers")
+                                                        : std::vector<int>{};
+    a.slg.clear();
+  } else {
+    if (p.find("uncond_skip_layers") != nullptr)
+      a.skip = layers(layer_list("uncond_skip_layers"), "uncond_skip_layers");
+    if (p.find("slg_layers") != nullptr) a.slg = layers(layer_list("slg_layers"), "slg_layers");
+  }
 }
 
 // Human/JSON-readable name of the VAE path that ran, with the reason when tiling was a fallback.
@@ -317,6 +354,18 @@ std::string vae_decode_label(const hip::GenerateResult& r) {
     case P::kNone: return "none";
   }
   return "unknown";
+}
+
+// GenerateResult does not expose the dtype the engine actually loaded, and --tier is only a request. Probe the file's
+// safetensors header (the same test the DiT's planner uses) so the report describes the weights that ran. "": unknown.
+std::string dit_file_precision(const fs::path& file) {
+  try {
+    const hip::st::Index index(file);
+    const char* qkv = index.has("layers.0.proj.qkv.weight") ? "layers.0.proj.qkv.weight" : "layers.0.proj.q.weight";
+    return index.at(qkv).dtype == "I8" ? "int8" : "bf16";
+  } catch (const std::exception&) {
+    return "";
+  }
 }
 
 std::string json_escape(const std::string& s) {
@@ -510,6 +559,8 @@ Args parse(const std::vector<std::string>& argv) {
   if (!a.references.empty()) note("--reference");
 
   if (!a.mask.empty() && a.init_image.empty()) usage("--mask needs --init-image.");
+  // Validate here rather than when an image is loaded: a bad --resize is a usage error even if no path reaches it.
+  try { pipeline::parse_resize_mode(a.resize); } catch (const std::exception&) { usage("--resize takes crop, fit or stretch"); }
   if (!a.hires.empty() && a.out_png.empty()) usage("--hires needs -o (the first pass must be decoded and upscaled).");
   if (!a.distill.empty()) note("--distill");
   if (!a.dataspace.empty()) note("--dataspace");
@@ -560,6 +611,8 @@ Args parse(const std::vector<std::string>& argv) {
   finite_f32(a.slg_start, "slg-start");
   finite_f32(a.slg_stop, "slg-stop");
   finite_f32(a.cfg_truncation, "cfg-truncation");
+  finite_f32(a.hires_strength, "hires-strength");
+  finite_f32(a.step_cache_threshold, "step-cache-threshold");
   finite_f32(a.eta, "eta");
   finite_f32(a.s_noise, "s-noise");
   if (a.cfg < 0 || a.shift <= 0) usage("CFG must be finite and nonnegative; shift must be finite and positive.");
@@ -573,7 +626,8 @@ Args parse(const std::vector<std::string>& argv) {
   if (a.mode != "max_speed" && a.mode != "balanced" && a.mode != "min_memory")
     usage("--mode takes max_speed, balanced or min_memory.");
   if (a.step_cache != "off" && a.step_cache != "fbcache") usage("--step-cache takes off or fbcache.");
-  if (a.step_cache_threshold < 0) usage("--step-cache-threshold must be nonnegative.");
+  if (a.step_cache_threshold < 0 || a.step_cache_threshold > 1)
+    usage("--step-cache-threshold must be between 0 and 1.");
   if (a.te_host_pin != "auto" && a.te_host_pin != "on" && a.te_host_pin != "off")
     usage("--te-host-pin takes auto, on or off.");
   if (a.dit_blocks != "fused" && a.dit_blocks != "fused_graphs" && a.dit_blocks != "op_by_op")
@@ -813,6 +867,8 @@ int run(Args a, std::string* report_doc = nullptr) {
     }
     if (r.img2img && !r.cancelled)
       report_init = a.init_image.empty() ? std::string("hires upscale") : util::path_utf8(a.init_image);
+  } catch (const UsageError&) {
+    throw;  // --mask's size check needs the image, but it is still a usage error (exit 2)
   } catch (const std::invalid_argument& e) {
     throw std::runtime_error(e.what());  // an internal check, not a usage error: the request was checked above
   }
@@ -889,6 +945,17 @@ int run(Args a, std::string* report_doc = nullptr) {
     const bool lossy = a.step_cache != "off" || a.cfg_truncation != 1;
     const bool decode_ran = r.vae_decode_path != hip::GenerateResult::VaeDecodePath::kNone;
     const bool decode_tiled = decode_ran && r.vae_decode_path != hip::GenerateResult::VaeDecodePath::kFull;
+    // The plan's tiling decision, before any full-decode failure fallback (which is runtime, not planned). A budget
+    // that forces tiling is visible in the path the engine actually chose.
+    const bool planned_tiled = a.vae_tiled || a.mode == "min_memory" ||
+                               r.vae_decode_path == hip::GenerateResult::VaeDecodePath::kTiledBudget;
+    const std::string file_precision = dit_file_precision(fs::path(dit_path));  // "" when the header cannot be read
+    const auto precision_or_null = [&](const char* int8, const char* bf16) {
+      return file_precision.empty() ? std::string("null") : str(file_precision == "int8" ? int8 : bf16);
+    };
+    const std::string dit_source = precision_or_null("file", "host_pinned");
+    // The engine substitutes 0.03 when fbcache is requested with a 0 threshold; report the value that ran.
+    const double fb_threshold = a.step_cache_threshold > 0 ? a.step_cache_threshold : 0.03;
     std::string doc = "{\n";
     doc += " \"request\": {\"model\": " + path(a.model) + ", \"prompt\": " + str(a.prompt) +
            ", \"negative_prompt\": " + str(a.negative) + ", \"height\": " + std::to_string(r.height) +
@@ -925,17 +992,17 @@ int run(Args a, std::string* report_doc = nullptr) {
            ", \"control\": null, \"references\": null,\n";
     doc += " \"accelerators\": {\"lossy\": " + std::string(lossy ? "true" : "false") + ", \"active\": " +
            str(lossy ? (a.step_cache == "off" ? "cfg_truncation" : "fbcache") : "off") +
-           ", \"step_cache_threshold\": " + (a.step_cache == "off" ? "null" : num(a.step_cache_threshold)) +
+           ", \"step_cache_threshold\": " + (a.step_cache == "off" ? std::string("null") : num(fb_threshold)) +
            ", \"cfg_truncated_steps\": 0, \"step_cache_calls\": 0, \"step_cache_reused\": 0, \"warnings\": []},\n";
     doc += " \"quality\": {\"tier\": " + str(a.tier) + ", \"time_embedding\": " +
            (a.time_embedding.empty() ? std::string("null") : path(a.time_embedding)) +
            ", \"config\": {\"dit_precision\": " +
-           str(g.int8_dit ? "int8_convrot" : "bf16") + ", \"attention\": " + str(attention) +
+           precision_or_null("int8_convrot", "bf16") + ", \"attention\": " + str(attention) +
            ", \"te_precision\": \"int8_convrot\"}, \"gpu_arch\": " + str(device.info().arch) +
            ", \"dit\": {\"path\": " + str(dit_path) + ", \"bytes\": " + std::to_string(bytes(a.dit)) +
            "}, \"te\": {\"path\": " + str(te_path) + ", \"bytes\": " + std::to_string(bytes(a.te)) + "}},\n";
     doc += " \"models\": {\"dit\": {\"source\": " + str(dit_path) + ", \"linears\": " +
-           str(g.int8_dit ? "int8_convrot256" : "bf16") + ", \"tier\": " + str(a.tier) +
+           precision_or_null("int8_convrot256", "bf16") + ", \"tier\": " + str(a.tier) +
            "}, \"text_encoder\": {\"source\": " + str(te_path) + ", \"precision\": \"int8_convrot\"}"
            ", \"vae\": {\"source\": " + str(a.vae.empty() ? util::path_utf8(a.model / "vae") : util::path_utf8(a.vae)) +
            "}},\n";
@@ -949,12 +1016,12 @@ int run(Args a, std::string* report_doc = nullptr) {
            "], \"lora_warnings\": [], \"lora_notes\": [], \"dit_blocks\": {\"path\": \"fused\", \"note\": \"\"},\n";
     doc += " \"plan\": {\"mode\": " + str(a.mode) + ", \"dit\": {\"residency\": " +
            str(r.dit_resident_blocks == hip::kDiTLayers ? "resident" : "streamed") +
-           ", \"precision\": " + str(g.int8_dit ? "int8" : "bf16") +
+           ", \"precision\": " + precision_or_null("int8", "bf16") +
            ", \"attention\": " + str("requested tier " + a.tier + ": " + attention) +
            ", \"resident_blocks\": " + std::to_string(r.dit_resident_blocks) +
-           ", \"source\": " + str(g.int8_dit ? "file" : "host_pinned") +
+           ", \"source\": " + dit_source +
            "}, \"vae\": {\"run\": " + (a.out_png.empty() ? "false" : "true") + ", \"tiled\": " +
-           std::string(decode_tiled ? "true" : "false") +
+           std::string(planned_tiled ? "true" : "false") +
            "}, \"explanation\": " + str(std::string("Mode ") + a.mode + ": " +
            std::to_string(r.dit_resident_blocks) + " of " + std::to_string(hip::kDiTLayers) +
            " DiT blocks resident; VAE " + vae_decode_label(r) + ". Attention " + attention +
@@ -965,7 +1032,7 @@ int run(Args a, std::string* report_doc = nullptr) {
     doc += " \"decode\": {\"ran\": " + std::string(decode_ran ? "true" : "false") + ", \"tiled\": " +
            std::string(decode_tiled ? "true" : "false") +
            ", \"schedule\": " + str(vae_decode_label(r)) + ", \"planned_tiled\": " +
-           std::string(decode_tiled ? "true" : "false") + "},\n";
+           std::string(planned_tiled ? "true" : "false") + "},\n";
     doc += " \"timings_s\": {\"total\": " + num(r.total_s) + ", \"load\": " +
            num(r.text_encoder_load_s + r.dit_load_s) + ", \"encode\": " + num(r.text_encoder_s) + ", \"vae_encode\": " + num(r.encode_s) +
            ", \"denoise\": " + num(r.denoise_s) + ", \"decode\": " + num(r.vae_s) +
@@ -974,10 +1041,12 @@ int run(Args a, std::string* report_doc = nullptr) {
            ", \"steps\": []},\n";
     doc += " \"memory_gib\": {\"device_peak\": " + num(r.peak_device_bytes / 1073741824.0) +
            ", \"dit_free_after_load\": " + num(r.dit_free_bytes / 1073741824.0) + "},\n";
+    // The HIP engine does not expose its pinned-ring copy counters. Emit null for the four counters instead of a
+    // fabricated zero; the streamed/resident split and source above are real values from GenerateResult/the file.
     doc += " \"dit_stream\": {\"streamed\": " +
            std::string(r.dit_resident_blocks == hip::kDiTLayers ? "false" : "true") +
            ", \"resident_blocks\": " + std::to_string(r.dit_resident_blocks) + ", \"source\": " +
-           str(g.int8_dit ? "file" : "host_pinned") + ", \"bytes\": 0, \"copy_s\": 0, \"stall_s\": 0, \"stalls\": 0},\n";
+           dit_source + ", \"bytes\": null, \"copy_s\": null, \"stall_s\": null, \"stalls\": null},\n";
     doc += " \"backend\": " + json_escape("hip " + device.info().arch);
     if (report_doc != nullptr) {
       *report_doc = std::move(doc);
@@ -1033,6 +1102,9 @@ int run_main(const std::vector<std::string>& argv) {
                 hip::build_target());
     return 0;
   }
+  const bool report = !a.json_report.empty();
+  std::string main_doc;
+  int result = 0;
   try {
     if (a.list) return list_devices();
     std::signal(SIGINT, on_sigint);
@@ -1043,11 +1115,15 @@ int run_main(const std::vector<std::string>& argv) {
     // The prefix carries everything the encoder's output bits depend on besides the token ids themselves.
     auto cache = std::make_shared<hip::EmbeddingCache>();
     std::string cache_prefix = util::path_utf8(a.model) + "|" + util::path_utf8(a.te);
-    for (const char* name : {"MI_HIP_TE_EXACT_DEQUANT", "MI_HIP_TE_PACKED_GEMM", "MI_HIP_TE_DEVICE_DEQUANT"}) {
-      const char* value = std::getenv(name);
-      cache_prefix += "|";
-      cache_prefix += value != nullptr ? value : "";
-    }
+    // Key by the effective encoder options, not the raw environment strings: "=0" and an unset variable select the
+    // same numerics (and must share cache entries). Mirror generate.cpp's Engine::load() interpretation exactly.
+    const char* ed = std::getenv("MI_HIP_TE_EXACT_DEQUANT");
+    const char* pg = std::getenv("MI_HIP_TE_PACKED_GEMM");
+    const char* dd = std::getenv("MI_HIP_TE_DEVICE_DEQUANT");
+    const auto bit = [](bool on) { return std::string(on ? "1" : "0"); };
+    cache_prefix += "|" + bit(ed != nullptr && std::strcmp(ed, "0") != 0) +
+                    "|" + bit(pg == nullptr || std::strcmp(pg, "0") == 0) +
+                    "|" + bit(dd == nullptr || std::strcmp(dd, "0") != 0);
     a.embedding_lookup = [cache, cache_prefix](const std::vector<std::int32_t>& ids,
                                                std::vector<std::uint16_t>& out) {
       return cache->find(hip::embedding_key(cache_prefix, ids), out);
@@ -1056,42 +1132,63 @@ int run_main(const std::vector<std::string>& argv) {
                                               const std::vector<std::uint16_t>& emb) {
       cache->insert(hip::embedding_key(cache_prefix, ids), emb);
     };
-    const bool report = !a.json_report.empty();
-    std::string main_doc;
     const int first_rc = run(a, report ? &main_doc : nullptr);
-    if (first_rc != 0 && first_rc != 130) return first_rc;
-    bool cancelled = first_rc == 130;
-    if (!a.then_prompts.empty()) {
-      std::string followups;
-      for (std::size_t i = 0; i < a.then_prompts.size() && !cancelled; ++i) {
-        Args b = a;
-        b.prompt = a.then_prompts[i];
-        b.have_prompt = true;
-        b.out_png = a.out_png.empty() ? fs::path() : followup_path(a.out_png, i + 1);
-        b.out_latent.clear();  // the CUDA CLI writes follow-up PNGs only
-        b.then_prompts.clear();
-        b.json_report.clear();
-        std::string fr;
-        const int rc = run(b, report ? &fr : nullptr);
-        if (rc != 0 && rc != 130) return rc;
-        if (rc == 130) cancelled = true;
-        if (report && rc != 130) followups += (followups.empty() ? "" : ",\n") + fr + "\n}";  // fr opens with "{"
+    if (first_rc != 0 && first_rc != 130) {
+      result = first_rc;
+    } else {
+      bool cancelled = first_rc == 130;
+      if (!a.then_prompts.empty()) {
+        std::string followups;
+        for (std::size_t i = 0; i < a.then_prompts.size() && !cancelled; ++i) {
+          Args b = a;
+          b.prompt = a.then_prompts[i];
+          b.have_prompt = true;
+          b.out_png = a.out_png.empty() ? fs::path() : followup_path(a.out_png, i + 1);
+          b.out_latent.clear();  // the CUDA CLI writes follow-up PNGs only
+          b.then_prompts.clear();
+          b.json_report.clear();
+          std::string fr;
+          // A failed follow-up still leaves a report for the completed prompts; record its status and stop there.
+          int rc = 0;
+          try {
+            rc = run(b, report ? &fr : nullptr);
+          } catch (const std::invalid_argument& e) {
+            std::fprintf(stderr, "moss-infer-hip: %s\n", e.what());
+            result = 2;
+            break;
+          } catch (const std::exception& e) {
+            std::fprintf(stderr, "moss-infer-hip: %s\n", e.what());
+            result = 1;
+            break;
+          }
+          if (rc != 0 && rc != 130) {
+            result = rc;
+            break;
+          }
+          if (rc == 130) cancelled = true;
+          if (report && rc != 130) followups += (followups.empty() ? "" : ",\n") + fr + "\n}";  // fr opens with "{"
+        }
+        if (report) main_doc += ",\n \"followups\": [" + followups + "]";
       }
-      if (report) main_doc += ",\n \"followups\": [" + followups + "]";
+      if (result == 0) result = cancelled ? 130 : 0;
     }
-    if (report) {
-      std::ofstream out(a.json_report, std::ios::binary);
-      if (!out) throw std::runtime_error("cannot write " + util::path_utf8(a.json_report));
-      out << main_doc << "\n}\n";
-    }
-    return cancelled ? 130 : 0;
   } catch (const std::invalid_argument& e) {
     std::fprintf(stderr, "moss-infer-hip: %s\n", e.what());
-    return 2;
+    result = 2;
   } catch (const std::exception& e) {
     std::fprintf(stderr, "moss-infer-hip: %s\n", e.what());
-    return 1;
+    result = 1;
   }
+  // Written once, after every prompt: even a failed --then-prompt leaves the completed generations in the report.
+  if (report && !main_doc.empty()) {
+    std::ofstream out(a.json_report, std::ios::binary);
+    if (!out) {
+      std::fprintf(stderr, "moss-infer-hip: cannot write %s\n", util::path_utf8(a.json_report).c_str());
+      return 1;
+    }
+    out << main_doc << "\n}\n";
+  }
+  return result;
 }
 
 }  // namespace

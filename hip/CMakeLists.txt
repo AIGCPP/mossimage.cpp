@@ -73,7 +73,8 @@ list(APPEND MI_HIP_WARN -ffp-contract=off)
 set(MI_HIP_KERNELS block_kernels.hip dit_kernels.hip te_kernels.hip te_dequant.hip vae_kernels.hip int8_gemm.hip rotate_quantize.hip
                     int8_block.hip int8_attn.hip bf16_gemm.hip lora.hip sage_attn_gfx103x.hip sampler.hip latent_preview.hip time_embedding.hip encoder_kernels.hip)
 set(MI_HIP_KERNEL_HEADERS device_math.h dit_kernels.h gemm_tile.h hip_block.h mma_leaf.h bf16_leaf.h te_kernels.h vae_kernels.h
-                           int8_leaf.h int8_block.h int8_gemm.h int8_attn.h bf16_gemm.h lora.h sage_attn_gfx103x.h sampler.h latent_preview.h preview_coefficients.h time_embedding_kernels.h encoder_kernels.h)
+                           int8_leaf.h int8_block.h int8_gemm.h int8_attn.h bf16_gemm.h lora.h sage_attn_gfx103x.h sampler.h latent_preview.h preview_coefficients.h time_embedding_kernels.h encoder_kernels.h
+                           te_dequant.h embedding_cache.h)
 set(MI_HIP_HOST runtime.cpp safetensors.cpp dit.cpp text_encoder.cpp vae.cpp generate.cpp lora.cpp time_embedding.cpp vae_encoder.cpp
                 ${CMAKE_CURRENT_SOURCE_DIR}/../src/weights/quant/quant_codec.cpp)
 
@@ -137,7 +138,7 @@ else()
   target_include_directories(mossinfer_hip PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../src)
   target_include_directories(mossinfer_hip SYSTEM PUBLIC ${ROCM_PATH}/include)
   # libamdhip64 from ROCM_PATH; the executables find it there in the build tree (BUILD_RPATH), and the installed
-  # moss-infer-hip in /opt/rocm/lib (INSTALL_RPATH, below).
+  # programs in /opt/rocm/lib (INSTALL_RPATH, below).
   target_link_directories(mossinfer_hip PUBLIC ${ROCM_PATH}/lib)
   target_link_libraries(mossinfer_hip PUBLIC amdhip64)
   set(CMAKE_BUILD_RPATH ${ROCM_PATH}/lib)
@@ -210,27 +211,29 @@ add_executable(moss-server-hip tools/moss_server_hip.cpp)
 target_compile_options(moss-server-hip PRIVATE ${MI_HIP_WARN})
 target_link_libraries(moss-server-hip PRIVATE mossinfer_hip mossinfer_hip_host)
 
-# Package (AMD builds only; the NVIDIA build is for checking): the program and the license files, Linux x86-64. No HIP
+# Package (AMD builds only; the NVIDIA build is for checking): both programs and the license files, Linux x86-64. No HIP
 # runtime ships: ROCm 7 provides libamdhip64.so.7, found in /opt/rocm/lib (the installed program's RUNPATH) or on the
 # loader path.
 if(MI_HIP_AMD)
   if(NOT WIN32)
-    set_target_properties(moss-infer-hip PROPERTIES INSTALL_RPATH /opt/rocm/lib)
+    set_target_properties(moss-infer-hip moss-server-hip PROPERTIES INSTALL_RPATH /opt/rocm/lib)
   endif()
-  # The program itself then needs no libstdc++ of the build's age; ROCm's libamdhip64 still loads the system's.
-  option(MOSSINFER_STATIC_LIBSTDCXX "Link libstdc++ and libgcc statically into moss-infer-hip (release packages)" OFF)
+  # The programs then need no libstdc++ of the build's age; ROCm's libamdhip64 still loads the system's.
+  option(MOSSINFER_STATIC_LIBSTDCXX "Link libstdc++ and libgcc statically into both programs (release packages)" OFF)
   if(MOSSINFER_STATIC_LIBSTDCXX AND NOT WIN32)
-    target_link_options(moss-infer-hip PRIVATE -static-libstdc++ -static-libgcc)
+    target_link_options(moss-infer-hip moss-server-hip PRIVATE -static-libstdc++ -static-libgcc)
   endif()
   # Windows: the HIP runtime DLLs from the SDK's bin next to the program. The versioned
   # amdhip64*.dll imports rocm_kpack.dll and amd_comgr.dll, so it alone is not enough to load.
   if(WIN32)
     file(GLOB _mi_hip_dlls "${ROCM_PATH}/bin/amdhip64*.dll")
     list(APPEND _mi_hip_dlls "${ROCM_PATH}/bin/rocm_kpack.dll" "${ROCM_PATH}/bin/amd_comgr.dll")
-    add_custom_command(TARGET moss-infer-hip POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_mi_hip_dlls} $<TARGET_FILE_DIR:moss-infer-hip>)
+    foreach(_mi_exe moss-infer-hip moss-server-hip)
+      add_custom_command(TARGET ${_mi_exe} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_mi_hip_dlls} $<TARGET_FILE_DIR:${_mi_exe}>)
+    endforeach()
   endif()
-  install(TARGETS moss-infer-hip RUNTIME DESTINATION bin)
+  install(TARGETS moss-infer-hip moss-server-hip RUNTIME DESTINATION bin)
   install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/../LICENSE ${CMAKE_CURRENT_SOURCE_DIR}/../NOTICE
                 ${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md ${CMAKE_CURRENT_SOURCE_DIR}/../docs/hip.md
           DESTINATION share/doc/mossinfer)
@@ -257,7 +260,7 @@ if(MI_HIP_AMD)
   include(CPack)
 endif()
 
-# The checks and tools; the release build compiles them too, and installs only moss-infer-hip.
+# The checks and tools; the release build compiles them too, but installs only the two programs above.
 option(MOSSINFER_HIP_TOOLS "Build the HIP backend's checks and benchmarks" ON)
 if(NOT MOSSINFER_HIP_TOOLS)
   return()

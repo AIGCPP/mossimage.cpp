@@ -305,7 +305,9 @@ std::vector<float> VaeEncoder::encode(const std::uint8_t* rgb, int height, int w
   Stream stream;
   const hipStream_t st = stream.get();
   const std::size_t need = static_cast<std::size_t>(workspace_bytes(height, width));
-  if (device_.free_memory() < need) fail("not enough device memory for the encoder workspace");
+  // The automatic budget already lets hipMalloc use shared system memory when hipMemGetInfo reports little free;
+  // an explicit --vram-budget keeps this guard as a hard limit.
+  if (!ignore_free_memory_ && device_.free_memory() < need) fail("not enough device memory for the encoder workspace");
 
   const int lh = height / 16, lw = width / 16;
   std::vector<float> latents(static_cast<std::size_t>(kLatentChannels) * lh * lw);

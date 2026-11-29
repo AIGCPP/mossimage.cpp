@@ -310,10 +310,19 @@ __global__ __launch_bounds__(WARPS_M* WARPS_N* kWave) void gemm_tiled(const Bf16
 
 }  // namespace
 
+namespace {
+bool aligned16(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 == 0; }
+}  // namespace
+
 void bf16_gemm_tiled(bf16* c, std::int64_t ldc, const bf16* a, std::int64_t lda,
                      const bf16* b, std::int64_t ldb, int m, int n, int k, hipStream_t stream,
                      const bf16* residual) {
   if (m == 0 || n == 0 || k == 0) return;
+  // The masked kTail path supports strides that are not vector-multiple (e.g. k = 67 in the check tool), so only the
+  // minimum stride, null and 16-byte pointer alignment are required here.
+  if (m < 0 || n < 0 || k < 0 || lda < k || ldb < k || ldc < n || a == nullptr || b == nullptr || c == nullptr ||
+      !aligned16(a) || !aligned16(b) || !aligned16(c) || (residual != nullptr && !aligned16(residual)))
+    throw std::invalid_argument("bf16_gemm_tiled: bad dimensions, strides or 16-byte aligned device pointers");
   Bf16GemmArgs args{a, b, c, residual, lda, ldb, ldc, m, n, k};
   constexpr int kChunk = 4096;
   // The same template instantiation is launched on both architectures so the mangled kernel name exists in every

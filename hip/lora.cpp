@@ -184,26 +184,35 @@ Lora::Lora(const std::vector<Spec>& specs, int blocks) {
       if (t.up) found.up = t.up;
     }
 
-    // PEFT/diffusers files put alpha in lora_adapter_metadata instead of an alpha tensor. Without it the adapter runs
-    // at alpha/rank = 1, which is wrong for those files (the engine uses the same fallback).
+    // PEFT/diffusers files put alpha in lora_adapter_metadata instead of an alpha tensor. Without either source the
+    // adapter runs at alpha/rank = 1, which is wrong for those files (the engine uses the same fallback).
     const std::optional<double> meta_alpha = st_file.lora_metadata_alpha();
     int file_adapters = 0;
     for (const Target& t : targets) {
       if (t.down == nullptr || t.up == nullptr) continue;
       const int rank = static_cast<int>(t.down->shape[0]);
       if (rank <= 0) fail("a LoRA rank is zero in " + path_str);
-      float alpha = 0;  // 0: no alpha anywhere, use alpha / rank = 1
+      // An explicit alpha of 0 (or a non-finite one) is a real value, not "missing": do not silently fall back to
+      // alpha = rank. The metadata alpha is only a fallback when the tensor is absent.
+      bool has_alpha = false;
+      float alpha = 0;
       const auto ak = original_key.find(t.alpha_name);
       if (ak != original_key.end()) {
         const st::TensorInfo* ai = st_file.find(ak->second);
         if (ai != nullptr) {
           const std::vector<float> av = read_f32(st_file, *ai);
-          if (!av.empty() && std::isfinite(av[0])) alpha = av[0];
+          if (!av.empty()) {
+            alpha = av[0];
+            has_alpha = true;
+          }
         }
       }
-      if (alpha == 0 && meta_alpha.has_value() && std::isfinite(*meta_alpha) && *meta_alpha > 0)
+      if (!has_alpha && meta_alpha.has_value()) {
         alpha = static_cast<float>(*meta_alpha);
-      if (alpha == 0) alpha = static_cast<float>(rank);
+        has_alpha = true;
+      }
+      if (!has_alpha) alpha = static_cast<float>(rank);
+      if (!std::isfinite(alpha)) fail("a LoRA alpha is not finite in " + path_str);
       const float coef = spec.strength * (alpha / static_cast<float>(rank));
       int n = 0, k = 0;
       switch (static_cast<LoraSite>(t.site)) {

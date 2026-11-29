@@ -549,6 +549,25 @@ std::map<std::string, int> convrot_groups(const std::string& json) {
   return out;
 }
 
+bool convrot_config(const std::string& json, int& group) {
+  if (json.empty()) return false;
+  const Json root = Parser(json).parse_document();
+  if (root.kind != Json::Kind::kObject) return false;
+  const Json* cfg = &root;
+  if (const Json* p = root.find("params"); p != nullptr && p->kind == Json::Kind::kObject) cfg = p;
+  const Json* fmt = cfg->find("format");
+  const Json* rot = cfg->find("convrot");
+  if (fmt == nullptr || fmt->kind != Json::Kind::kString || fmt->text != "int8_tensorwise" || rot == nullptr ||
+      rot->kind != Json::Kind::kBool || rot->integer == 0)
+    return false;
+  group = 256;  // comfy-kitchen's default when the config omits the field
+  if (const Json* g = cfg->find("convrot_groupsize")) {
+    if (g->kind != Json::Kind::kNumber || g->integer < 4 || g->integer > 1024) return false;
+    group = static_cast<int>(g->integer);
+  }
+  return true;
+}
+
 std::map<std::string, std::string> read_index(const std::filesystem::path& file) {
   const std::string path = utf8(file);
   std::ifstream in(file, std::ios::binary);

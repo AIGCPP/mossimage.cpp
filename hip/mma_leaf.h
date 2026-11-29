@@ -39,23 +39,19 @@
 
 namespace hip_block::leaf {
 
-inline constexpr const char* kName =
-    "rocWMMA bf16 (reference block GEMMs); native gfx11 WMMA int8 (DiT GEMM/attention) + bf16 (TE/LoRA GEMMs)";
+// This leaf serves only the reference block GEMMs; the DiT's INT8 GEMM/attention and TE/LoRA BF16 GEMMs use their own
+// native WMMA leaves (the tools report this leaf's name only).
+inline constexpr const char* kName = "rocWMMA bf16 (reference block GEMMs)";
 
 using FragA = rocwmma::fragment<rocwmma::matrix_a, 16, 16, 16, rocwmma::bfloat16_t, rocwmma::row_major>;
 using FragB = rocwmma::fragment<rocwmma::matrix_b, 16, 16, 16, rocwmma::bfloat16_t, rocwmma::col_major>;
 using FragAcc = rocwmma::fragment<rocwmma::accumulator, 16, 16, 16, float>;
 
-// One wave per workgroup, so the lanes are in lockstep: a barrier only has to order this wave's own __shared__ accesses.
-// __syncthreads would add a cache invalidate at every call, throwing away the operands in the wave's L0.
-__device__ __forceinline__ void barrier() { __builtin_amdgcn_fence(__ATOMIC_SEQ_CST, "wavefront"); }
-// barrier() between this wave's writes of a zero-padded tail copy and the fragment load of it. That load can be a FLAT
-// load: the copy and the operand it stands in for merge into one generic pointer. Nothing documented orders a FLAT read of
-// __shared__ memory after the wave's DS writes, and barrier() emits no wait, so this one waits for the DS writes too.
-__device__ __forceinline__ void pad_barrier() {
-  barrier();
-  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-}
+// One 32-lane wave per workgroup: a workgroup barrier is cheap here and, unlike the old wavefront-only fence, it also
+// waits for the wave's DS reads/writes. The padded-tail fragments in gemm_tile.h are read through generic pointers, so
+// relying on a fence without a wait left that reuse documented as a data race.
+__device__ __forceinline__ void barrier() { __syncthreads(); }
+__device__ __forceinline__ void pad_barrier() { __syncthreads(); }
 
 __device__ __forceinline__ void clear(FragAcc& c) { rocwmma::fill_fragment(c, 0.0f); }
 // kFp16 is only used by the gfx1035 single-piece VAE path; the other leaves keep their bf16 interface.

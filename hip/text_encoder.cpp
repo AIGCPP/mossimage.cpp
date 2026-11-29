@@ -183,21 +183,68 @@ struct TextEncoder::Impl {
       if (!file) file = std::make_unique<st::File>(shard);
       tensors[key] = {file.get(), &file->at(name), nullptr, nullptr, file->at(name).bytes};
     }
+    // The INT8 ConvRot group is read from the file's `_quantization_metadata`, as dit.cpp does. Assuming 256 used to
+    // silently mis-dequantize a weight stored with group 16 or 64.
+    const std::string* qmd = nullptr;
+    for (const auto& shard : files) {
+      const std::string* m = shard.second->metadata("_quantization_metadata");
+      if (m != nullptr) {
+        qmd = m;
+        break;
+      }
+    }
+    std::map<std::string, int> convrot = st::convrot_groups(qmd != nullptr ? *qmd : "");
+    // Comfy files keep the same config in a `<module>.comfy_quant` U8 tensor instead of file metadata. Read those too
+    // (they win over the file-level map), so a group 16/64 weight is recognized whichever way the file describes it.
+    for (const auto& [key, src] : tensors) {
+      if (!key.ends_with(".comfy_quant") || !src.file || src.info == nullptr || src.info->dtype != "U8") continue;
+      std::string text(static_cast<std::size_t>(src.info->bytes), '\0');
+      src.file->read(*src.info, text.data());
+      int group = 0;
+      try {
+        if (!st::convrot_config(text, group)) continue;
+      } catch (...) {
+        fail("bad quantization config in " + key);
+      }
+      std::string module = key.substr(0, key.size() - 12);  // strip ".comfy_quant"
+      if (module.rfind("model.", 0) == 0) module = module.substr(6);
+      convrot[module] = group;
+    }
+    const auto i8_group = [&](const std::string& key, std::int64_t k) {
+      if (!key.ends_with(".weight") || k <= 0) fail(key + " is INT8 but not a 2D weight matrix");
+      const std::string module = key.substr(0, key.size() - 7);  // strip ".weight"
+      auto it = convrot.find(module);
+      if (it == convrot.end()) {
+        std::string alt = module;
+        if (alt.rfind("model.", 0) == 0) alt = alt.substr(6);
+        if (alt.rfind("language_model.", 0) == 0) alt = alt.substr(std::strlen("language_model."));
+        it = convrot.find(alt);
+      }
+      if (it == convrot.end() || !quant::valid_convrot_group(it->second) || k % it->second != 0)
+        fail(key + " is INT8 but has no valid int8_convrot group in its quantization config");
+      return it->second;
+    };
     // The high tier's text encoder ships int8 ConvRot weights. By default the layer weights stay int8 on the device and
     // te_dequant.hip runs the radix-4 transform there; the embedding and final norm stay on the host path because they
-    // are read outside a layer. Tensors are independent, so the file reads run in parallel.
+    // are read outside a layer. Tensors are independent, so the file reads run in parallel. Only group 256 with k a
+    // multiple of 256 can take the butterfly path; every other group is dequantized exactly on the host.
     const bool devdq = options.device_dequant && !options.exact_dequant;
     std::vector<std::string> host_keys, dev_keys;
+    std::vector<int> host_group;
     std::uint64_t host_i8_bytes = 0, dev_i8_bytes = 0, scale_elems = 0;
     for (const auto& [key, src] : tensors) {
       if (!src.info || src.info->dtype != "I8") continue;
+      if (src.info->shape.size() != 2) fail(key + " is INT8 but not 2D");
+      const int group = i8_group(key, src.info->shape[1]);
+      const bool butterfly = group == 256 && src.info->shape[1] % 256 == 0;
       const bool host_only = key == "language_model.embed_tokens.weight" || key == "language_model.norm.weight";
-      if (devdq && !host_only) {
+      if (devdq && !host_only && butterfly) {
         dev_keys.push_back(key);
         dev_i8_bytes += src.info->bytes;
         scale_elems += static_cast<std::uint64_t>(src.info->shape[0]);
       } else {
         host_keys.push_back(key);
+        host_group.push_back(group);
         host_i8_bytes += src.info->bytes;
       }
     }
@@ -242,12 +289,14 @@ struct TextEncoder::Impl {
           } else {
             std::vector<std::int8_t> q(static_cast<std::size_t>(N) * K);
             src.file->read(*src.info, q.data());
-            if (options.exact_dequant) {
-              std::vector<float> f32(static_cast<std::size_t>(N) * K);
-              mi::quant::dequantize_rows(q.data(), scale.data(), N, K, 256, f32.data());
-              for (std::size_t k = 0; k < f32.size(); ++k) dq[host_off[j] + k] = mi::quant::float_to_bf16(f32[k]);
-            } else {
+            // The fast radix-4 transform is only valid for the butterfly's group 256; the rest (and --exact-dequant)
+            // go through the exact decoder with the group read from the metadata.
+            if (!options.exact_dequant && host_group[j] == 256 && K % 256 == 0) {
               mi::hip::dequantize_rows_fast_bf16(q.data(), scale.data(), N, K, 256, dq + host_off[j], 1);
+            } else {
+              std::vector<float> f32(static_cast<std::size_t>(N) * K);
+              mi::quant::dequantize_rows(q.data(), scale.data(), N, K, host_group[j], f32.data());
+              for (std::size_t k = 0; k < f32.size(); ++k) dq[host_off[j] + k] = mi::quant::float_to_bf16(f32[k]);
             }
           }
         }

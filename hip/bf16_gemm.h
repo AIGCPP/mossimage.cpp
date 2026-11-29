@@ -1,6 +1,8 @@
 // Tiled bf16 GEMM for the LoRA side branch and, by default, the text encoder's projections:
 // C[m,n] = A[m,k] @ B[n,k]^T, fp32 accumulation with a single bf16 rounding at the store.
 // The op order and rounding match hip_block::gemm, but a 128x128 LDS-staged tile replaces its 32x48 one.
+// Requires lda >= k, ldb >= k, ldc >= n and 16-byte aligned device pointers; k may be any positive value (the tiled
+// kernels zero-pad a partial bf16 load via their kTail staging path).
 #pragma once
 
 #include <cstdint>

@@ -25,6 +25,9 @@ class VaeEncoder {
   std::uint64_t weight_bytes() const;
   // Device workspace for one encode of an H x W image (multiples of 16), including the largest level's buffers.
   static std::uint64_t workspace_bytes(int height, int width);
+  // Like VaeDecoder: with no explicit VRAM budget hipMemGetInfo can report 0 free on shared-RAM APUs even though
+  // hipMalloc succeeds, so the caller can skip the guard and let a real allocation failure be the error.
+  void set_ignore_free_memory(bool on) { ignore_free_memory_ = on; }
 
   // rgb: host [H, W, 3] u8. Returns the host latents [128, H/16, W/16] fp32 (the posterior mode, as diffusers'
   // retrieve_latents does for image conditioning). Throws on an unsupported size or a device workspace shortfall.
@@ -35,6 +38,7 @@ class VaeEncoder {
  private:
   Device& device_;
   std::unique_ptr<Weights> weights_;
+  bool ignore_free_memory_ = false;
 };
 
 }  // namespace mi::hip

@@ -201,6 +201,7 @@ class Dit {
   std::vector<const DeviceBuffer*> cache_text_;
   std::vector<SkipSet> cache_skip_;
   std::vector<std::uint32_t> cache_length_;
+  std::uint64_t cache_hw_ = 0;  // latent grid of the forward that produced the cached tail
   bool cache_valid_ = false;
 
   std::vector<std::unique_ptr<Event>> events_;  // time_ops

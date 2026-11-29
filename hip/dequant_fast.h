@@ -88,7 +88,8 @@ inline void dequantize_rows_fast_bf16(const std::int8_t* q, const float* scale, 
   for (auto& w : workers) w.join();
 }
 
-// Bit-comparable to mi::quant::dequantize_rows for a power-of-4 group; parallel over rows.
+// Within bf16 rounding of mi::quant::dequantize_rows for a power-of-4 group; the butterfly's addition order differs,
+// so the fp32 results are not bit-identical. Parallel over rows.
 inline void dequantize_rows_fast(const std::int8_t* q, const float* scale, std::int64_t rows, std::int64_t k, int g,
                                  float* out, int requested_threads = -1) {
   if (g == 0) {

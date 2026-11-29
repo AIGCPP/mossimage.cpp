@@ -6,9 +6,9 @@
 // - the 16 x 16 register stages (d0, d1), a shared-tile transpose, then the two register stages (d2, d3);
 // - every stage output is 0.5 * (((m0' + m1') + m2') + m3') with operand 3 negated; the bits do not depend on the layout.
 //
-// The row absmax is a max over every rotated element (exact in any order); the scale is max(min(amax, bf16max) / 127,
-// 1e-30); the quantized bytes go back through the same transpose, so each lane stores its 16 contiguous bytes of a group
-// with one 16-byte store.
+// The row absmax is a max over every rotated element (exact in any order); the scale is max(min(amax, bf16max) *
+// (1/127), 1e-30); the quantized bytes go back through the same transpose, so each lane stores its 16 contiguous bytes
+// of a group with one 16-byte store.
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -34,12 +34,15 @@ using detail::rbf;
 using detail::rsqrt;
 
 constexpr int kMaxWarps = 16;
+constexpr int kMaxRotateK = 32768;  // matches quant.h's kMaxRotateK
 constexpr int kConvRotGroup = 256;
 constexpr int kStride = 17;               // shared-memory row stride of the transpose
 constexpr int kHalfFloats = 16 * kStride;  // one half-warp's 16 x 16 tile (272 floats)
 constexpr float kInv127 = 1.0f / 127.0f;
 constexpr float kMinScale = 1e-30f;
 constexpr float kBf16Max = 3.38953139e38f;
+
+bool aligned16(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 == 0; }
 
 // One radix-4 butterfly on operands ordered by digit: y_d = 0.5 * (((m0' + m1') + m2') + m3') with operand 3 negated, in
 // that order. add/mul are the exact fp32 round-once ops; a negated operand's FADD is a FSUB.
@@ -77,16 +80,17 @@ __device__ __forceinline__ void hadamard256(float (&v)[16], float* tile, int h) 
   two_stages(v);
 }
 
-// Pairs of groups per warp and warps per block for a row of `groups` groups: at most 8 warps while 4 pairs per warp
-// suffice, else up to kMaxWarps.
+// Pairs of groups per warp and warps per block for a row of `groups` groups. Unlike the CUDA block_shape(), which
+// prefers at most 4 pairs per warp and at most 8 warps, this port first uses enough warps (up to kMaxWarps) to cover
+// the row in one iteration; k=8192 (32 groups) therefore takes 16 warps and 34 KB of SMEM. Keep this shape: changing
+// it changes which pairs a warp processes per iteration and is not guaranteed to stay bit-identical.
 struct BlockShape {
   int warps;
   int pairs;
   static BlockShape of(int groups) {
     BlockShape bs;
-    // One warp handles one pair of 256-groups per iteration. Use enough warps to cover every group in one iteration
-    // (up to kMaxWarps) and only then more iterations; the old formula asked for nine pairs at k=8192, which the
-    // launcher's template switch did not support.
+    // One warp handles one pair of 256-groups per iteration. The old formula asked for nine pairs at k=8192, which
+    // the launcher's template switch did not support.
     bs.warps = (groups + 1) / 2;
     if (bs.warps > kMaxWarps) bs.warps = kMaxWarps;
     bs.pairs = (groups + 2 * bs.warps - 1) / (2 * bs.warps);
@@ -123,7 +127,12 @@ __global__ void rotate_quantize_kernel(RotateArgs a, int row0) {
   HIP_BLOCK_UNROLL
   for (int i = 0; i < kPairsPerWarp; ++i) {
     const int g = 2 * (warp + i * warps) + half;
-    if (g >= groups) continue;
+    if (g >= groups) {
+      // The unused half of a last odd pair still runs the butterflies; zero it like rotate_quantize.cu does.
+      HIP_BLOCK_UNROLL
+      for (int j = 0; j < 16; ++j) v[i][j] = 0.0f;
+      continue;
+    }
     const bf16* src = base + static_cast<std::int64_t>(g) * kConvRotGroup + 16 * h;
     // Two 16-byte loads instead of sixteen 2-byte ones: this scaler is memory-bound on RDNA2.
     const uint4 lo = *reinterpret_cast<const uint4*>(src);
@@ -202,9 +211,13 @@ void check_launch(const char* what) {
 // Rotate a [rows, k] bf16 row and quantize to [rows, k] int8 with one per-row scale.
 void rotate_quantize(const bf16* x, std::int64_t ldx, std::int64_t rows, std::int64_t k, std::int8_t* q,
                      std::int64_t ldq, float* scale, hipStream_t stream) {
-  if (k <= 0 || k % kConvRotGroup != 0 || rows < 0 || ldx < k || ldq < k || x == nullptr || q == nullptr ||
-      scale == nullptr)
-    throw std::invalid_argument("rotate_quantize: k must be a positive multiple of 256 and the strides at least k");
+  // Same host preconditions as check_rotate() in rotate_quantize.cu: bf16 loads are 16 bytes (8 elements) and int8
+  // stores are 16 bytes (16 elements), so x/q must be 16-byte aligned with ldx % 8 == 0 and ldq % 16 == 0.
+  if (k <= 0 || k % kConvRotGroup != 0 || k > kMaxRotateK || rows < 0 || rows > 0x7fffffff || ldx < k || ldq < k ||
+      ldx % 8 != 0 || ldq % 16 != 0 || x == nullptr || q == nullptr || scale == nullptr || !aligned16(x) ||
+      !aligned16(q))
+    throw std::invalid_argument("rotate_quantize: k must be a positive multiple of 256 up to 32768; rows <= INT32_MAX; "
+                                "16-byte aligned x/q with ldx % 8 == 0 and ldq % 16 == 0");
   const int groups = static_cast<int>(k) / kConvRotGroup;
   const BlockShape bs = BlockShape::of(groups);
   const int threads = 32 * bs.warps;
@@ -230,9 +243,11 @@ void rotate_quantize(const bf16* x, std::int64_t ldx, std::int64_t rows, std::in
 // length of each half. Numerically identical to situ_glu followed by rotate_quantize, without the intermediate tensor.
 void rotate_quantize_situ(const bf16* up_gate, std::int64_t ld, std::int64_t rows, std::int64_t k, std::int8_t* q,
                           std::int64_t ldq, float* scale, hipStream_t stream) {
-  if (k <= 0 || k % kConvRotGroup != 0 || rows < 0 || ld < 2 * k || ldq < k || up_gate == nullptr || q == nullptr ||
-      scale == nullptr)
-    throw std::invalid_argument("rotate_quantize_situ: k must be a positive multiple of 256 and the strides at least k");
+  if (k <= 0 || k % kConvRotGroup != 0 || k > kMaxRotateK || rows < 0 || rows > 0x7fffffff || ld < 2 * k || ldq < k ||
+      ld % 8 != 0 || ldq % 16 != 0 || up_gate == nullptr || q == nullptr || scale == nullptr || !aligned16(up_gate) ||
+      !aligned16(q))
+    throw std::invalid_argument("rotate_quantize_situ: k must be a positive multiple of 256 up to 32768; rows <= "
+                                "INT32_MAX; 16-byte aligned up_gate/q with ld % 8 == 0 and ldq % 16 == 0");
   const int groups = static_cast<int>(k) / kConvRotGroup;
   const BlockShape bs = BlockShape::of(groups);
   const int threads = 32 * bs.warps;

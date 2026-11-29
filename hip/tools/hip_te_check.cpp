@@ -17,13 +17,14 @@
 // is investigated rather than retuning the factor.
 //
 // --iters repeats the call for timing; --time-ops prints device milliseconds per kind of op; --row-major runs the GEMMs
-// on row-major operands; --prefix N encodes at most the first N tokens of each sequence (compared with the golden's
-// first rows: the model is causal); --solo encodes the prompts without the negative ones; --dump DIR writes every
-// decoder layer's raw output (layerNN.npy, all sequences packed in the order of the call) and each sequence's
-// last_hidden_state (<key>.te_last_hidden.npy), bf16 bits as uint16. Exit status: 0 passed, 1 failed, 2 no usable
-// device.
+// on row-major operands; --exact-dequant selects the host's exact decoder, --device-dequant[=0|1] the device butterfly
+// (the default) or the host fast transform, so each dequant path can be gated against the golden; --prefix N encodes
+// at most the first N tokens of each sequence (compared with the golden's first rows: the model is causal); --solo
+// encodes the prompts without the negative ones; --dump DIR writes every decoder layer's raw output (layerNN.npy, all
+// sequences packed in the order of the call) and each sequence's last_hidden_state (<key>.te_last_hidden.npy), bf16
+// bits as uint16. Exit status: 0 passed, 1 failed, 2 no usable device.
 // Usage: hip_te_check [--device N] [--weights DIR] [--golden DIR] [--case ID]... [--iters N] [--time-ops] [--row-major]
-//                     [--dump DIR] [--noise-floor FILE] [--prefix N] [--solo]
+//                     [--exact-dequant] [--device-dequant[=0|1]] [--dump DIR] [--noise-floor FILE] [--prefix N] [--solo]
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -123,8 +124,11 @@ std::string read_file(const std::string& path) {
 
 bool within_floor(const Metrics& m, const Floor& f) {
   const bool ok = m.nans == 0 && m.cosine >= 1 - kFloorFactor * (1 - f.cosine) && m.mean_row_rel <= kFloorFactor * f.mean_row_rel;
+  // A degenerate floor (cosine 1 or zero row relative L2) must not turn the report into inf/NaN.
+  const double cos_floor = std::max(1.0 - f.cosine, 1e-12);
+  const double row_floor = std::max(f.mean_row_rel, 1e-12);
   std::printf("  %-16s torch floor cos %.7f, row relL2 mean %.3e: deviation %.2fx and %.2fx the floor's (limit %.1fx) %s\n", "",
-              f.cosine, f.mean_row_rel, (1 - m.cosine) / (1 - f.cosine), m.mean_row_rel / f.mean_row_rel, kFloorFactor,
+              f.cosine, f.mean_row_rel, (1 - m.cosine) / cos_floor, m.mean_row_rel / row_floor, kFloorFactor,
               ok ? "ok" : "FAIL");
   return ok;
 }
@@ -168,6 +172,14 @@ int main(int argc, char** argv) {
       // switches have to be off.
       options.packed = false;
       options.tiled_gemm = false;
+    } else if (arg == "--exact-dequant") {
+      options.exact_dequant = true;
+    } else if (arg.rfind("--exact-dequant=", 0) == 0) {
+      options.exact_dequant = std::atoi(arg.c_str() + 16) != 0;
+    } else if (arg == "--device-dequant") {
+      options.device_dequant = true;
+    } else if (arg.rfind("--device-dequant=", 0) == 0) {
+      options.device_dequant = std::atoi(arg.c_str() + 17) != 0;
     } else if (arg == "--noise-floor" && i + 1 < argc) {
       floor_file = argv[++i];
     } else if (arg == "--prefix" && i + 1 < argc) {
@@ -178,7 +190,8 @@ int main(int argc, char** argv) {
       dump = argv[++i];
     } else {
       std::printf(
-          "usage: %s [--device N] [--weights DIR] [--golden DIR] [--case ID]... [--iters N] [--time-ops] [--row-major] [--dump DIR] "
+          "usage: %s [--device N] [--weights DIR] [--golden DIR] [--case ID]... [--iters N] [--time-ops] [--row-major] "
+          "[--exact-dequant] [--device-dequant[=0|1]] [--dump DIR] "
           "[--noise-floor FILE] [--prefix N] [--solo]\n",
           argv[0]);
       return 2;
@@ -211,9 +224,13 @@ int main(int argc, char** argv) {
     }
     Device device(device_index);
     TextEncoder encoder(device, weights, options);
-    std::printf("device %d: %s (%s), build %s, GEMMs on %s operands; %zu sequences in one call\n", device.info().index,
-                device.info().name.c_str(), device.info().arch.c_str(), build_target(),
-                options.tiled_gemm ? "tiled" : (options.packed ? "packed" : "row-major"), seqs.size());
+    std::printf("device %d: %s (%s), build %s, GEMMs on %s operands, dequant %s (tiled=%d packed=%d exact=%d device=%d "
+                "time_ops=%d); %zu sequences in one call\n",
+                device.info().index, device.info().name.c_str(), device.info().arch.c_str(), build_target(),
+                options.tiled_gemm ? "tiled" : (options.packed ? "packed" : "row-major"),
+                options.exact_dequant ? "host exact" : (options.device_dequant ? "device" : "host fast"),
+                static_cast<int>(options.tiled_gemm), static_cast<int>(options.packed), static_cast<int>(options.exact_dequant),
+                static_cast<int>(options.device_dequant), static_cast<int>(options.time_ops), seqs.size());
     std::map<int, std::vector<std::uint16_t>> layers;
     const TeLayerHook hook = [&](int layer, const std::uint16_t* hidden, std::uint32_t tokens, hipStream_t stream) {
       if (layer != 0 && layer != 3 && layer != 31 && dump.empty()) return;

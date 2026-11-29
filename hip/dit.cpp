@@ -519,6 +519,7 @@ void Dit::begin_run(bool drain) {
   cache_text_.clear();
   cache_skip_.clear();
   cache_length_.clear();
+  cache_hw_ = 0;
   next_ring_ = 0;
   scratch_sync_pending_ = true;
   events_used_ = 0;
@@ -882,8 +883,8 @@ const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuf
     scratch(cache_sums_, 2 * sizeof(float));
     for (std::size_t r = 0; r < rows.size(); ++r)
       copy_async(at(cache_x0_, r * video * kBf16), at(x, off[r] * kDim * kBf16), video * kBf16, st);
-    cache_identity = cache_valid_ && cache_text_.size() == rows.size() && cache_skip_.size() == rows.size() &&
-                     cache_length_.size() == rows.size();
+    cache_identity = cache_valid_ && cache_hw_ == hw && cache_text_.size() == rows.size() &&
+                     cache_skip_.size() == rows.size() && cache_length_.size() == rows.size();
     for (std::size_t r = 0; cache_identity && r < rows.size(); ++r)
       cache_identity = cache_text_[r] == rows[r].text && cache_skip_[r] == rows[r].skip &&
                        cache_length_[r] == rows[r].length;
@@ -1030,6 +1031,7 @@ const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuf
       cache_skip_.push_back(r.skip);
       cache_length_.push_back(r.length);
     }
+    cache_hw_ = hw;
     cache_valid_ = true;
   }
 

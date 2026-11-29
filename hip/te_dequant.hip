@@ -74,7 +74,8 @@ __global__ __launch_bounds__(kWave * kGroupsPerBlock) void dequant_i8_kernel(con
 }  // namespace
 
 void dequant_i8(const std::int8_t* q, const float* scale, std::uint16_t* out, int n, int k, hipStream_t stream) {
-  if (n <= 0 || k <= 0) return;
+  if (n <= 0 || k <= 0) throw std::invalid_argument("te_dequant: n and k must be positive");
+  if (k % kGroup != 0) throw std::invalid_argument("te_dequant: k must be a multiple of 256");
   const int groups = n * (k / kGroup);
   const DequantArgs a{q, scale, out, k, groups};
   const int blocks = (groups + kGroupsPerBlock - 1) / kGroupsPerBlock;

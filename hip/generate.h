@@ -97,7 +97,7 @@ struct GenerateResult {
   double total_s = 0;                     // wall time of generate(), as in the CUDA CLI's summary
   std::uint64_t peak_device_bytes = 0;    // largest observed device footprint, sampled after each phase
   // Which VAE path actually ran, including the reason when tiling was used instead of a full decode.
-  enum class VaeDecodePath { kNone, kFull, kTiledRequested, kTiledBudget, kTiledMinMemory, kTiledFallback, kTiledLowMem };
+  enum class VaeDecodePath { kNone, kFull, kTiledRequested, kTiledBudget, kTiledMinMemory, kTiledFallback };
   VaeDecodePath vae_decode_path = VaeDecodePath::kNone;
   std::string vae_decode_note;  // the original full-decode error, when that decode failed and tiling was retried
   int dit_resident_blocks = 0;  // of 42; the rest streamed from host memory every step

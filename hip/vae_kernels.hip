@@ -753,7 +753,12 @@ __global__ __launch_bounds__(kWave) void gn_apply_kernel(const GnApplyArgs a) {
     const float sa = mul(st[1], a.gamma[ch]);
     const float sb = fmaf(-sa, st[0], a.beta[ch]);
     float y = fmaf(sa, r[j], sb);
-    if (a.silu) y = silu_f32(y);
+    if (a.silu) {
+      // Torch stores the GroupNorm result in the activation dtype and applies SiLU to that stored value: round to
+      // the storage format first, as group_norm.cu's apply_kernel does for its bf16 output.
+      if constexpr (kActFmt != 0) y = act_load<kActFmt>(act_store<kActFmt>(y));
+      y = silu_f32(y);
+    }
     r[j] = y;
   }
   if constexpr (kActFmt != 0) {
@@ -980,6 +985,8 @@ void piece_gemm(const std::uint16_t* a, std::int64_t a_stride, const std::uint16
                 float* out, std::int64_t ldo, int m_rows, int n_cols, hipStream_t stream, int pieces, int out_fmt, int round) {
   require(k_pad > 0 && k_pad % kFrag == 0, "piece_gemm", "k_pad must be a positive multiple of 16");
   require(ldo >= n_cols && ldo % 4 == 0, "piece_gemm", "ldo must cover n and be a multiple of 4");
+  // A 16-bit epilogue stores eight values as one uint4, so every row's output offset must be 16-byte aligned.
+  if (out_fmt != 0) require(ldo % 8 == 0, "piece_gemm", "16-bit output ldo must be a multiple of 8");
   require(aligned16(a) && aligned16(b) && aligned16(out), "piece_gemm", "pointers must be 16-byte aligned");
   require(pieces == 1 || pieces == 2 || pieces == 3, "piece_gemm", "pieces must be 1, 2 or 3");
   require(round == 0 || pieces == 1, "piece_gemm", "a one-product operand mode needs one piece");

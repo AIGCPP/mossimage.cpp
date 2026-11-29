@@ -7,11 +7,8 @@
 
 #include <hip/hip_runtime.h>
 
-#include <bit>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <vector>
 
 #include "device_math.h"

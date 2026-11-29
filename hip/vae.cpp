@@ -64,7 +64,8 @@ int& vae_act_fmt_flag() {
   return fmt;
 }
 int vae_act_fmt() { return vae_act_fmt_flag(); }
-bool vae_fp16_act() { return vae_act_fmt() != 0; }
+// True for both 16-bit storage formats (1 = fp16 bits, 2 = bf16 bits), not just fp16.
+bool vae_16bit_act() { return vae_act_fmt() != 0; }
 
 constexpr float kResnetEps = 1e-6f;
 constexpr float kBatchNormEps = 1e-4f;  // vae.config.batch_norm_eps
@@ -217,7 +218,7 @@ Layout layout(int c, std::uint32_t h, std::uint32_t w) {
           image + " is past the decoder's limits: a GroupNorm launch would need 2^32 work-items or more");
   // 16-bit activation storage halves the ping-pong regions and the attention's normalized/linear buffers. The scores,
   // softmax pieces and GroupNorm accumulators keep their fp32/packed-operand layouts.
-  const std::uint64_t esz = vae_fp16_act() ? 2ull : 4ull;
+  const std::uint64_t esz = vae_16bit_act() ? 2ull : 4ull;
   Layout l;
   l.l = 4ll * h * w;
   l.l_rows = hip_vae::round_up(l.l, hip_vae::kTileM);
@@ -254,9 +255,10 @@ Layout layout(int c, std::uint32_t h, std::uint32_t w) {
 
 double gib(std::uint64_t b) { return static_cast<double>(b) / (1024.0 * 1024.0 * 1024.0); }
 
-// One-product modes (fp16 on gfx103x, bf16 on gfx11/gfx12) use one rounded operand; the TF32 path packs 2 bf16 pieces
-// by default (3 instead of 6 GEMM products). MI_HIP_VAE_ATTN_PIECES=3 restores the exact 3-piece path in the NVIDIA
-// check build; on AMD devices a one-product mode is always active.
+// One-product modes (fp16 on gfx103x, bf16 on gfx11/gfx12) use one rounded operand and ignore this setting; the TF32
+// path packs 2 bf16 pieces by default (3 instead of 6 GEMM products). MI_HIP_VAE_ATTN_PIECES=3 selects the exact
+// 3-piece path in that round-0 mode as well, including on AMD when MI_HIP_VAE_FP16=0 / MI_HIP_VAE_BF16=0 forced the
+// TF32 operands (slower than the default, but no lo x lo products are dropped).
 int attn_pieces() {
   if (vae_round() != 0) return 1;
   if (const char* s = std::getenv("MI_HIP_VAE_ATTN_PIECES")) {
@@ -619,8 +621,8 @@ VaeDecoder::VaeDecoder(Device& device, const std::filesystem::path& path) : devi
   const std::vector<char>& data = pk.data();
   w.buffer = DeviceBuffer(data.size());
   w.buffer.upload(data.data(), data.size());
-  // That hipMemcpy from pageable memory can return before its DMA lands, and decode()'s stream does not wait for it.
-  device_.synchronize();
+  // DeviceBuffer::upload synchronizes both sides of its hipMemcpy, so the packed weights are already visible to
+  // decode()'s own stream; no extra device_.synchronize() is needed here.
 }
 
 VaeDecoder::~VaeDecoder() = default;
@@ -861,7 +863,7 @@ struct Fixed {
 Fixed fixed_parts(int base, std::uint32_t h, std::uint32_t w) {
   const Layout l = layout(base, h, w);
   Fixed f;
-  f.head_x = align_up(2ull * h * 2ull * w * static_cast<std::uint64_t>(4 * base) * (vae_fp16_act() ? 2ull : 4ull));
+  f.head_x = align_up(2ull * h * 2ull * w * static_cast<std::uint64_t>(4 * base) * (vae_16bit_act() ? 2ull : 4ull));
   f.head_scratch = align_up(l.region);
   f.aux = align_up(hip_vae::gn_accum_bytes()) +
           align_up(static_cast<std::uint64_t>(kStatsSlots) * kGroups * 2 * sizeof(float));
@@ -927,7 +929,7 @@ struct PlanLayout {
 class Planner {
  public:
   Planner(int base, std::uint32_t h, std::uint32_t w)
-      : g_{2 * static_cast<std::int64_t>(h), 2 * static_cast<std::int64_t>(w), vae_fp16_act() ? 2u : 4u, kWorkPerByte},
+      : g_{2 * static_cast<std::int64_t>(h), 2 * static_cast<std::int64_t>(w), vae_16bit_act() ? 2u : 4u, kWorkPerByte},
         h_(h), w_(w), base_(base), units_(make_units(base)), fixed_(fixed_parts(base, h, w)) {
     for (int first = 0; first < kTailUnits; ++first)
       for (int last = first + 1; last <= std::min(kTailUnits, first + kMaxSegmentUnits); ++last)
@@ -1004,7 +1006,7 @@ class Planner {
     p.width = w_;
     p.base_channels = base_;
     p.tile = tile;
-    p.fp16_act = vae_fp16_act();
+    p.act16 = vae_16bit_act();
     p.segments.reserve(segs.size());
     double total = 0;
     for (const PlanSeg& s : segs) {
@@ -1438,7 +1440,7 @@ VaeDecodeStats tiled_impl(const VaeDecoder::Weights& wt, Products products, bool
   run_head_ops<Act>(wt, ops, products, stream.get(), z_dev, l, reinterpret_cast<Act*>(block + in_off), head_scratch,
                     accum, stats, mid, hh, ww, h, w);
 
-  const Geometry g{2 * static_cast<std::int64_t>(h), 2 * static_cast<std::int64_t>(w), vae_fp16_act() ? 2u : 4u,
+  const Geometry g{2 * static_cast<std::int64_t>(h), 2 * static_cast<std::int64_t>(w), vae_16bit_act() ? 2u : 4u,
                    kWorkPerByte};
   const std::uint64_t buf = pl.buf;
   TiledRunner<Act> runner(wt, ops, products, stream.get(), g, p.units(), block, pl.block,
@@ -1481,7 +1483,7 @@ VaeDecodeStats VaeDecoder::decode_tiled_exact(const float* latents, std::uint32_
   // is still a safe upper bound, but the workspace must be sized for the decoder's actual mode. Only compare against
   // the estimate when both modes agree; otherwise recompute below.
   const std::uint64_t ws_bytes = static_cast<std::uint64_t>(pl.block) + pl.work + f.total();
-  if (plan.fp16_act == vae_fp16_act())
+  if (plan.act16 == vae_16bit_act())
     require(ws_bytes == plan.workspace_bytes, "tile plan workspace out of date");
   const std::size_t H = 16ull * h, W = 16ull * w;
   const std::size_t image_bytes = image != nullptr ? H * W * 3 * 4 : 0;

@@ -1,6 +1,6 @@
 # HIP backend
 
-MOSS-Image's native kernels for AMD GPUs through ROCm 7, and the same sources through HIP's NVIDIA headers, which run them on a CUDA device with a scalar leaf for checking. It is its own CMake project; the engine's build does not include this directory, and nothing here needs CUDA on AMD. `moss-infer-hip` is the standalone CLI: it accepts the `moss-infer generate` flags this backend runs, with the engine's tokenizer, noise, schedule and PNG writer compiled in, so a seed gives the same inputs as on CUDA.
+MOSS-Image's native kernels for AMD GPUs through ROCm 7, and the same sources through HIP's NVIDIA headers, which run them on a CUDA device with a scalar leaf for checking. It is its own CMake project; the engine's build does not include this directory, and nothing here needs CUDA on AMD. `moss-infer-hip` is the standalone CLI: it accepts the `moss-infer generate` flags this backend runs, with the engine's tokenizer, noise, schedule and PNG writer compiled in, so a seed gives the same inputs as on CUDA. The release package installs it together with the `moss-server-hip` sidecar (below).
 
 | Target | Compiler | Leaf (`mma_leaf.h`) |
 |---|---|---|
@@ -35,9 +35,9 @@ moss-infer-hip generate --model <bundle> --dit <file> --te <file> --vae <file> ^
   --prompt "..." --tier high --steps 30 --cfg 4 [options] -o out.png
 ```
 
-`--model` supplies the tokenizer and configs; the weight arguments are optional single-file overrides. Progress goes to stderr (`step N/M  S s/step`, `wrote <path>`, a CUDA-style summary); `--json-report` writes the CUDA report layout with `followups` for `--then-prompt`; exit codes are 0, 1 (failure), 2 (usage) and 130 (Ctrl-C).
+`--model` supplies the tokenizer and configs; the weight arguments are optional single-file overrides. Progress goes to stderr (`step N/M  S s/step`, `wrote <path>`, a CUDA-style summary); `--json-report` writes the CUDA report layout with `followups` for `--then-prompt` (also when a follow-up fails); exit codes are 0, 1 (failure), 2 (usage, including a bad `--resize` or a mismatched `--mask`, even when detected after loading an image) and 130 (Ctrl-C).
 
-`moss-server-hip` is the same engine behind the CUDA server's JSON-lines protocol v2 ([docs/server-protocol.md](../docs/server-protocol.md)): `moss-server-hip [--version] [--parent-pid <pid>]` speaks one JSON request per line on stdin/stdout. It implements `hello`, `load`, `generate`, `preload`, `release`, `cancel`, `status`, `unload`, `inspect`, `check` and `shutdown` with the same request/response/event shapes and error codes; `plan`, `progress` (the phases the HIP engine reports), `preview` and `done` carry the same fields, and `done.report` is the CLI's report layout. Capabilities that need CUDA-only machinery (control adapters, reference images, vision references, components, GGUF, dataspace) are reported false and their parameters are rejected as `invalid_params`. Like the CUDA server it keeps one resident engine: `preload` loads the text encoder, VAE and DiT and later generations with the same model configuration reuse them; `release` frees the device memory but keeps the engine, so the next generation reloads without another `load`. HIP has no in-memory DiT copy path, so `release` reports `host_copy_bytes` 0 and `dit_host_copy` false (the weight files stay in the OS page cache). `--parent-pid` and the stdout/stderr framing behave as in the CUDA server.
+`moss-server-hip` is the same engine behind the CUDA server's JSON-lines protocol v2 ([docs/server-protocol.md](../docs/server-protocol.md)): `moss-server-hip [--version] [--parent-pid <pid>]` speaks one JSON request per line on stdin/stdout. It implements `hello`, `load`, `generate`, `preload`, `release`, `cancel`, `status`, `unload`, `inspect`, `check` and `shutdown` with the same request/response/event shapes and error codes; `plan`, `progress` (the phases the HIP engine reports), `preview` and `done` carry the same fields, and `done.report` is the CLI's report layout. Capabilities that need CUDA-only machinery (control adapters, reference images, vision references, components, GGUF, dataspace, distill bundles) are reported false and their parameters are rejected as `invalid_params` (`distill` is refused by `generate`, though `--time-embedding` accepts a distill bundle's step embedder through `load`). Like the CUDA server it keeps one resident engine: `preload` loads the text encoder, VAE and DiT and later generations with the same model configuration reuse them; `release` frees the device memory but keeps the engine, so the next generation reloads without another `load`. Enabling CFG, SLG or FBCache after the weights are resident forces a reload so the DiT's activation budget includes the extra row/snapshots; turning them off only leaves spare room. HIP has no in-memory DiT copy path, so `release` reports `host_copy_bytes` 0 and `dit_host_copy` false (the weight files stay in the OS page cache). `unload` also drops the tokenizer and embedding cache. `--parent-pid` and the stdout/stderr framing behave as in the CUDA server.
 
 ### Memory and weight reads
 
@@ -47,6 +47,8 @@ Safetensors tensors use positional, overlapped reads on Windows (no shared file 
 
 ### VAE tiling
 
+The report's `decode.planned_tiled` is the plan before any fallback, and its DiT precision/source describe the file's actual dtype rather than the requested tier. Counters the HIP engine does not expose (the DiT stream's bytes/copy/stall) are `null`, not fabricated zeros.
+
 The decoder runs a full frame by default and retries in exact bands on failure; `--vae-tiled` requests bands up front. Band decoding computes GroupNorm over the whole image, so there are no tile seams; `hip_vae_check` validates byte-identical output against the full decode for the golden cases and architectures it covers (a checked result, not a universal guarantee).
 
 | Variable | Effect |
@@ -54,7 +56,7 @@ The decoder runs a full frame by default and retries in exact bands on failure; 
 | `MI_HIP_VAE_BAND_TILE_PX` | band height in image pixels (default 512) |
 | `MI_HIP_VAE_FP16`, `MI_HIP_VAE_FP16_ACT` | gfx1035: one fp16 operand per MAC / fp16 activation buffers (both default on); `=0` restores TF32 / fp32 |
 | `MI_HIP_VAE_BF16`, `MI_HIP_VAE_BF16_ACT` | gfx11/gfx12: one bf16 operand per MAC / bf16 activation buffers (both default on); `=0` restores TF32 / fp32 |
-| `MI_HIP_VAE_ATTN_PIECES`, `MI_HIP_VAE_PROFILE` | 3-piece attention (NVIDIA check build only); per-op timings |
+| `MI_HIP_VAE_ATTN_PIECES`, `MI_HIP_VAE_PROFILE` | 3-piece attention in round-0/TF32 builds (NVIDIA check builds and AMD with `MI_HIP_VAE_FP16=0`/`MI_HIP_VAE_BF16=0`; ignored by the one-product fp16/bf16 paths); per-op timings |
 
 On gfx1035 the fp16 path is about 50x faster than four-piece TF32; on gfx1103 at 512x512 the bf16 path takes 0.3 s instead of 1.0 s. Accumulation, GroupNorm statistics, conv_out and RGB8 rounding stay fp32, so full and banded decodes remain byte-identical in each mode.
 
@@ -131,3 +133,5 @@ Run the standalone checks on a device this build targets (`MOSSINFER_HIP_TOOLS=O
 - `hip_dit_run` — the DiT loop on a golden case; it fails below cosine 0.99988 on step 0 or 0.95 on the final latent, on a NaN, and (with `--expect`) on any bit difference from a saved run
 - Benchmarks: `hip_int8_gemm_bench`, `hip_bf16_gemm_bench`, `hip_rotate_quantize_bench`, `hip_lora_info`, `hip_te_profile`, `hip_dequant_fast_check` — device-dependent throughput / shape / timing reports, not correctness gates
 - Tool-only debug switches: `MI_ATTN_QKV`, `MI_I8ATTN_BACKEND`, `MI_I8ATTN_BENCH`, `MI_I8ATTN_DEBUG`, `MI_I8ATTN_DEQ`
+
+Known gfx1103 limitation: the `exact` sub-checks of `hip_check`, `hip_dit_kernel_check`, `hip_te_kernel_check` and `hip_vae_check` fail at baseline on near-zero outputs by about one bf16 ULP (checked against the CUDA backend's images, both HIP builds score about the same PSNR). This is a device math-library/compiler rounding difference, not a regression; their non-exact sub-checks and the INT8/fused-quant/dequant checks are gates. `hip_vae_check`'s one-product `piece_gemm`/softmax and 16-bit output paths are covered indirectly by the golden decode, not yet by dedicated KAT cases.

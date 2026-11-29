@@ -11,8 +11,15 @@
 #include "dequant_fast.h"
 
 int main() {
+  // The radix-4 butterfly and the reference's dense Hadamard product sum the same exact terms in a different order, so
+  // a few outputs round to the other bf16 neighbour. On this fixed input the observed bounds are worst <= 1.7e-6 and
+  // bf16diff <= 50/32768 (0.16 %); these limits leave ample slack, while a wrong transform would miss almost every
+  // value by an amount comparable to the output itself.
+  constexpr double kWorstLimit = 1e-4;
+  constexpr double kBadBf16Fraction = 0.02;
   std::mt19937 rng(1);
   std::uniform_int_distribution<int> q(-127, 127);
+  bool ok = true;
   for (int g : {4, 16, 64, 256}) {
     const int rows = 32, k = 1024;
     std::vector<std::int8_t> quant(static_cast<std::size_t>(rows) * k);
@@ -34,8 +41,10 @@ int main() {
       sum += d;
       if (mi::quant::float_to_bf16(got[i]) != mi::quant::float_to_bf16(want[i])) ++bad_bf16;
     }
-    std::printf("g=%d ref %.3fs fast %.4fs speedup %.1fx  worst=%.3g mean=%.3g bf16diff=%zu/%zu\n", g, slow, fast,
-                slow / fast, worst, sum / got.size(), bad_bf16, got.size());
+    const bool good = worst <= kWorstLimit && static_cast<double>(bad_bf16) <= kBadBf16Fraction * got.size();
+    ok &= good;
+    std::printf("g=%d ref %.3fs fast %.4fs speedup %.1fx  worst=%.3g mean=%.3g bf16diff=%zu/%zu %s\n", g, slow, fast,
+                slow / fast, worst, sum / got.size(), bad_bf16, got.size(), good ? "ok" : "FAIL");
   }
-  return 0;
+  return ok ? 0 : 1;
 }

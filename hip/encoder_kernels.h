@@ -1,5 +1,6 @@
 // Elementwise kernels of the FLUX.2 VAE encoder (src/kernels/vae/encoder_elementwise.cu): the
 // stride-2 downsample's input padding and output gather, and the posterior mean -> normalized DiT latent packing.
+// inpaint_blend is not an encoder kernel: it blends the denoised mask latents during inpainting (generate.cpp).
 // Everything is fp32 NHWC except the u8 image and the NCHW latents.
 #pragma once
 

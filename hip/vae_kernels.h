@@ -149,7 +149,7 @@ void split_pack(const float* src, std::int64_t ld, bool transpose, int rows, int
 // out[m, n] = sum_k A[m, k] B[n, k] over packed operands, fp32, for m < m_rows and n < n_cols. With 3 pieces the products
 // i + j <= 2 are kept (fp32-accurate: every dropped product is at most 2^-24 |a b|); with 2, i + j <= 1 (TF32, dropping
 // lo x lo). a: [a_rows_pad, k_pad] packed, piece stride a_stride elements, a_rows_pad >= round_up(m_rows, kTileM); b
-// likewise with b_rows_pad >= round_up(n_cols, kTileN). ldo a multiple of 4.
+// likewise with b_rows_pad >= round_up(n_cols, kTileN). ldo a multiple of 4 (8 for a 16-bit output).
 void piece_gemm(const std::uint16_t* a, std::int64_t a_stride, const std::uint16_t* b, std::int64_t b_stride, int k_pad,
                 float* out, std::int64_t ldo, int m_rows, int n_cols, hipStream_t stream, int pieces = 3, int out_fmt = 0,
                 int round = 0);

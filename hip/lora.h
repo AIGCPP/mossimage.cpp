@@ -2,7 +2,8 @@
 // A [r, k], B [n, r] and the engine's delta is coef · B · (A x), with coef = strength · alpha / rank. The factors are
 // rounded to bf16 on load and the coef is folded into B's columns (a rank column's coef scales the whole output column
 // contribution), so the device only sees two bf16 GEMMs per site: t = x · Aᵀ and delta = t · Bᵀ. The delta is added to
-// the base GEMM's bf16 output before the site's epilogue (qk-norm, gated residual or SiTU-GLU).
+// the base GEMM's fp32 accumulator before its single bf16 rounding, ahead of the site's epilogue (qk-norm, gated
+// residual or SiTU-GLU).
 #pragma once
 
 #include <cstdint>

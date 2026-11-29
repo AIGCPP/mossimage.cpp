@@ -14,6 +14,8 @@
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <system_error>
+#include <tuple>
 #include <utility>
 #ifdef _WIN32
 #define NOMINMAX
@@ -189,8 +191,6 @@ DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, st
   constexpr std::uint64_t kHostSpare = std::uint64_t{1} << 30;
   const std::uint64_t budget_limit =
       cfg.vram_budget != 0 ? (cfg.vram_budget > lora_bytes ? cfg.vram_budget - lora_bytes : 0) : 0;
-  const std::uint64_t lh = hint.height / 16, lw = hint.width / 16;
-  const std::uint64_t hw = lh * lw;
   std::vector<std::uint64_t> lengths{hint.cond_tokens};
   if (hint.cfg) lengths.push_back(hint.uncond_tokens);
   if (hint.slg) lengths.push_back(hint.cond_tokens);  // the SLG row reuses the cond tokens
@@ -226,16 +226,24 @@ DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, st
   }
   if (cfg.memory_mode == MemoryMode::kMinMemory) weights = Dit::minimum_weight_bytes();
   const int resident = Dit::resident_blocks_for(weights);
-  // Decide the real dtype from the file, not the requested tier; cache the probe per (path, device).
+  // Decide the real dtype from the file, not the requested tier; cache the probe per (path, device, file stamp) so a
+  // hot-swapped weight file cannot keep the previous file's dtype.
   const bool actual_int8 = [&] {
     static std::mutex mutex;
-    static std::map<std::pair<std::filesystem::path, int>, bool> cache;
-    const std::pair<std::filesystem::path, int> key{component_path(cfg, cfg.dit_file, "transformer"),
-                                                    device.info().index};
+    static std::map<std::tuple<std::filesystem::path, int, std::uintmax_t, std::filesystem::file_time_type>, bool> cache;
+    const std::filesystem::path path = component_path(cfg, cfg.dit_file, "transformer");
+    const auto stamp = [&] {
+      std::error_code ec;
+      const std::uintmax_t size = std::filesystem::file_size(path, ec);
+      const auto mtime = std::filesystem::last_write_time(path, ec);
+      if (ec) return std::make_pair(std::uintmax_t(-1), std::filesystem::file_time_type{});
+      return std::make_pair(size, mtime);
+    }();
+    const auto key = std::make_tuple(path, device.info().index, stamp.first, stamp.second);
     std::lock_guard<std::mutex> lock(mutex);
     if (const auto it = cache.find(key); it != cache.end()) return it->second;
     try {
-      const st::Index probe(key.first);
+      const st::Index probe(path);
       const std::string qkv = "layers.0.proj.qkv.weight";
       const bool value = probe.has(qkv) ? probe.at(qkv).dtype == "I8" : probe.at("layers.0.proj.q.weight").dtype == "I8";
       return cache.emplace(key, value).first->second;
@@ -246,7 +254,6 @@ DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, st
   const std::uint64_t pinned =
       actual_int8 ? kFileRingBytes + Dit::block_bytes()
                   : std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();
-  (void)hw;
   if (const std::uint64_t available = host_available_bytes(); pinned + kHostSpare > available) {
     std::snprintf(msg, sizeof msg,
                   "the DiT keeps %d of %d blocks on the device; loading it pins %.2f GiB of host memory and leaves 1 "
@@ -313,6 +320,7 @@ LoadInfo Engine::load(const LoadConfig& cfg, const LoadHint& hint) {
     s.te_options.exact_dequant = ed != nullptr && std::strcmp(ed, "0") != 0;
     const char* pg = std::getenv("MI_HIP_TE_PACKED_GEMM");
     s.te_options.tiled_gemm = pg == nullptr || std::strcmp(pg, "0") == 0;
+    s.te_options.packed = pg != nullptr && std::strcmp(pg, "0") != 0;
     const char* dd = std::getenv("MI_HIP_TE_DEVICE_DEQUANT");
     s.te_options.device_dequant = dd == nullptr || std::strcmp(dd, "0") != 0;
     s.te.emplace(s.device, component_path(cfg, cfg.te_file, "text_encoder"), s.te_options);
@@ -476,15 +484,36 @@ GenerateResult Engine::run(const GenerateRequest& r) {
   const std::uint64_t hw = std::uint64_t{lh} * lw;
   constexpr std::uint64_t kActivationMargin = 64 * (std::uint64_t{1} << 20);
   // img2img's encoder is needed only when an init image is actually used; it is constructed per run and released
-  // before the sampling loop. The decoder and the text encoder are owned by the resident state.
+  // before the sampling loop. The decoder and the text encoder are owned by the resident state. The encoder's weights
+  // and encode workspace share the decoder's hard VRAM budget; refuse before the text encoder if they do not fit.
   std::optional<VaeEncoder> encoder;
   if (!r.init_image.empty() && (r.denoise_strength < 1.0f || !r.latent_mask.empty())) {
     const std::size_t need = static_cast<std::size_t>(r.width) * r.height * 3;
     if (r.init_image.size() != need) fail("the init image must be [height, width, 3]");
+    const std::uint64_t dec_bytes = vae ? vae->weight_bytes() : 0;
+    const std::uint64_t enc_ws = VaeEncoder::workspace_bytes(static_cast<int>(r.height), static_cast<int>(r.width));
+    if (budget_limit != 0 && dec_bytes + enc_ws > budget_limit) {
+      char msg[512];
+      std::snprintf(msg, sizeof msg,
+                    "the VAE encode at %ux%u does not fit a VRAM budget of %.2f GiB: the decoder's weights take %.2f GiB "
+                    "and the encoder's workspace %.2f GiB",
+                    r.width, r.height, gib(r.vram_budget), gib(dec_bytes), gib(enc_ws));
+      throw std::runtime_error(msg);
+    }
     encoder.emplace(device, component(r.vae_file, "vae/diffusion_pytorch_model.safetensors"));
+    encoder->set_ignore_free_memory(load_cfg.vram_budget == 0);
+    // The encoder's weight size is known only after construction; include it in the same hard limit.
+    const std::uint64_t vae_bytes = dec_bytes + encoder->weight_bytes();
+    if (budget_limit != 0 && vae_bytes + enc_ws > budget_limit) {
+      char msg[512];
+      std::snprintf(msg, sizeof msg,
+                    "the VAE encode at %ux%u does not fit a VRAM budget of %.2f GiB: the decoder's weights take %.2f GiB, "
+                    "the encoder's weights %.2f GiB and its workspace %.2f GiB",
+                    r.width, r.height, gib(r.vram_budget), gib(dec_bytes), gib(encoder->weight_bytes()), gib(enc_ws));
+      throw std::runtime_error(msg);
+    }
     out.img2img = true;
   }
-  const std::uint64_t vae_bytes = (vae ? vae->weight_bytes() : 0) + (encoder ? encoder->weight_bytes() : 0);
   char budget[64];
   if (r.vram_budget != 0) {
     std::snprintf(budget, sizeof budget, "a VRAM budget of %.2f GiB", gib(r.vram_budget));
@@ -877,10 +906,6 @@ GenerateResult Engine::run(const GenerateRequest& r) {
   if (r.decode && !out.cancelled) {
     const double t0 = now_s();
     report("vae", 0, 1);
-    // Do not pre-empt the full decode from hipMemGetInfo here: on APUs with a large BAR that call can report 0 free
-    // while hipMalloc still backs allocations from shared system memory. The decode's own require_fits / exception
-    // fallback below is the reliable decision point.
-    bool low_mem_tiled = false;
     VaeDecodeStats vst;
     // --vae-tiled requests tiling up front; a full decode that throws is retried the same way. This is an error
     // fallback, not a memory prediction. The exact band decoder is byte-identical to the full decode.
@@ -910,11 +935,9 @@ GenerateResult Engine::run(const GenerateRequest& r) {
       if (r.verbose)
         std::fprintf(stderr, "moss-infer-hip: VAE decode: exact band tiling (%s)\n",
                      r.vae_tiled ? "--vae-tiled"
-                                 : low_mem_tiled ? "low free device memory"
-                                  : r.memory_mode == MemoryMode::kMinMemory ? "--mode min_memory"
-                                                                            : "explicit VRAM budget");
+                                 : r.memory_mode == MemoryMode::kMinMemory ? "--mode min_memory"
+                                                                           : "explicit VRAM budget");
       out.vae_decode_path = r.vae_tiled ? GenerateResult::VaeDecodePath::kTiledRequested
-                            : low_mem_tiled ? GenerateResult::VaeDecodePath::kTiledLowMem
                             : r.memory_mode == MemoryMode::kMinMemory ? GenerateResult::VaeDecodePath::kTiledMinMemory
                                                                       : GenerateResult::VaeDecodePath::kTiledBudget;
       vst = tiled();

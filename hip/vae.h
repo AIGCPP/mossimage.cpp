@@ -16,7 +16,9 @@
 // Memory (untiled): two regions of 2c x 16h x 16w elements each (c = 96 for the small decoder; 16-bit on gfx103x and
 // gfx11/gfx12, fp32 elsewhere) as the engine's ping-pong schedule, the latents, the fp32 conv_out result, the RGB output
 // and the GroupNorm accumulators; the mid attention's scratch lives in the second region. workspace_bytes() is the total;
-// decode() refuses to start when the device's free memory cannot hold it.
+// decode() refuses to start when the device's free memory cannot hold it, unless set_ignore_free_memory(true) was
+// set: with an automatic budget on a shared-RAM APU hipMemGetInfo can report 0 free while hipMalloc still succeeds,
+// so that caller lets a real allocation failure be the error instead.
 #pragma once
 
 #include <cstdint>
@@ -53,7 +55,7 @@ struct VaeTilePlan {
   int tile = 0;                        // band height in image pixels (a multiple of 8)
   std::vector<Segment> segments;
   std::uint64_t workspace_bytes = 0;  // device bytes the planner estimated for the activation mode at plan time
-  bool fp16_act = false;              // 16-bit vs fp32 activation storage the plan was made for
+  bool act16 = false;                 // 16-bit (fp16 or bf16) vs fp32 activation storage the plan was made for
   double relative_cost = 0;           // estimated tail work (conv MACs + memory traffic) vs the untiled tail
 
   std::string describe() const;

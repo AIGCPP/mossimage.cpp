@@ -21,8 +21,9 @@
 // Exit status: 0 everything passed, 1 a check failed, 2 bad usage or no usable device.
 // Usage: hip_vae_check [--device N] [--kat-only | --no-kat] [--vae FILE] [--golden DIR] [--case NAME]... [--no-golden] [--no-nonsquare]
 //                      [--out-dir DIR] [--iters N] [--profile] [--conv-products 4|3|1] [--tiled-check]
-// --conv-products only switches operand rounding within the family the decoder was packed for (4/3: TF32, 1: fp16);
-// bf16 is selected at decoder construction on gfx11/gfx12 and cannot be changed here.
+// --conv-products only switches operand rounding within the family the decoder was packed for (4/3: TF32, 1: fp16).
+// On gfx11/gfx12 the decoder is packed for bf16 (one operand per MAC), so --conv-products 1 is a usage error there;
+// omission is the only way to request that mode.
 // Some Windows SDK builds (notably the TheRock clang-cl toolchain) ship no zlib. Keep the check buildable there: the
 // PNG golden-image checks then report that zlib is unavailable; all other checks, including --tiled-check, work.
 #if defined(MI_HIP_VAE_NO_ZLIB)
@@ -271,6 +272,9 @@ double product(float a, float b, Products p) {
   if (p == Products::kFp16)
     return static_cast<double>(hip_vae::host_fp16_value(hip_vae::host_fp16_bits(a))) *
            hip_vae::host_fp16_value(hip_vae::host_fp16_bits(b));
+  if (p == Products::kBf16)
+    return static_cast<double>(hip_vae::host_bf16_value(hip_vae::host_bf16_bits(a))) *
+           hip_vae::host_bf16_value(hip_vae::host_bf16_bits(b));
   std::uint16_t pa[2], pb[2];
   hip_vae::host_split(a, p, pa);
   hip_vae::host_split(b, p, pb);
@@ -286,7 +290,8 @@ void check_conv(const ConvCase& cc, hipStream_t stream) {
   const auto wt = random_f32(2, static_cast<std::size_t>(cc.n) * static_cast<std::size_t>(k), -0.5f, 0.5f);
   const auto bias = random_f32(3, static_cast<std::size_t>(cc.n), -1.0f, 1.0f);
   const auto res = random_f32(4, static_cast<std::size_t>(m * cc.ldo), -4.0f, 4.0f);
-  const Products pack_as = cc.products == Products::kFp16 ? Products::kFp16
+  const Products pack_as = cc.products == Products::kFp16   ? Products::kFp16
+                           : cc.products == Products::kBf16 ? Products::kBf16
                            : cc.products == Products::kFp32 ? Products::kFp32
                                                             : Products::kTf32;
   std::vector<std::uint16_t> packed(hip_vae::packed_weight_elems(cc.n, k, pack_as));
@@ -386,6 +391,9 @@ void check_convs(hipStream_t stream) {
       {"conv1x1 n = 32", 1, false, 10, 15, 32, 32, 32, true, false, Products::kTf32Drop},
       {"linear 77 x 64 -> 144, bias+residual", 1, false, 1, 77, 64, 144, 148, true, true, Products::kFp32},
       {"linear 40 x 384 -> 1152, bias", 1, false, 1, 40, 384, 1152, 1152, true, false, Products::kFp32},
+      // The default one-product modes: one fp16 operand per MAC (gfx103x) and one bf16 operand (gfx11/gfx12).
+      {"conv3x3 bias, fp16 operand", 9, false, 11, 17, 32, 64, 64, true, false, Products::kFp16},
+      {"conv1x1 bf16 operand, bias+residual", 1, false, 1, 37, 64, 96, 96, true, true, Products::kBf16},
   };
   for (const ConvCase& c : cases) check_conv(c, stream);
 }
@@ -864,7 +872,10 @@ void host_stats(const HostGroup& g, double inv_count, double eps, float& mean_f,
   rstd_f = static_cast<float>(1.0 / std::sqrt(var + eps));
 }
 
-void check_group_norm(std::int64_t pixels, int c, bool silu, bool in_place, float offset, bool with_huge, hipStream_t stream) {
+// act_fmt: 0 = fp32 storage, 1 = fp16 bits, 2 = bf16 bits. The 16-bit replay rounds x on load, the GroupNorm result
+// before SiLU (group_norm.cu's round_to<T>) and the SiLU result on store, in that order.
+void check_group_norm(std::int64_t pixels, int c, bool silu, bool in_place, float offset, bool with_huge, hipStream_t stream,
+                      int act_fmt = 0) {
   const std::size_t total = static_cast<std::size_t>(pixels) * static_cast<std::size_t>(c);
   std::vector<float> x = random_f32(static_cast<std::uint64_t>(10 + c), total, -3.0f, 3.0f);
   const int cpg = c / 32;
@@ -872,14 +883,35 @@ void check_group_norm(std::int64_t pixels, int c, bool silu, bool in_place, floa
   if (with_huge) x[static_cast<std::size_t>(5 * c + 2)] = 1e11f;  // past the grids (2^33): that group's statistics are NaN
   x[7] = 0.0f;
   x[8] = 1e-40f;  // subnormal: below the grids
+  const auto rnd = [&](float v) {
+    if (act_fmt == 1) return hip_vae::host_fp16_value(hip_vae::host_fp16_bits(v));
+    if (act_fmt == 2) return hip_vae::host_bf16_value(hip_vae::host_bf16_bits(v));
+    return v;
+  };
+  for (float& v : x) v = rnd(v);  // a 16-bit kernel reads the stored value, not the original fp32 operand
   const auto gamma = random_f32(11, static_cast<std::size_t>(c), 0.5f, 1.5f), beta = random_f32(12, static_cast<std::size_t>(c), -0.5f, 0.5f);
-  DeviceBuffer dx = upload(x), dg = upload(gamma), db = upload(beta), dy(total * 4), accum(hip_vae::gn_accum_bytes()), stats(256);
+  DeviceBuffer dx;
+  if (act_fmt == 0) dx = upload(x);
+  else {
+    std::vector<std::uint16_t> bits(total);
+    for (std::size_t i = 0; i < total; ++i)
+      bits[i] = act_fmt == 1 ? hip_vae::host_fp16_bits(x[i]) : hip_vae::host_bf16_bits(x[i]);
+    dx = upload(bits);
+  }
+  DeviceBuffer dg = upload(gamma), db = upload(beta), dy(act_fmt == 0 ? total * 4 : total * 2), accum(hip_vae::gn_accum_bytes()), stats(256);
   float* y = in_place ? dx.as<float>() : dy.as<float>();
-  hip_vae::group_norm_stats(dx.as<float>(), pixels, c, 1e-6f, accum.data(), stats.as<float>(), stream);
-  hip_vae::group_norm_apply(dx.as<float>(), y, pixels, c, stats.as<float>(), dg.as<float>(), db.as<float>(), silu, stream);
+  hip_vae::group_norm_stats(dx.as<float>(), pixels, c, 1e-6f, accum.data(), stats.as<float>(), stream, act_fmt);
+  hip_vae::group_norm_apply(dx.as<float>(), y, pixels, c, stats.as<float>(), dg.as<float>(), db.as<float>(), silu, stream,
+                            act_fmt, act_fmt);
   check(hipStreamSynchronize(stream), "hipStreamSynchronize");
   const auto got_stats = download<float>(stats, 64);
-  const auto got = download<float>(in_place ? dx : dy, total);
+  std::vector<float> got;
+  if (act_fmt == 0) got = download<float>(in_place ? dx : dy, total);
+  else {
+    const auto bits = download<std::uint16_t>(in_place ? dx : dy, total);
+    got.reserve(total);
+    for (std::uint16_t b : bits) got.push_back(act_fmt == 1 ? hip_vae::host_fp16_value(b) : hip_vae::host_bf16_value(b));
+  }
 
   std::vector<HostGroup> groups(32);
   for (std::size_t i = 0; i < total; ++i) host_accumulate(groups[(i % static_cast<std::size_t>(c)) / static_cast<std::size_t>(cpg)], x[i]);
@@ -901,15 +933,21 @@ void check_group_norm(std::int64_t pixels, int c, bool silu, bool in_place, floa
     }
     const float a = rstd[g] * gamma[ch], b = std::fma(-a, mean[g], beta[ch]);
     float v = std::fma(a, x[i], b);
+    if (act_fmt != 0) v = rnd(v);  // the stored GroupNorm result is what SiLU reads
     if (silu) v = v / (1.0f + std::exp(-v));
+    v = rnd(v);  // and the kernel stores SiLU's result in the activation dtype too
     g_val.push_back(got[i]);
     ref.push_back(v);
-    floor.push_back(std::abs(a * x[i]) + std::abs(a * mean[g]));
+    // Allow a couple of ulps at the 16-bit store, on top of the fp32-sum floor.
+    const double ulp = act_fmt == 1 ? 0.001 : act_fmt == 2 ? 0.008 : 0.0;
+    floor.push_back(std::abs(a * x[i]) + std::abs(a * mean[g]) + ulp * std::abs(v));
   }
   const std::string name = "group_norm " + std::to_string(pixels) + " px, c = " + std::to_string(c) + (silu ? " silu" : "") +
-                           (in_place ? " in place" : "") + (with_huge ? ", a group out of range" : "");
+                           (in_place ? " in place" : "") + (with_huge ? ", a group out of range" : "") +
+                           (act_fmt == 1 ? ", fp16 storage" : act_fmt == 2 ? ", bf16 storage" : "");
   report_exact((name + ": statistics").c_str(), bad_stats, 64, "values");
-  report(name, g_val, ref, floor, {2e-6, "the device's exp"});
+  // A 16-bit store can move a value by one ulp where the device's exp and the host's exp straddle a rounding boundary.
+  report(name, g_val, ref, floor, act_fmt == 0 ? Limit{2e-6, "the device's exp"} : Limit{0.02, "one 16-bit ulp"});
   if (with_huge) report_exact((name + ": that group's outputs are NaN").c_str(), nan_bad + (nan_ok == 0 ? 1 : 0), nan_ok + nan_bad, "outputs");
 }
 
@@ -983,6 +1021,11 @@ void run_kat(hipStream_t stream) {
   check_group_norm(777, 384, false, true, 20.0f, false, stream);
   check_group_norm(2050, 192, true, true, 5.0f, false, stream);
   check_group_norm(300, 64, true, false, 0.0f, true, stream);
+  // The default 16-bit activation storages: round-to-storage before SiLU is part of the replay above.
+  check_group_norm(1000, 96, true, false, 0.0f, false, stream, 2);  // bf16, gfx11/gfx12
+  check_group_norm(777, 384, true, true, 20.0f, false, stream, 1);  // fp16, gfx103x
+  // TODO: add one-product piece_gemm/softmax KAT cases and a 16-bit-output conv/piece_gemm case (the new ldo % 8
+  // guard); those paths are still exercised only by the golden decode checks.
   check_exact(stream);
 }
 
@@ -1504,6 +1547,29 @@ int main(int argc, char** argv) {
       std::printf("%s\nusage: %s [--device N] [--kat-only | --no-kat] [--vae FILE] [--golden DIR] [--case NAME]... [--no-golden] [--no-nonsquare]\n"
                   "       [--out-dir DIR] [--iters N] [--profile] [--conv-products 4|3|1] [--tiled-check]\n",
                   e.what(), argv[0]);
+      return 2;
+    }
+  }
+  // On gfx11/gfx12 the decoder is packed for one bf16 operand, so --conv-products 1 (fp16) would throw at
+  // set_conv_products() after loading the weights. Reject it at parsing time with the usage message instead.
+  if (o.conv_products_set && o.conv_products == Products::kFp16) {
+    std::string arch;
+    try {
+      for (const DeviceInfo& d : list_devices()) {
+        if (o.device < 0 ? d.unusable_reason.empty() : d.index == o.device) {
+          arch = d.arch;
+          break;
+        }
+      }
+    } catch (const std::exception&) {
+      arch.clear();  // no device listing: the ordinary startup path below reports the real error
+    }
+    if (arch.compare(0, 5, "gfx11") == 0 || arch.compare(0, 5, "gfx12") == 0) {
+      std::printf("--conv-products 1 selects fp16 operands, but the decoder is bf16-packed on %s; omit the flag\n",
+                  arch.c_str());
+      std::printf("usage: %s [--device N] [--kat-only | --no-kat] [--vae FILE] [--golden DIR] [--case NAME]... [--no-golden] [--no-nonsquare]\n"
+                  "       [--out-dir DIR] [--iters N] [--profile] [--conv-products 4|3|1] [--tiled-check]\n",
+                  argv[0]);
       return 2;
     }
   }

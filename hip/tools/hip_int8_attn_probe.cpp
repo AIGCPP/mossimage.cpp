@@ -70,15 +70,21 @@ int main(int argc, char** argv) {
   int8_attn_quantize(dq.as<bf16>(), 3 * dim, b, T, st);
   const bool gfx103x = std::getenv("MI_I8ATTN_BACKEND") != nullptr &&
                        std::string(std::getenv("MI_I8ATTN_BACKEND")) == "gfx103x";
-  if (gfx103x) {
-    DeviceBuffer dv_fp16(int8_attn_fp16_v_bytes(T, 1));
-    gfx103x_v_to_fp16(dq.as<bf16>(), 3 * dim, b.cu, dv_fp16.as<std::uint16_t>(), T, 1, st);
-    gfx103x_attn({b.q, b.k, dv_fp16.as<std::uint16_t>(), dout.as<bf16>(), b.q_scale, b.k_scale,
-                  static_cast<std::int64_t>(heads) * D, heads, heads, dim, b.cu, 1, T, heads,
-                  static_cast<float>(1.0 / std::sqrt(double(D)) * 1.4426950408889634)}, st);
-  } else {
-    int8_attn_run(b, dout.as<bf16>(), dim, T, static_cast<float>(1.0 / std::sqrt(double(D))), st);
-  }
+  // One closure for the actually selected backend. int8_attn_run is a trap on gfx103x, so the benchmark cannot call
+  // it unconditionally; timing the selected path also keeps the number meaningful on both targets.
+  DeviceBuffer dv_fp16;
+  if (gfx103x) dv_fp16 = DeviceBuffer(int8_attn_fp16_v_bytes(T, 1));
+  const auto run_attn = [&]() {
+    if (gfx103x) {
+      gfx103x_v_to_fp16(dq.as<bf16>(), 3 * dim, b.cu, dv_fp16.as<std::uint16_t>(), T, 1, st);
+      gfx103x_attn({b.q, b.k, dv_fp16.as<std::uint16_t>(), dout.as<bf16>(), b.q_scale, b.k_scale,
+                    static_cast<std::int64_t>(heads) * D, heads, heads, dim, b.cu, 1, T, heads,
+                    static_cast<float>(1.0 / std::sqrt(double(D)) * 1.4426950408889634)}, st);
+    } else {
+      int8_attn_run(b, dout.as<bf16>(), dim, T, static_cast<float>(1.0 / std::sqrt(double(D))), st);
+    }
+  };
+  run_attn();
   if (std::getenv("MI_I8ATTN_BENCH")) {
     hipDeviceSynchronize();
     const int iters = 20;
@@ -87,11 +93,11 @@ int main(int argc, char** argv) {
     hipDeviceSynchronize();
     const double qms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     const auto t1 = std::chrono::steady_clock::now();
-    for (int i = 0; i < iters; ++i)
-      int8_attn_run(b, dout.as<bf16>(), dim, T, static_cast<float>(1.0 / std::sqrt(double(D))), st);
+    for (int i = 0; i < iters; ++i) run_attn();
     hipDeviceSynchronize();
     const double ams = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-    std::printf("T=%d bench quant %.3f attn %.3f ms/call\n", T, qms / iters, ams / iters);
+    std::printf("T=%d backend=%s bench quant %.3f attn %.3f ms/call\n", T, gfx103x ? "gfx103x" : "int8", qms / iters,
+                ams / iters);
     return 0;
   }
   std::vector<bf16> got(static_cast<std::size_t>(T) * dim);

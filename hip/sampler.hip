@@ -223,7 +223,8 @@ __global__ void ab2_kernel(Args<3> a, std::int64_t n) {
 __global__ void ancestral_kernel(Args<4> a, std::int64_t n) {
   GRID_LOOP(i, n) {
     float y = add(mul(a.f0, a.x[i]), mul(a.f1, a.a[i]));
-    if (a.b != nullptr) y = add(mul(a.f2, y), mul(mul(a.b[i], a.f3), a.f4));
+    // CUDA: (noise * s_noise) * renoise. f3 = renoise, f4 = s_noise from the host wrapper.
+    if (a.b != nullptr) y = add(mul(a.f2, y), mul(mul(a.b[i], a.f4), a.f3));
     a.x[i] = y;
   }
 }

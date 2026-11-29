@@ -75,6 +75,7 @@
 #include "generate.h"
 #include "runtime.h"
 #include "sampler.h"
+#include "safetensors.h"
 
 namespace {
 
@@ -608,6 +609,9 @@ mi::hip::LoadHint residency_hint(const GenConfig& g, std::size_t cond_tokens = 0
   h.cond_tokens = cond_tokens != 0 ? cond_tokens : static_cast<std::size_t>(std::max(1, g.max_seq));
   h.uncond_tokens = uncond_tokens != 0 ? uncond_tokens : static_cast<std::size_t>(std::max(1, g.max_seq));
   h.cfg = std::fabs(g.cfg - 1.0) > 1e-12;
+  // The third DiT row's activation budget, as generate.cpp's hint_from_request(): a non-empty SLG set with a nonzero
+  // scale. A stale "no SLG" plan would keep too few blocks resident under a hard VRAM budget.
+  h.slg = !g.slg.empty() && g.slg_scale > 0;
   h.step_cache_threshold = g.step_cache == "fbcache"
                                ? static_cast<float>(g.step_cache_threshold > 0 ? g.step_cache_threshold : 0.03)
                                : 0.0f;
@@ -820,6 +824,18 @@ GenConfig gen_request(const Params& p, bool preload, bool for_check = false) {
   return g;
 }
 
+// Hint flags that change the DiT's activation plan: the uncond row, the third SLG row, and FBCache's extra snapshots.
+// Engine::load() is a no-op for an unchanged LoadConfig and ignores a changed hint, so the server forces a reload when
+// one of these turns on; turning one off only leaves spare room and needs no reload.
+struct PlanFlags {
+  bool cfg = false, slg = false, fbcache = false;
+};
+PlanFlags plan_flags(const GenConfig& g) {
+  // The engine substitutes 0.03 when FBCache is requested with a zero threshold (residency_hint does the same), so an
+  // omitted threshold still needs the extra snapshots budgeted and a reload when the feature turns on.
+  return {std::fabs(g.cfg - 1.0) > 1e-12, !g.slg.empty() && g.slg_scale > 0, g.step_cache == "fbcache"};
+}
+
 // ---------------------------------------------------------------- report (the CLI's --json-report layout)
 
 std::string vae_decode_label(const mi::hip::GenerateResult& r) {
@@ -828,11 +844,22 @@ std::string vae_decode_label(const mi::hip::GenerateResult& r) {
   if (p == P::kFull) return "full";
   if (p == P::kTiledRequested) return "tiled (--vae-tiled)";
   if (p == P::kTiledBudget) return "tiled (VRAM budget)";
-  if (p == P::kTiledLowMem) return "tiled (low free device memory)";
   if (p == P::kTiledMinMemory) return "tiled (min_memory)";
   if (p == P::kTiledFallback) return "tiled (full decode failed: " + r.vae_decode_note + ")";
   if (p == P::kNone) return "none";
   return "unknown";
+}
+
+// GenerateResult does not expose the dtype that was loaded; --tier is only a request. Probe the safetensors header
+// (the same test the DiT's planner uses) so the report names the weights that ran. "" means it could not be read.
+std::string dit_file_precision(const fs::path& file) {
+  try {
+    const mi::hip::st::Index index(file);
+    const char* qkv = index.has("layers.0.proj.qkv.weight") ? "layers.0.proj.qkv.weight" : "layers.0.proj.q.weight";
+    return index.at(qkv).dtype == "I8" ? "int8" : "bf16";
+  } catch (const std::exception&) {
+    return "";
+  }
 }
 
 std::uint64_t path_bytes(const fs::path& p) {
@@ -865,6 +892,19 @@ std::string report_json(const EngineConfig& e, const GenConfig& g, bool hires_ra
   const bool lossy = g.step_cache != "off" || std::fabs(g.cfg_truncation - 1.0) > 1e-12;
   const bool decode_ran = r.vae_decode_path != mi::hip::GenerateResult::VaeDecodePath::kNone;
   const bool decode_tiled = decode_ran && r.vae_decode_path != mi::hip::GenerateResult::VaeDecodePath::kFull;
+  // The planner's tiling decision: explicit tiling, min_memory, or a budget that forced tiling (visible in the path
+  // the engine chose). A full-decode failure retried in bands is runtime, not planned.
+  const bool planned_tiled = g.mode == "min_memory" ||
+                             r.vae_decode_path == mi::hip::GenerateResult::VaeDecodePath::kTiledRequested ||
+                             r.vae_decode_path == mi::hip::GenerateResult::VaeDecodePath::kTiledBudget;
+  // GenerateResult does not carry the loaded dtype; the file's header decides it, as in generate.cpp's planner.
+  const std::string file_precision = dit_file_precision(fs::path(dit_path));
+  const auto precision_or_null = [&](const char* int8, const char* bf16) {
+    return file_precision.empty() ? std::string("null") : str(file_precision == "int8" ? int8 : bf16);
+  };
+  const std::string dit_source = precision_or_null("file", "host_pinned");
+  // fbcache with a 0 threshold runs with the engine's 0.03 default; report the value that actually took effect.
+  const double fb_threshold = g.step_cache_threshold > 0 ? g.step_cache_threshold : 0.03;
   std::string doc = "{\n";
   doc += " \"request\": {\"model\": " + path(e.model) + ", \"prompt\": " + str(g.prompt) +
          ", \"negative_prompt\": " + str(g.negative) + ", \"height\": " + std::to_string(r.height) +
@@ -908,17 +948,17 @@ std::string report_json(const EngineConfig& e, const GenConfig& g, bool hires_ra
          ", \"control\": null, \"references\": null,\n";
   doc += " \"accelerators\": {\"lossy\": " + std::string(lossy ? "true" : "false") + ", \"active\": " +
          str(lossy ? (g.step_cache == "off" ? "cfg_truncation" : "fbcache") : "off") +
-         ", \"step_cache_threshold\": " + (g.step_cache == "off" ? std::string("null") : num(g.step_cache_threshold)) +
+         ", \"step_cache_threshold\": " + (g.step_cache == "off" ? std::string("null") : num(fb_threshold)) +
          ", \"cfg_truncated_steps\": 0, \"step_cache_calls\": 0, \"step_cache_reused\": 0, \"warnings\": []},\n";
   doc += " \"quality\": {\"tier\": " + str(g.tier) + ", \"time_embedding\": " +
          (e.time_embedding.empty() ? std::string("null") : path(e.time_embedding)) +
-         ", \"config\": {\"dit_precision\": " + str(g.tier == "high" ? "int8_convrot" : "bf16") +
+         ", \"config\": {\"dit_precision\": " + precision_or_null("int8_convrot", "bf16") +
          ", \"attention\": " + str(attention) + ", \"te_precision\": \"int8_convrot\"}, \"gpu_arch\": " +
          str(device.info().arch) + ", \"dit\": {\"path\": " + str(dit_path) + ", \"bytes\": " +
          std::to_string(path_bytes(g.dit_file)) + "}, \"te\": {\"path\": " + str(te_path) + ", \"bytes\": " +
          std::to_string(path_bytes(g.te_file)) + "}},\n";
   doc += " \"models\": {\"dit\": {\"source\": " + str(dit_path) + ", \"linears\": " +
-         str(g.tier == "high" ? "int8_convrot256" : "bf16") + ", \"tier\": " + str(g.tier) +
+         precision_or_null("int8_convrot256", "bf16") + ", \"tier\": " + str(g.tier) +
          "}, \"text_encoder\": {\"source\": " + str(te_path) + ", \"precision\": \"int8_convrot\"}"
          ", \"vae\": {\"source\": " + str(g.vae_file.empty() ? mi::util::path_utf8(e.model / "vae") : mi::util::path_utf8(g.vae_file)) +
          "}},\n";
@@ -930,12 +970,12 @@ std::string report_json(const EngineConfig& e, const GenConfig& g, bool hires_ra
   doc += " \"loras\": [" + lora_doc + "], \"lora_warnings\": [], \"lora_notes\": [], \"dit_blocks\": {\"path\": \"fused\", \"note\": \"\"},\n";
   doc += " \"plan\": {\"mode\": " + str(g.mode) + ", \"dit\": {\"residency\": " +
          str(r.dit_resident_blocks == mi::hip::kDiTLayers ? "resident" : "streamed") +
-         ", \"precision\": " + str(g.tier == "high" ? "int8" : "bf16") + ", \"attention\": " +
+         ", \"precision\": " + precision_or_null("int8", "bf16") + ", \"attention\": " +
           str("requested tier " + g.tier + ": " + attention) +
          ", \"resident_blocks\": " + std::to_string(r.dit_resident_blocks) + ", \"source\": " +
-         str(g.tier == "high" ? "file" : "host_pinned") +
+         dit_source +
          "}, \"vae\": {\"run\": " + (output.empty() ? "false" : "true") + ", \"tiled\": " +
-         std::string(decode_tiled ? "true" : "false") +
+         std::string(planned_tiled ? "true" : "false") +
          "}, \"explanation\": " + str(std::string("Mode ") + g.mode + ": " + std::to_string(r.dit_resident_blocks) +
          " of " + std::to_string(mi::hip::kDiTLayers) + " DiT blocks resident; VAE " + vae_decode_label(r) +
           ". Attention " + attention + " is the expectation for the requested tier " + g.tier +
@@ -944,7 +984,7 @@ std::string report_json(const EngineConfig& e, const GenConfig& g, bool hires_ra
          std::string(r.te_skipped ? "true" : "false") + "},\n";
   doc += " \"decode\": {\"ran\": " + std::string(decode_ran ? "true" : "false") + ", \"tiled\": " +
          std::string(decode_tiled ? "true" : "false") + ", \"schedule\": " + str(vae_decode_label(r)) +
-         ", \"planned_tiled\": " + std::string(decode_tiled ? "true" : "false") + "},\n";
+         ", \"planned_tiled\": " + std::string(planned_tiled ? "true" : "false") + "},\n";
   doc += " \"timings_s\": {\"total\": " + num(r.total_s) + ", \"load\": " +
          num(r.text_encoder_load_s + r.dit_load_s) + ", \"encode\": " + num(r.text_encoder_s) +
          ", \"vae_encode\": " + num(r.encode_s) + ", \"denoise\": " + num(r.denoise_s) + ", \"decode\": " +
@@ -955,8 +995,8 @@ std::string report_json(const EngineConfig& e, const GenConfig& g, bool hires_ra
          ", \"dit_free_after_load\": " + num(static_cast<double>(r.dit_free_bytes) / 1073741824.0) + "},\n";
   doc += " \"dit_stream\": {\"streamed\": " +
          std::string(r.dit_resident_blocks == mi::hip::kDiTLayers ? "false" : "true") + ", \"resident_blocks\": " +
-         std::to_string(r.dit_resident_blocks) + ", \"source\": " + str(g.tier == "high" ? "file" : "host_pinned") +
-         ", \"bytes\": 0, \"copy_s\": 0, \"stall_s\": 0, \"stalls\": 0},\n";
+         std::to_string(r.dit_resident_blocks) + ", \"source\": " + dit_source +
+         ", \"bytes\": null, \"copy_s\": null, \"stall_s\": null, \"stalls\": null},\n";
   doc += " \"backend\": " + str("hip " + device.info().arch) + "\n}";
   return one_line(doc.c_str());
 }
@@ -1039,6 +1079,9 @@ class Server {
     resident_.reset();
     device_.reset();
     loaded_ = false;
+    tokenizer_.reset();
+    cache_prefix_.clear();
+    planned_ = {};
   }
 
   void reject_long_line() {
@@ -1071,6 +1114,8 @@ class Server {
     const mi::tok::Tokenizer* tokenizer = nullptr;  // immutable, loaded once by load()
     std::shared_ptr<mi::hip::EmbeddingCache> cache;
     std::string cache_prefix;
+    bool replan = false;  // a plan-affecting row turned on: release before load so the budget is recomputed
+    PlanFlags* planned_out = nullptr;  // the worker records the flags of a load that actually succeeded
     // Timing for progress estimates.
     std::chrono::steady_clock::time_point started;
     double last_callback_s = 0;
@@ -1139,7 +1184,7 @@ class Server {
                std::to_string(MI_VERSION_PATCH)) +
            ",\"abi_version\":1"
            ",\"capabilities\":{\"preview\":true,\"comfyui_models\":false,\"model_files\":true,\"lora\":true,"
-           "\"tiers\":true,\"samplers\":true,\"image_input\":true,\"hires\":true,\"distill\":true,\"system_cuda\":false,"
+           "\"tiers\":true,\"samplers\":true,\"image_input\":true,\"hires\":true,\"distill\":false,\"system_cuda\":false,"
            "\"control\":false,\"accel\":true,\"preload\":true,\"release\":true,\"certificate_dirs\":false,"
            "\"te_host_pin\":false,\"progress_fraction\":true,\"inspect\":true,\"references\":false,\"check\":true,"
            "\"components\":false,\"vision_references\":false,\"vision_guidance\":false}"
@@ -1180,6 +1225,7 @@ class Server {
     resident_ = std::move(new_engine);
     if (new_device) device_ = std::move(new_device);
     loaded_ = true;
+    planned_ = {};  // the new engine has no weights yet; the next job's hint plans them
     out_.log("info", "engine configured for " + mi::util::path_utf8(engine_.model) + " (mode " + engine_.mode +
                          ", device " + std::to_string(engine_.device) +
                          "); weights load on preload or the first generation and stay resident", id);
@@ -1218,9 +1264,17 @@ class Server {
     job_ = std::make_unique<Job>();
     job_->id = id;
     job_->kind = kind;
+    const PlanFlags flags = plan_flags(g);
+    bool replan = false;
+    if (kind != Kind::kRelease) {
+      replan = loaded_ && ((flags.cfg && !planned_.cfg) || (flags.slg && !planned_.slg) ||
+                           (flags.fbcache && !planned_.fbcache));
+    }
     auto w = std::make_unique<Work>();
     w->engine = engine_;
     w->gen = std::move(g);
+    w->replan = replan;
+    w->planned_out = &planned_;
     w->gen.mode = engine_.mode;
     w->gen.tier = engine_.tier;
     w->gen.dit_file = engine_.dit_file;
@@ -1433,6 +1487,11 @@ class Server {
     resident_.reset();
     loaded_ = false;
     engine_ = EngineConfig{};
+    // A new model must never inherit the old tokenizer, prefix or embeddings: start with an empty cache.
+    tokenizer_.reset();
+    cache_prefix_.clear();
+    cache_ = std::make_shared<mi::hip::EmbeddingCache>();
+    planned_ = {};
     return std::string("{\"unloaded\":") + tf(had) + "}";
   }
 
@@ -1557,6 +1616,12 @@ class Server {
 
   static void emit_plan(Work& w, const mi::tok::PromptTokenReport& cond, const mi::tok::PromptTokenReport& uncond) {
     const GenConfig& g = w.gen;
+    // The plan's precision/source describe the file, not the requested tier (as in the final report).
+    const std::string dit_path = g.dit_file.empty() ? mi::util::path_utf8(w.engine.model / "transformer")
+                                                   : mi::util::path_utf8(g.dit_file);
+    const std::string fp = dit_file_precision(fs::path(dit_path));
+    const std::string precision = fp.empty() ? std::string("null") : str(fp);
+    const std::string dit_source = fp.empty() ? std::string("null") : str(fp == "int8" ? "file" : "host_pinned");
     const float pixels = static_cast<float>(g.width) * static_cast<float>(g.height);
     const float scale = std::max(0.06f, pixels / 4'200'000.0f * 0.5f);
     w.est_step_s = static_cast<double>(scale);
@@ -1571,10 +1636,10 @@ class Server {
                                     " tokens. The DiT is " + residency +
                                     " and its weights stay resident across requests with the same engine config.";
     const std::string plan = "{\"mode\":" + str(g.mode) + ",\"dit\":{\"residency\":" + str(residency) + ",\"precision\":" +
-                             str(g.tier == "high" ? "int8" : "bf16") + ",\"attention\":" +
+                             precision + ",\"attention\":" +
                              str(g.tier == "high" ? "q8_fp16" : "exact") +
                              ",\"resident_blocks\":" + std::to_string(g.mode == "min_memory" ? 0 : mi::hip::kDiTLayers) +
-                             ",\"source\":" + str(g.tier == "high" ? "file" : "host_pinned") +
+                             ",\"source\":" + dit_source +
                              "},\"vae\":{\"run\":true,\"tiled\":" + tf(g.mode == "min_memory") + "},\"estimate\":{" +
                              "\"total_s\":" + num(w.est_total_s) + ",\"text_encoder_s\":" + num(w.est_text_s) +
                              ",\"dit_load_s\":" + num(w.est_dit_s) + ",\"denoise_s\":" + num(w.est_denoise_s) +
@@ -1677,7 +1742,11 @@ class Server {
       // first request after load, preload or release pays the load and the next ones reuse it.
       // Plan with max_sequence_length rather than this prompt's exact token count: changing the prompt must not
       // re-plan (and reload) a resident engine, and max_seq bounds every later sequence at this engine config.
+      // A newly enabled row (cfg / SLG / FBCache) does change the activation budget. Engine::load() ignores a hint
+      // change when the weights' config is unchanged, so drop them here to force a plan with the current hint.
+      if (w.replan) residency.release(false);
       const mi::hip::LoadInfo load_info = residency.load(residency_config(w.engine, w.gen), residency_hint(w.gen));
+      *w.planned_out = plan_flags(w.gen);  // only a load that reached here can budget these rows
       emit_plan(w, cond, uncond);
       std::uint64_t seed = 0;
       if (w.gen.seed >= 0) seed = static_cast<std::uint64_t>(w.gen.seed);
@@ -1881,7 +1950,10 @@ class Server {
     const bool cancelled_before = job.cancel.load();
     mi::hip::LoadInfo li;
     if (!cancelled_before) {
+      // Same hint-driven replanning as generate(): a newly enabled activation row must resize the DiT budget.
+      if (w.replan) w.residency->release(false);
       li = w.residency->load(residency_config(w.engine, w.gen), residency_hint(w.gen));
+      *w.planned_out = plan_flags(w.gen);
     }
     // A cancel that lands during the (non-interruptible) load is still reported, with an honest note.
     const bool cancelled = cancelled_before || job.cancel.load();
@@ -1911,7 +1983,10 @@ class Server {
   void run_release(Work& w) {
     const bool cancelled_before = w.job->cancel.load();
     mi::hip::ReleaseInfo ri;
-    if (!cancelled_before) ri = w.residency->release(w.gen.keep_host_copy);
+    if (!cancelled_before) {
+      ri = w.residency->release(w.gen.keep_host_copy);
+      *w.planned_out = {};  // no resident weights: the next job plans from scratch
+    }
     const bool cancelled = cancelled_before || w.job->cancel.load();
     const std::string note = cancelled ? (cancelled_before ? "cancelled before it started"
                                                            : "cancelled while releasing")
@@ -1978,6 +2053,7 @@ class Server {
   std::atomic<bool> running_{false};
   std::shared_ptr<mi::hip::EmbeddingCache> cache_ = std::make_shared<mi::hip::EmbeddingCache>();
   std::string cache_prefix_;  // set by load() from the model, text encoder and device
+  PlanFlags planned_;  // plan-affecting rows already budgeted into the resident engine
 };
 
 // ---------------------------------------------------------------- process plumbing
@@ -2063,11 +2139,20 @@ bool start_parent_watchdog(long long pid) {
 #ifdef _WIN32
   const HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
   if (h == nullptr) return false;
-  if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) return false;
-  std::thread([h, pid] {
-    WaitForSingleObject(h, INFINITE);
-    parent_gone(pid);
-  }).detach();
+  if (WaitForSingleObject(h, 0) == WAIT_OBJECT_0) {
+    CloseHandle(h);
+    return false;
+  }
+  try {
+    std::thread([h, pid] {
+      WaitForSingleObject(h, INFINITE);
+      CloseHandle(h);  // the watcher owns the handle; _Exit in parent_gone would otherwise leak it
+      parent_gone(pid);
+    }).detach();
+  } catch (...) {
+    CloseHandle(h);
+    throw;
+  }
 #else
   const bool child = getppid() == static_cast<pid_t>(pid);
 #ifdef __linux__
