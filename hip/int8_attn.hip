@@ -44,7 +44,7 @@ constexpr int kThreads = kWaves * 32;
 
 // Constants of the u8-Probability softmax (comfy-kitchen sage_common.h).
 constexpr float kLog2e = 1.44269504088896340736f;
-constexpr float kProbU8Offset = 7.994353436858858f;  // log2(255) at full precision: exp2 of this rounds to 255
+constexpr float kProbU8Offset = 7.994353436858858f;  // log2(255), written out fully; rounds to the same float32 bits as 7.9943534f
 constexpr float kMaskedScore = -50000.0f;
 constexpr float kDroppedBias = -1.0e30f;      // unrecoverable: exp2 of it is exactly zero
 constexpr float kHeadroom = 8.0f;

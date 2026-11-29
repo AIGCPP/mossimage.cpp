@@ -515,18 +515,18 @@ EngineConfig engine_request(const Params& p) {
   // The CLI's vram_option_bytes/vram_bytes bounds: a budget is at least 1 MiB (when given) and at most 1024 GiB.
   constexpr std::int64_t kMaxBytes = std::int64_t{1024} << 30;
   constexpr std::int64_t kMinBytes = std::int64_t{1} << 20;
-  const auto budget = [&](const char* key, std::int64_t& dst, bool minimum) {
+  const auto budget = [&](const char* key, std::int64_t& dst) {
     const auto v = p.integer(key, 0, kMaxBytes);
     if (!v) return;
-    if (minimum && *v > 0 && *v < kMinBytes) {
+    if (*v > 0 && *v < kMinBytes) {
       throw RequestError("invalid_params", std::string("\"") + key + "\" must be at least 1 MiB");
     }
     dst = *v;
   };
   if (const auto v = p.integer("device", 0, 1024)) e.device = *v;
-  budget("vram_budget_bytes", e.vram_budget, true);
-  budget("vram_reserve_bytes", e.vram_reserve, false);
-  budget("host_ram_budget_bytes", e.host_ram_budget, false);
+  budget("vram_budget_bytes", e.vram_budget);
+  budget("vram_reserve_bytes", e.vram_reserve);
+  budget("host_ram_budget_bytes", e.host_ram_budget);
   if (const auto v = p.string("cache_dir")) e.cache_dir = mi::util::path_from_utf8(*v);
   if (const auto v = p.boolean("embedding_cache")) e.embedding_cache = *v;
   if (const auto v = p.boolean("direct_io")) e.direct_io = *v;
@@ -807,12 +807,14 @@ std::uint64_t path_bytes(const fs::path& p) {
   return ec ? 0 : static_cast<std::uint64_t>(n);
 }
 
-// Steps scheduled for the pass that produced the final image: the hires pass when it ran, else the first pass.
-int final_pass_steps(const GenConfig& g) {
-  return g.have_hires ? (g.hires_steps > 0 ? g.hires_steps : g.steps) : g.steps;
+// Steps scheduled for the pass that produced the final image: the hires pass only when it actually ran, else the
+// first pass. A cancel in the first pass skips hires entirely, so the first pass's count stays in the report.
+int final_pass_steps(const GenConfig& g, bool hires_ran) {
+  if (!hires_ran) return g.steps;
+  return g.hires_steps > 0 ? g.hires_steps : g.steps;
 }
 
-std::string report_json(const EngineConfig& e, const GenConfig& g, const mi::hip::GenerateResult& r,
+std::string report_json(const EngineConfig& e, const GenConfig& g, bool hires_ran, const mi::hip::GenerateResult& r,
                         const mi::hip::Device& device, const mi::tok::PromptTokenReport& cond,
                         const mi::tok::PromptTokenReport& uncond, std::uint64_t seed,
                         const std::string& report_init, const std::string& output) {
@@ -841,7 +843,7 @@ std::string report_json(const EngineConfig& e, const GenConfig& g, const mi::hip
          ", \"noise_source\": " + str(g.noise_source) + ", \"eta\": " + num(g.eta) +
          ", \"s_noise\": " + num(g.s_noise) + ", \"cfg_truncation\": " + num(g.cfg_truncation) +
          ", \"step_cache\": " + str(g.step_cache) + "},\n";
-  doc += " \"seed_used\": " + std::to_string(seed) + ", \"steps_scheduled\": " + std::to_string(final_pass_steps(g)) +
+  doc += " \"seed_used\": " + std::to_string(seed) + ", \"steps_scheduled\": " + std::to_string(final_pass_steps(g, hires_ran)) +
          ", \"steps_run\": " + std::to_string(r.steps_run) + ", \"cancelled\": " +
          std::string(r.cancelled ? "true" : "false") +
          ", \"cond_tokens\": " + std::to_string(cond.total_tokens) +
@@ -1581,6 +1583,7 @@ class Server {
     mi::tok::PromptTokenReport cond, uncond;
     std::string report_json_text, output, report_init;
     mi::hip::GenerateResult r;
+    bool hires_ran = false;
     std::vector<std::string> warns;
     try {
       mi::hip::Device device(static_cast<int>(w.engine.device));
@@ -1707,6 +1710,7 @@ class Server {
         }
         g2.denoise_strength = static_cast<float>(w.gen.hires_strength);
         mi::hip::GenerateResult r2 = mi::hip::generate(device, g2);
+        hires_ran = true;
         r = std::move(r2);
         width = w.gen.hires_width;
         height = w.gen.hires_height;
@@ -1736,7 +1740,7 @@ class Server {
           m.include_prompts = w.gen.include_prompts;
           m.sampler = w.gen.sampler;
           m.scheduler = mi::pipeline::scheduler_name(mi::pipeline::parse_scheduler(w.gen.scheduler));
-          m.steps = final_pass_steps(w.gen);
+          m.steps = final_pass_steps(w.gen, hires_ran);
           m.cfg = w.gen.cfg;
           m.shift = w.gen.shift;
           m.seed = seed;
@@ -1755,8 +1759,6 @@ class Server {
             m.extra.emplace_back("time_embedding", mi::util::path_utf8(mi::util::path_key(w.engine.time_embedding).filename()));
           }
           m.extra.emplace_back("attention", g.int8_dit ? "q8_fp16" : "exact");
-          m.extra.emplace_back("attention_note", std::string("the expectation for the requested tier ") + w.gen.tier +
-                                                     "; the loaded DiT's dtype determines which kernels ran");
           m.extra.emplace_back("backend", "hip " + device.info().arch);
           text = mi::pipeline::generation_text_chunks(m);
         }
@@ -1767,7 +1769,7 @@ class Server {
           write_error = e.what();  // the generation ran: still report it, with the PNG write's error
         }
       }
-      report_json_text = report_json(w.engine, w.gen, r, device, cond, uncond, seed, report_init, output);
+      report_json_text = report_json(w.engine, w.gen, hires_ran, r, device, cond, uncond, seed, report_init, output);
       if (r.cancelled) {
         done += ",\"status\":\"cancelled\",\"steps_run\":" + std::to_string(r.steps_run) + ",\"report\":" + report_json_text;
       } else if (!write_error.empty()) {
