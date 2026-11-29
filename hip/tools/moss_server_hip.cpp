@@ -723,8 +723,10 @@ GenConfig gen_request(const Params& p, bool preload, bool for_check = false) {
     if (!finite_nonnegative(*v) || *v > 1) throw RequestError("invalid_params", "\"slg_stop\" must be a number in [0, 1]");
     g.slg_stop = *v;
   }
-  if (g.slg_start >= g.slg_stop) {
-    throw RequestError("invalid_params", "\"slg_scale\" must be nonnegative and 0 <= slg_start < slg_stop <= 1");
+  // An empty window (start == stop) is accepted by CUDA and the CLI as "SLG off"; the engine's half-open step test
+  // never enables it. Refuse only an inverted window.
+  if (g.slg_start > g.slg_stop) {
+    throw RequestError("invalid_params", "\"slg_scale\" must be nonnegative and 0 <= slg_start <= slg_stop <= 1");
   }
   if (const auto v = p.integer("max_sequence_length", 1, 4096)) g.max_seq = static_cast<int>(*v);
   if (const auto v = p.name("sampler", kSamplerNames)) g.sampler = *v;
