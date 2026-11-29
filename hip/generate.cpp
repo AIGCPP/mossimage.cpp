@@ -291,6 +291,10 @@ LoadInfo Engine::load(const LoadConfig& cfg, const LoadHint& hint) {
 
   s.vae.emplace(s.device, component_path(cfg, cfg.vae_file, "vae/diffusion_pytorch_model.safetensors"));
   s.vae->set_profile(std::getenv("MI_HIP_VAE_PROFILE") != nullptr);
+  // With no explicit VRAM budget the DiT planner already assumes hipMalloc can use system shared memory when
+  // hipMemGetInfo reports little free. The decode must apply the same rule: the resident DiT still holds its weights
+  // while the VAE runs, so the reported free bytes can be 0 even though the allocations succeed.
+  s.vae->set_ignore_free_memory(cfg.vram_budget == 0);
   const std::uint64_t vae_bytes = s.vae->weight_bytes();
 
   {
@@ -817,15 +821,10 @@ GenerateResult Engine::run(const GenerateRequest& r) {
   if (r.decode && !out.cancelled) {
     const double t0 = now_s();
     report("vae", 0, 1);
+    // Do not pre-empt the full decode from hipMemGetInfo here: on APUs with a large BAR that call can report 0 free
+    // while hipMalloc still backs allocations from shared system memory. The decode's own require_fits / exception
+    // fallback below is the reliable decision point.
     bool low_mem_tiled = false;
-    // With a resident DiT its weights and scratch are still allocated at decode time. When the automatic budget has
-    // no room for a full frame, pick the exact band decoder up front instead of waiting for a failed hipMalloc. The
-    // band decoder is byte-identical, so this cannot change the image.
-    if (budget_limit == 0 && !force_tiled && !r.vae_tiled && vae &&
-        device.free_memory() < vae->workspace_bytes(lh, lw) + (64ull << 20)) {
-      force_tiled = true;
-      low_mem_tiled = true;
-    }
     VaeDecodeStats vst;
     // --vae-tiled requests tiling up front; a full decode that throws is retried the same way. This is an error
     // fallback, not a memory prediction. The exact band decoder is byte-identical to the full decode.
@@ -839,7 +838,14 @@ GenerateResult Engine::run(const GenerateRequest& r) {
         if (explicit_tile) return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px());
         if (r.memory_mode == MemoryMode::kMinMemory)
           return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, 8);
-        return VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, workspace_budget);
+        try {
+          return VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, workspace_budget);
+        } catch (const std::exception&) {
+          // On APUs hipMemGetInfo can report 0 free even though hipMalloc still succeeds from shared RAM. A budget of
+          // 0 has no band-tiled schedule; fall back to the minimum-memory tiled schedule and let the allocation that
+          // actually fails, if any, report the real limit.
+          return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px());
+        }
       }();
       if (r.verbose) std::fprintf(stderr, "moss-infer-hip: exact band-tiled VAE: %s\n", plan.describe().c_str());
       return vae->decode_tiled_exact(out.latents.data(), lh, lw, out.rgb, plan);

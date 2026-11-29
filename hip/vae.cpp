@@ -632,6 +632,7 @@ std::uint64_t VaeDecoder::workspace_bytes(int base_channels, std::uint32_t h, st
 }
 
 void VaeDecoder::require_fits(std::uint32_t h, std::uint32_t w) const {
+  if (ignore_free_memory_) return;
   const std::uint64_t need = workspace_bytes(h, w), free = device_.free_memory();
   if (need > free) {
     char msg[256];
@@ -1485,7 +1486,7 @@ VaeDecodeStats VaeDecoder::decode_tiled_exact(const float* latents, std::uint32_
   const std::size_t H = 16ull * h, W = 16ull * w;
   const std::size_t image_bytes = image != nullptr ? H * W * 3 * 4 : 0;
   const std::uint64_t need = ws_bytes + image_bytes;  // the fp32 image needs its own staging buffer
-  const std::uint64_t free = device_.free_memory();
+  const std::uint64_t free = ignore_free_memory_ ? need : device_.free_memory();
   if (need > free) {
     char msg[256];
     std::snprintf(msg, sizeof msg, "the band-tiled VAE decode needs %.2f GiB of device memory, %s has %.2f GiB free",
