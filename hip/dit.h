@@ -73,10 +73,13 @@ class Dit {
   // Device memory of one block's packed weights, resident or in a streaming slot (the pinned host memory of a streamed
   // one is the same).
   static std::uint64_t block_bytes();
+  // Device memory of one INT8 ConvRot block's packed weights, about half a bf16 block.
+  static std::uint64_t int8_block_bytes();
   // The least device memory the weights take under a budget: the globals and the text refiner, and the two slots.
   static std::uint64_t minimum_weight_bytes();
   // The blocks a DitOptions::device_budget keeps on the device, as the constructor chooses them (0: all 42).
-  static int resident_blocks_for(std::uint64_t device_budget);
+  // Pass the file's real block size: budgeting INT8 models with the bf16 size needlessly streams most blocks.
+  static int resident_blocks_for(std::uint64_t device_budget, std::uint64_t block_bytes);
   // Device memory of forward()'s activations over `tokens` joint tokens of `rows` rows on an h x w = hw latent grid.
   static std::uint64_t activation_bytes(std::uint64_t tokens, std::uint64_t rows, std::uint64_t hw,
                                         bool int8 = false, bool lora = false, int lora_rank = 0);

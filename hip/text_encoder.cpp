@@ -155,7 +155,6 @@ struct TextEncoder::Impl {
   std::map<std::string, WeightSource> tensors;
   WeightSource embed{}, final_norm{};
   HostBuffer dequant;    // dequantized I8 weights that stay on the host (embedding, final norm), as BF16
-  HostBuffer i8_host;    // raw int8 weights for device-side dequantization
   HostBuffer scales_host;
   DeviceBuffer scales_dev;
   DeviceBuffer i8dev;  // H2D staging for the int8 layer weights; one buffer, ordered by dequant_free
@@ -224,14 +223,17 @@ struct TextEncoder::Impl {
         fail(key + " is INT8 but has no valid int8_convrot group in its quantization config");
       return it->second;
     };
-    // The high tier's text encoder ships int8 ConvRot weights. By default the layer weights stay int8 on the device and
-    // te_dequant.hip runs the radix-4 transform there; the embedding and final norm stay on the host path because they
-    // are read outside a layer. Tensors are independent, so the file reads run in parallel. Only group 256 with k a
-    // multiple of 256 can take the butterfly path; every other group is dequantized exactly on the host.
+    // The high tier's text encoder ships int8 ConvRot weights. By default the layer weights are read from the file
+    // straight into the pinned layer staging at encode time and te_dequant.hip runs the radix-4 transform on the device;
+    // the embedding and final norm are dequantized on the host because they are read outside a layer. Keeping the raw
+    // int8 bytes in the file instead of pinning a whole ~10 GiB host image matters on APUs, where pinned allocations
+    // consume device-addressable memory that the DiT needs for its resident blocks. Tensors are independent, so the
+    // file reads run in parallel. Only group 256 with k a multiple of 256 can take the butterfly path; every other
+    // group is dequantized exactly on the host.
     const bool devdq = options.device_dequant && !options.exact_dequant;
     std::vector<std::string> host_keys, dev_keys;
     std::vector<int> host_group;
-    std::uint64_t host_i8_bytes = 0, dev_i8_bytes = 0, scale_elems = 0;
+    std::uint64_t host_i8_bytes = 0, scale_elems = 0;
     for (const auto& [key, src] : tensors) {
       if (!src.info || src.info->dtype != "I8") continue;
       if (src.info->shape.size() != 2) fail(key + " is INT8 but not 2D");
@@ -240,7 +242,6 @@ struct TextEncoder::Impl {
       const bool host_only = key == "language_model.embed_tokens.weight" || key == "language_model.norm.weight";
       if (devdq && !host_only && butterfly) {
         dev_keys.push_back(key);
-        dev_i8_bytes += src.info->bytes;
         scale_elems += static_cast<std::uint64_t>(src.info->shape[0]);
       } else {
         host_keys.push_back(key);
@@ -249,20 +250,16 @@ struct TextEncoder::Impl {
       }
     }
     dequant = HostBuffer(static_cast<std::size_t>(2 * host_i8_bytes));
-    i8_host = HostBuffer(static_cast<std::size_t>(dev_i8_bytes));
     scales_host = HostBuffer(static_cast<std::size_t>(4 * scale_elems));
     bf16* dq = dequant.as<bf16>();
-    char* i8p = static_cast<char*>(i8_host.data());
     float* sch = scales_host.as<float>();
-    std::vector<std::size_t> host_off(host_keys.size()), dev_off(dev_keys.size()), scale_off(dev_keys.size());
-    std::size_t dq_off = 0, db_off = 0, sc_off = 0;
+    std::vector<std::size_t> host_off(host_keys.size()), scale_off(dev_keys.size());
+    std::size_t dq_off = 0, sc_off = 0;
     for (std::size_t i = 0; i < host_keys.size(); ++i) {
       host_off[i] = dq_off;
       dq_off += static_cast<std::size_t>(tensors[host_keys[i]].info->bytes);
     }
     for (std::size_t i = 0; i < dev_keys.size(); ++i) {
-      dev_off[i] = db_off;
-      db_off += static_cast<std::size_t>(tensors[dev_keys[i]].info->bytes);
       scale_off[i] = sc_off;
       sc_off += static_cast<std::size_t>(tensors[dev_keys[i]].info->shape[0]);
     }
@@ -284,7 +281,9 @@ struct TextEncoder::Impl {
           std::vector<float> scale(static_cast<std::size_t>(N));
           sit->second.file->read(*sit->second.info, scale.data());
           if (dev) {
-            src.file->read(*src.info, i8p + dev_off[j]);  // straight into the persistent int8 host image
+            // Only the per-row scales are needed up front. The raw int8 bytes stay in the file and are read into the
+            // pinned staging buffer at encode time by read_layer(), exactly like the host-dequant path. Pinning the
+            // whole int8 image here would reserve gigabytes of device-addressable memory on APUs for the whole load.
             std::memcpy(sch + scale_off[j], scale.data(), static_cast<std::size_t>(N) * sizeof(float));
           } else {
             std::vector<std::int8_t> q(static_cast<std::size_t>(N) * K);
@@ -320,8 +319,8 @@ struct TextEncoder::Impl {
     }
     for (std::size_t i = 0; i < dev_keys.size(); ++i) {
       const std::string& key = dev_keys[i];
-      const std::size_t count = static_cast<std::size_t>(tensors[key].info->bytes);
-      tensors[key] = {nullptr, nullptr, reinterpret_cast<const bf16*>(i8p + dev_off[i]), nullptr, count, true, scale_off[i]};
+      const WeightSource& src = tensors[key];
+      tensors[key] = {src.file, src.info, nullptr, nullptr, src.info->bytes, true, scale_off[i]};
     }
     if (devdq && scale_elems != 0) {
       scales_dev = DeviceBuffer(static_cast<std::size_t>(4 * scale_elems));

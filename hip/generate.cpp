@@ -187,7 +187,13 @@ struct DitPlan {
 DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, std::uint64_t lora_bytes,
                  int lora_rank, std::uint64_t vae_bytes, std::uint64_t free) {
   constexpr std::uint64_t kBf16 = 2, kMiB = std::uint64_t{1} << 20, kReserve = 512 * kMiB;
-  constexpr std::uint64_t kWeightRounding = (kDiTLayers + 5) * 2 * kMiB, kAllocatorSlack = 16ull << 30;
+  constexpr std::uint64_t kWeightRounding = (kDiTLayers + 5) * 2 * kMiB;
+  // On APUs hipMemGetInfo can report little or no free memory because pinned host buffers occupy the same shared
+  // address space, yet hipMalloc can still back a bounded amount from system RAM. Allow half of the device's total
+  // memory (capped at 8 GiB) rather than an unbounded 16 GiB: with the text encoder's raw int8 image no longer pinned,
+  // an INT8 DiT's 42 blocks fit in that allowance, while the loader still cannot overcommit into the failed copy that
+  // a 16 GiB allowance caused when the text encoder pinned ~10 GiB.
+  const std::uint64_t kAllocatorSlack = std::min(std::uint64_t{8} << 30, device.info().total_memory / 2);
   constexpr std::uint64_t kHostSpare = std::uint64_t{1} << 30;
   const std::uint64_t budget_limit =
       cfg.vram_budget != 0 ? (cfg.vram_budget > lora_bytes ? cfg.vram_budget - lora_bytes : 0) : 0;
@@ -198,7 +204,10 @@ DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, st
                                                          lora_rank > 0, lora_rank, hint.step_cache_threshold);
   const std::uint64_t need = activations + kReserve;
   char msg[512];
-  if (need > free && cfg.vram_budget == 0) free = need + kAllocatorSlack;
+  // A low reported free value is also the APU case where pinned host buffers leave too little room for even the DiT's
+  // mandatory globals and two block slots. Apply the shared-RAM allowance there too, not only when `need` exceeds the
+  // reported free, so a full-size prompt with LoRA does not fail the minimum-weight check before loading.
+  if (cfg.vram_budget == 0 && (need > free || free - need < Dit::minimum_weight_bytes())) free = need + kAllocatorSlack;
   if (need > free) {
     std::snprintf(msg, sizeof msg,
                   "the DiT at %ux%u needs %.2f GiB of device memory beside its weights (activations %.2f GiB, reserve "
@@ -225,7 +234,6 @@ DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, st
     throw std::runtime_error(msg);
   }
   if (cfg.memory_mode == MemoryMode::kMinMemory) weights = Dit::minimum_weight_bytes();
-  const int resident = Dit::resident_blocks_for(weights);
   // Decide the real dtype from the file, not the requested tier; cache the probe per (path, device, file stamp) so a
   // hot-swapped weight file cannot keep the previous file's dtype.
   const bool actual_int8 = [&] {
@@ -251,6 +259,9 @@ DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, st
       return cfg.int8_dit;
     }
   }();
+  // An INT8 ConvRot block is about half a packed bf16 block; budget with the file's real size so most blocks stay
+  // resident instead of being streamed from the safetensors file on every step.
+  const int resident = Dit::resident_blocks_for(weights, actual_int8 ? Dit::int8_block_bytes() : Dit::block_bytes());
   const std::uint64_t pinned =
       actual_int8 ? kFileRingBytes + Dit::block_bytes()
                   : std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();

@@ -154,17 +154,19 @@ std::size_t numel(const std::vector<std::int64_t>& shape) {
 
 std::uint64_t Dit::block_bytes() { return kBlock.bytes; }
 
+std::uint64_t Dit::int8_block_bytes() { return kInt8.bytes; }
+
 std::uint64_t Dit::minimum_weight_bytes() {
   return buffer_bytes(global_shapes()) + 2 * buffer_bytes(text_block_shapes()) + 2 * kBlock.bytes;
 }
 
-int Dit::resident_blocks_for(std::uint64_t device_budget) {
+int Dit::resident_blocks_for(std::uint64_t device_budget, std::uint64_t block_bytes) {
   if (device_budget == 0) return kDiTLayers;
   const std::uint64_t globals = buffer_bytes(global_shapes()) + 2 * buffer_bytes(text_block_shapes());
   const std::uint64_t free = device_budget > globals ? device_budget - globals : 0;
   // Streamed blocks need two slots: the next one copies while the current one runs.
-  return free >= kDiTLayers * kBlock.bytes ? kDiTLayers
-                                           : static_cast<int>(free > 2 * kBlock.bytes ? free / kBlock.bytes - 2 : 0);
+  return free >= kDiTLayers * block_bytes ? kDiTLayers
+                                          : static_cast<int>(free > 2 * block_bytes ? free / block_bytes - 2 : 0);
 }
 
 Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const DitOptions& options)
@@ -341,7 +343,10 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
          std::to_string(minimum_weight_bytes()) +
          " the DiT takes at least (its embedders, modulations and text refiner, and two block slots)");
   }
-  const int resident = resident_blocks_for(options.device_budget);
+  // Probe the first block's dtype once so the budget counts the real block size. An INT8 ConvRot block is about half
+  // a packed bf16 one; using the bf16 figure here would needlessly stream most of an INT8 model's blocks.
+  const bool first_block_int8 = index.at(qkv_names(0).front()).dtype == "I8";
+  const int resident = resident_blocks_for(options.device_budget, first_block_int8 ? kInt8.bytes : kBlock.bytes);
   // Only a resident bf16 block needs this (about 226 MiB), but it is written before the upload below, so allocate it up
   // front when there is at least one resident block. With resident == 0 it stays empty and is never touched.
   HostBuffer staging;
