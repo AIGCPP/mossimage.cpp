@@ -49,10 +49,13 @@ DeviceInfo describe(int index) {
 
 std::vector<DeviceInfo> list_devices() {
   int count = 0;
-  if (hipGetDeviceCount(&count) != hipSuccess) {
-    (void)hipGetLastError();  // no driver or no device: not an error to keep
+  const hipError_t e = hipGetDeviceCount(&count);
+  // No driver or no device is not an error to keep; anything else is a real failure.
+  if (e == hipErrorNoDevice || e == hipErrorInsufficientDriver) {
+    (void)hipGetLastError();
     return {};
   }
+  check(e, "hipGetDeviceCount");
   std::vector<DeviceInfo> out;
   for (int i = 0; i < count; ++i) out.push_back(describe(i));
   return out;
@@ -105,12 +108,17 @@ void Device::synchronize() const { check(hipDeviceSynchronize(), "hipDeviceSynch
 
 namespace {
 
-// Makes `device` current for its lifetime, then restores the calling thread's device.
+// Makes `device` current for its lifetime, then restores the calling thread's device. `throwing = false` is for
+// destructors: a HIP failure there is ignored rather than thrown from a destructor.
 class DeviceScope {
  public:
-  explicit DeviceScope(int device) {
-    check(hipGetDevice(&previous_), "hipGetDevice");
-    if (device != previous_) check(hipSetDevice(device), "hipSetDevice");
+  explicit DeviceScope(int device, bool throwing = true) {
+    const hipError_t get = hipGetDevice(&previous_);
+    if (throwing) check(get, "hipGetDevice");
+    if (device != previous_) {
+      const hipError_t set = hipSetDevice(device);
+      if (throwing) check(set, "hipSetDevice");
+    }
   }
   ~DeviceScope() { (void)hipSetDevice(previous_); }
   DeviceScope(const DeviceScope&) = delete;
@@ -129,7 +137,10 @@ DeviceBuffer::DeviceBuffer(std::size_t bytes) : bytes_(bytes) {
 }
 
 DeviceBuffer::~DeviceBuffer() {
-  if (p_ != nullptr) (void)hipFree(p_);
+  if (p_ != nullptr) {
+    const DeviceScope scope(device_, false);
+    (void)hipFree(p_);
+  }
 }
 
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& o) noexcept
@@ -181,20 +192,30 @@ HostBuffer& HostBuffer::operator=(HostBuffer&& o) noexcept {
   return *this;
 }
 
-Stream::Stream() { check(hipStreamCreateWithFlags(&s_, hipStreamNonBlocking), "hipStreamCreateWithFlags"); }
+Stream::Stream() {
+  check(hipGetDevice(&device_), "hipGetDevice");
+  check(hipStreamCreateWithFlags(&s_, hipStreamNonBlocking), "hipStreamCreateWithFlags");
+}
 
 Stream::~Stream() {
-  if (s_ != nullptr) (void)hipStreamDestroy(s_);
+  if (s_ != nullptr) {
+    const DeviceScope scope(device_, false);
+    (void)hipStreamDestroy(s_);
+  }
 }
 
 void Stream::synchronize() const { check(hipStreamSynchronize(s_), "hipStreamSynchronize"); }
 
 Event::Event(bool timing) {
+  check(hipGetDevice(&device_), "hipGetDevice");
   check(hipEventCreateWithFlags(&e_, timing ? hipEventDefault : hipEventDisableTiming), "hipEventCreateWithFlags");
 }
 
 Event::~Event() {
-  if (e_ != nullptr) (void)hipEventDestroy(e_);
+  if (e_ != nullptr) {
+    const DeviceScope scope(device_, false);
+    (void)hipEventDestroy(e_);
+  }
 }
 
 void Event::record(hipStream_t stream) { check(hipEventRecord(e_, stream), "hipEventRecord"); }

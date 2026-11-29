@@ -13,6 +13,7 @@
 
 #include "device_math.h"
 #include "int8_attn.h"
+#include "runtime.h"
 #include "sage_attn_gfx103x.h"
 
 namespace mi::hip {
@@ -232,6 +233,8 @@ __global__ void attn_kernel(const Gfx103xAttnArgs) { __builtin_trap(); }
 
 #endif  // __GFX10__
 
+void clear_launch_error() { (void)hipGetLastError(); }
+
 void fail(const char* what, hipError_t e) {
   throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
 }
@@ -242,14 +245,19 @@ void gfx103x_v_to_fp16(const sage_bf16* src, std::int64_t ld, const std::int32_t
                        int tokens, int batch, hipStream_t stream) {
   const std::int64_t total = static_cast<std::int64_t>(tokens) * kHeadDim * hip_block::kHeads;
   const unsigned grid = static_cast<unsigned>((total + 255) / 256);
+  clear_launch_error();
   v_to_fp16_kernel<<<grid, 256, 0, stream>>>(src, ld, cu, dst, tokens, batch);
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) fail("gfx103x_v_to_fp16", e);
 }
 
 void gfx103x_attn(const Gfx103xAttnArgs& a, hipStream_t stream) {
+  // attn_kernel is a __builtin_trap() stub in every non-RDNA2 code object. Refuse the cross-arch launch on the host,
+  // before that stub can be reached; supported RDNA2 devices take the same path as before.
+  if (!device_is_rdna2()) throw std::runtime_error("gfx103x_attn: requires an RDNA2 (gfx103x) device");
   const dim3 grid(static_cast<unsigned>((a.max_seqlen + kBlockM - 1) / kBlockM), static_cast<unsigned>(a.heads),
                   static_cast<unsigned>(a.batch));
+  clear_launch_error();
   attn_kernel<<<grid, kBlockM, 0, stream>>>(a);
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) fail("gfx103x_attn", e);

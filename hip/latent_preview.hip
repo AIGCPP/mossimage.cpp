@@ -116,6 +116,10 @@ void require(bool ok, const std::string& msg) {
   if (!ok) throw std::invalid_argument("latent_preview: " + msg);
 }
 
+// A successful launch does not reset an earlier HIP error. Clear it immediately BEFORE each launch so check_launch()
+// below can only report that launch's error, not an unrelated earlier one.
+inline void clear_launch_error() { (void)hipGetLastError(); }
+
 void check_launch(const char* what) {
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string("latent_preview: ") + what + ": " + hipGetErrorString(e));
@@ -148,10 +152,12 @@ void preview(const float* latents, int h, int w, std::uint8_t* rgb, int out_h, i
   auto* lowres = static_cast<float*>(workspace);
   const dim3 block(kBlockX, kBlockY);
   const dim3 grid1(static_cast<unsigned>((w8 + kBlockX - 1) / kBlockX), static_cast<unsigned>((h8 + kBlockY - 1) / kBlockY));
+  clear_launch_error();
   project_kernel<<<grid1, block, 0, stream>>>(latents, h, w, lowres, coef);
   check_launch("project_kernel");
   const dim3 grid2(static_cast<unsigned>((out_w + kBlockX - 1) / kBlockX),
                    static_cast<unsigned>((out_h + kBlockY - 1) / kBlockY));
+  clear_launch_error();
   resample_kernel<<<grid2, block, 0, stream>>>(lowres, h8, w8, rgb, out_h, out_w,
                                               static_cast<float>(h8) / static_cast<float>(out_h),
                                               static_cast<float>(w8) / static_cast<float>(out_w));
@@ -160,6 +166,7 @@ void preview(const float* latents, int h, int w, std::uint8_t* rgb, int out_h, i
 
 void extrapolate(const float* x, const float* x_prev, float c, float* out, std::int64_t n, hipStream_t stream) {
   require(x != nullptr && x_prev != nullptr && out != nullptr && n > 0, "invalid extrapolate arguments");
+  clear_launch_error();
   extrapolate_kernel<<<blocks(n), 256, 0, stream>>>(x, x_prev, c, out, n);
   check_launch("extrapolate_kernel");
 }

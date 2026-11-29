@@ -201,6 +201,10 @@ __global__ void rotate_quantize_kernel(RotateArgs a, int row0) {
   }
 }
 
+// A successful launch leaves an earlier HIP error sticky. Clear it immediately BEFORE each launch so check_launch()
+// below can only report that launch's error, not an unrelated earlier one.
+void clear_launch_error() { (void)hipGetLastError(); }
+
 void check_launch(const char* what) {
   const auto e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
@@ -228,6 +232,7 @@ void rotate_quantize(const bf16* x, std::int64_t ldx, std::int64_t rows, std::in
   for (std::int64_t row0 = 0; row0 < rows; row0 += kChunkRows) {
     const int chunk = static_cast<int>(std::min<std::int64_t>(kChunkRows, rows - row0));
     const dim3 grid(1, static_cast<unsigned>(chunk), 1);
+    clear_launch_error();
     switch (bs.pairs) {
       case 1: rotate_quantize_kernel<1><<<grid, dim3(threads), smem, stream>>>(args, static_cast<int>(row0)); break;
       case 2: rotate_quantize_kernel<2><<<grid, dim3(threads), smem, stream>>>(args, static_cast<int>(row0)); break;
@@ -235,8 +240,8 @@ void rotate_quantize(const bf16* x, std::int64_t ldx, std::int64_t rows, std::in
       case 4: rotate_quantize_kernel<4><<<grid, dim3(threads), smem, stream>>>(args, static_cast<int>(row0)); break;
       default: throw std::runtime_error("rotate_quantize: unsupported pairs");
     }
+    check_launch("rotate_quantize");
   }
-  check_launch("rotate_quantize");
 }
 
 // Rotate-and-quantize bf16(situ_glu([rows, 2*k])) into int8 [rows, k]. The row stride of the source is 2*k; `k` is the
@@ -257,6 +262,7 @@ void rotate_quantize_situ(const bf16* up_gate, std::int64_t ld, std::int64_t row
   for (std::int64_t row0 = 0; row0 < rows; row0 += kChunkRows) {
     const int chunk = static_cast<int>(std::min<std::int64_t>(kChunkRows, rows - row0));
     const dim3 grid(1, static_cast<unsigned>(chunk), 1);
+    clear_launch_error();
     switch (bs.pairs) {
       case 1: rotate_quantize_kernel<1><<<grid, dim3(threads), smem, stream>>>(args, static_cast<int>(row0)); break;
       case 2: rotate_quantize_kernel<2><<<grid, dim3(threads), smem, stream>>>(args, static_cast<int>(row0)); break;
@@ -264,8 +270,8 @@ void rotate_quantize_situ(const bf16* up_gate, std::int64_t ld, std::int64_t row
       case 4: rotate_quantize_kernel<4><<<grid, dim3(threads), smem, stream>>>(args, static_cast<int>(row0)); break;
       default: throw std::runtime_error("rotate_quantize_situ: unsupported pairs");
     }
+    check_launch("rotate_quantize_situ");
   }
-  check_launch("rotate_quantize_situ");
 }
 
 }  // namespace mi::hip

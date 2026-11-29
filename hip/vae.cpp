@@ -49,9 +49,13 @@ struct ActFmtOf<bf16_bits> {
 inline int round_of(Products p) { return p == Products::kFp16 ? 1 : (p == Products::kBf16 ? 2 : 0); }
 
 // The VAE's operand precision, chosen once when a decoder is constructed (gfx1035 defaults to fp16, gfx11 to bf16).
-// The static workspace/planner helpers call layout()/attn_pieces() without a decoder, so keep the choice process-global.
+// decode()/decode_tiled_exact() reassert this decoder's mode on the calling thread before any layout/planner helper
+// reads it, and those helpers (layout, attn_pieces, fixed_parts, Planner, tiled_impl) all run synchronously in that
+// same call. The flags are therefore thread_local: two decoders decoding concurrently with different modes on
+// different threads cannot observe each other's choice. Static helpers called without a decoder see the calling
+// thread's last mode, or fp32 on a fresh thread, which is the same default a fresh process had before any decoder.
 int& vae_round_flag() {
-  static int round = 0;
+  static thread_local int round = 0;
   return round;
 }
 int vae_round() { return vae_round_flag(); }
@@ -60,7 +64,7 @@ int vae_round() { return vae_round_flag(); }
 // 16-bit format, halving their bandwidth. Accumulation, GroupNorm statistics and RGB8 stay fp32. On by default wherever
 // a 16-bit operand path is; MI_HIP_VAE_FP16_ACT / MI_HIP_VAE_BF16_ACT = 0 restores fp32 activations.
 int& vae_act_fmt_flag() {
-  static int fmt = 0;
+  static thread_local int fmt = 0;
   return fmt;
 }
 int vae_act_fmt() { return vae_act_fmt_flag(); }
@@ -655,8 +659,9 @@ VaeDecodeStats VaeDecoder::decode(const float* latents, std::uint32_t h, std::ui
                                   std::vector<float>* image) {
   const auto t0 = std::chrono::steady_clock::now();
   device_.make_current();
-  // The layout/planner helpers are static and read process-global mode flags. Reassert this decoder's mode so using two
-  // decoders in one process cannot make one decode with the other's activation storage or attention pieces.
+  // The layout/planner helpers read this thread's mode flags. Reassert this decoder's mode so a decoder created on one
+  // thread but decoded on another, or a thread reused for a different decoder, gets its own activation storage and
+  // attention pieces (the flags are thread_local).
   vae_round_flag() = round_of(conv_products_);
   vae_act_fmt_flag() = act_fmt_;
   require_fits(h, w);

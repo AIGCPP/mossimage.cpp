@@ -21,6 +21,7 @@
 #include "device_math.h"
 #include "hip_block.h"
 #include "int8_attn.h"
+#include "runtime.h"
 
 namespace mi::hip {
 namespace {
@@ -467,6 +468,8 @@ __global__ __launch_bounds__(kThreads) void int8_attn_kernel(const AttnArgs a) {
 }
 #endif  // !__GFX10__
 
+void clear_launch_error() { (void)hipGetLastError(); }
+
 void fail(const char* what, hipError_t e) {
   throw std::runtime_error(std::string(what) + ": " + hipGetErrorString(e));
 }
@@ -475,35 +478,54 @@ void fail(const char* what, hipError_t e) {
 
 void int8_attn_quantize(const bf16* qkv, std::int64_t ld, const Int8AttnBuffers& b, int tokens,
                         hipStream_t stream, bool quant_v) {
+  // Clear an earlier sticky error immediately before each launch; the check right after it then reports only that
+  // launch's error, instead of an unrelated error left by an earlier API call.
   const dim3 qgrid(static_cast<unsigned>((tokens + kWaves - 1) / kWaves),
                    static_cast<unsigned>(kHeads), 1);
+  clear_launch_error();
   quant_q_kernel<<<qgrid, kThreads, 0, stream>>>(qkv, ld, b.cu, b.q, b.q_scale, tokens, kHeads, b.batch);
+  hipError_t e = hipGetLastError();
+  if (e != hipSuccess) fail("int8_attn_quantize (quant_q)", e);
 
   const int groups = b.padded / 16;
   const dim3 kgrid(static_cast<unsigned>((groups + kWaves - 1) / kWaves),
                    static_cast<unsigned>(kHeads), static_cast<unsigned>(b.batch));
+  clear_launch_error();
   quant_k_kernel<<<kgrid, kThreads, 0, stream>>>(qkv, ld, b.cu, b.k, b.k_scale, kHeads);
+  e = hipGetLastError();
+  if (e != hipSuccess) fail("int8_attn_quantize (quant_k)", e);
 
   if (quant_v) {
     const int chunks = (tokens + 255) / 256;
     const dim3 vgrid(static_cast<unsigned>(chunks), static_cast<unsigned>(kHeads * kHeadDim / 256), 1);
     // No memset of the V padding: keys past the sequence end get zero probability in the attention
     // kernel, so their uninitialized V bytes never contribute to PV.
+    clear_launch_error();
     v_amax_partial<<<vgrid, 256, 0, stream>>>(qkv, ld, b.part, tokens);
+    e = hipGetLastError();
+    if (e != hipSuccess) fail("int8_attn_quantize (v_amax)", e);
+    clear_launch_error();
     v_finalize<<<dim3(static_cast<unsigned>(kHeads * kHeadDim / 256)), 256, 0, stream>>>(b.part, b.v_scale, chunks);
+    e = hipGetLastError();
+    if (e != hipSuccess) fail("int8_attn_quantize (v_finalize)", e);
+    clear_launch_error();
     v_quant_kernel<<<vgrid, 256, 0, stream>>>(qkv, ld, b.cu, b.v_scale, b.v, tokens, b.padded, b.batch);
+    e = hipGetLastError();
+    if (e != hipSuccess) fail("int8_attn_quantize (v_quant)", e);
   }
-
-  const hipError_t e = hipGetLastError();
-  if (e != hipSuccess) fail("int8_attn_quantize", e);
 }
 
 void int8_attn_run(const Int8AttnBuffers& b, bf16* out, std::int64_t ldo, int max_seqlen,
                    float scale, hipStream_t stream) {
+  // int8_attn_kernel is a __builtin_trap() stub in every RDNA2 code object (no int8 WMMA there). Refuse the
+  // cross-arch launch on the host; supported gfx11/gfx12 devices are unaffected.
+  if (device_is_rdna2())
+    throw std::runtime_error("int8_attn_run: int8 WMMA attention requires a non-RDNA2 device; use gfx103x_attn");
   const AttnArgs a{b.q, b.k, b.v, out, b.q_scale, b.k_scale, b.v_scale, b.cu,
                    static_cast<std::int64_t>(kHeads * kHeadDim), ldo, kHeads, b.padded, scale * kLog2e};
   const dim3 grid(static_cast<unsigned>((max_seqlen + kCtaQ - 1) / kCtaQ),
                   static_cast<unsigned>(kHeads), static_cast<unsigned>(b.batch));
+  clear_launch_error();
   int8_attn_kernel<<<grid, kThreads, 0, stream>>>(a);
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) fail("int8_attn_run", e);

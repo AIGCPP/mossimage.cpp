@@ -242,6 +242,11 @@ __global__ __launch_bounds__(kWave) void gemm_kernel(const GemmArgs a) {
   }
 }
 
+// A successful kernel launch does not reset an earlier HIP error, so a bare hipGetLastError() after a launch can
+// report an unrelated sticky error. Every launch helper must clear that error immediately BEFORE its launch with
+// clear_launch_error(); check_launch() then reads only the error from the launch it follows.
+inline void clear_launch_error() { (void)hipGetLastError(); }
+
 inline void check_launch(const char* op) {
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string("hip_block::") + op + ": " + hipGetErrorString(e));

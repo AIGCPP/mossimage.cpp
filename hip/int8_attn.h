@@ -70,7 +70,8 @@ constexpr int seq_base(int cu_b, int b) { return ((cu_b + 63) / 64) * 64 + 64 * 
 void int8_attn_quantize(const i8attn_bf16* qkv, std::int64_t ld, const Int8AttnBuffers& b, int tokens,
                         hipStream_t stream, bool quant_v = true);
 
-// Run attention, writing bf16 [tokens, ldo] with head columns 128 apart.
+// Run attention, writing bf16 [tokens, ldo] with head columns 128 apart. Requires the WMMA int8 path: the launcher
+// throws std::runtime_error on RDNA2, where this kernel is a trap stub and gfx103x_attn must be used instead.
 void int8_attn_run(const Int8AttnBuffers& b, i8attn_bf16* out, std::int64_t ldo, int max_seqlen,
                    float scale, hipStream_t stream);
 

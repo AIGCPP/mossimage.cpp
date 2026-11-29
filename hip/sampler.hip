@@ -19,8 +19,24 @@ constexpr int kThreads = 256;
 constexpr float kInv200 = 1.0f / 200.0f;
 
 unsigned blocks(std::int64_t n) {
-  const std::int64_t b = (n + kThreads - 1) / kThreads;
-  return static_cast<unsigned>(b < 65535 ? b : 65535);
+  // Match the CUDA backend's cap (src/pipeline/samplers/sampler_kernels.cu:17-20). Every sampler kernel below is a
+  // grid-stride loop, so the limit can be lowered without dropping elements or changing the iteration order.
+  constexpr std::int64_t kCap = 65535LL * 8;
+  std::int64_t b = (n + kThreads - 1) / kThreads;
+  if (b > kCap) b = kCap;
+  // Some drivers expose a smaller x-grid limit than the CUDA cap. Clamp to it: the grid-stride loop then covers the
+  // same elements in the same order, so this is a safe segmentation rather than a change of results.
+  int device = 0;
+  const hipError_t get = hipGetDevice(&device);
+  int limit = 0;
+  const hipError_t attr =
+      get == hipSuccess ? hipDeviceGetAttribute(&limit, hipDeviceAttributeMaxGridDimX, device) : get;
+  if (attr == hipSuccess) {
+    if (limit > 0 && b > limit) b = limit;
+  } else {
+    (void)hipGetLastError();  // a probing failure must not be mistaken for a kernel-launch failure by run()
+  }
+  return static_cast<unsigned>(b);
 }
 
 __device__ __forceinline__ float add(float a, float b) { return a + b; }
@@ -339,21 +355,48 @@ std::vector<float> coefficients(Kind kind, const std::vector<float>& sigmas, flo
   std::vector<float> host(static_cast<std::size_t>(steps) * per);
   float* d_sig = nullptr;
   float* d_coef = nullptr;
-  if (hipMalloc(&d_sig, sigmas.size() * sizeof(float)) != hipSuccess ||
-      hipMalloc(&d_coef, host.size() * sizeof(float)) != hipSuccess)
-    throw std::runtime_error("sampler: coefficient allocation failed");
+  // Every failure path releases both buffers; in particular a failed copy/sync must never be returned as if it
+  // were a complete set of coefficients (that would silently poison every latent of the run).
+  auto release = [&]() {
+    if (d_sig) {
+      (void)hipFree(d_sig);
+      d_sig = nullptr;
+    }
+    if (d_coef) {
+      (void)hipFree(d_coef);
+      d_coef = nullptr;
+    }
+  };
+  auto fail = [&](const char* call, hipError_t e) {
+    release();
+    throw std::runtime_error(std::string("sampler: ") + call + " failed: " + hipGetErrorString(e));
+  };
+
+  const hipError_t alloc_sig = hipMalloc(&d_sig, sigmas.size() * sizeof(float));
+  if (alloc_sig != hipSuccess) fail("hipMalloc(d_sig)", alloc_sig);
+  const hipError_t alloc_coef = hipMalloc(&d_coef, host.size() * sizeof(float));
+  if (alloc_coef != hipSuccess) fail("hipMalloc(d_coef)", alloc_coef);
   // The kernel runs on the caller's non-blocking stream; the readback must be ordered there too, otherwise a
   // null-stream hipMemcpy can observe uninitialized coefficients.
-  hipMemcpyAsync(d_sig, sigmas.data(), sigmas.size() * sizeof(float), hipMemcpyHostToDevice, stream);
+  const hipError_t upload =
+      hipMemcpyAsync(d_sig, sigmas.data(), sigmas.size() * sizeof(float), hipMemcpyHostToDevice, stream);
+  if (upload != hipSuccess) fail("hipMemcpyAsync(d_sig H2D)", upload);
   const int kind_id = static_cast<int>(kind);
   const float eta_plus_one = static_cast<float>(static_cast<double>(eta) + 1.0);
   coef_kernel<<<dim3(1), dim3(1), 0, stream>>>(kind_id, d_sig, steps, eta, eta_plus_one, d_coef);
   const hipError_t launch = hipGetLastError();
-  hipMemcpyAsync(host.data(), d_coef, host.size() * sizeof(float), hipMemcpyDeviceToHost, stream);
-  hipStreamSynchronize(stream);
-  hipFree(d_sig);
-  hipFree(d_coef);
-  if (launch != hipSuccess) throw std::runtime_error(std::string("sampler: ") + hipGetErrorString(launch));
+  if (launch != hipSuccess) fail("coef_kernel launch", launch);
+  const hipError_t readback =
+      hipMemcpyAsync(host.data(), d_coef, host.size() * sizeof(float), hipMemcpyDeviceToHost, stream);
+  if (readback != hipSuccess) fail("hipMemcpyAsync(host D2H)", readback);
+  const hipError_t sync = hipStreamSynchronize(stream);
+  if (sync != hipSuccess) fail("hipStreamSynchronize", sync);
+  const hipError_t free_sig = hipFree(d_sig);
+  d_sig = nullptr;
+  if (free_sig != hipSuccess) fail("hipFree(d_sig)", free_sig);
+  const hipError_t free_coef = hipFree(d_coef);
+  d_coef = nullptr;
+  if (free_coef != hipSuccess) fail("hipFree(d_coef)", free_coef);
   return host;
 }
 

@@ -105,11 +105,12 @@ program that does not start (no ROCm 7 runtime) means `moss-infer-vulkan`, which
 
 ## Memory
 
-The text encoder streams its 32 layers from the model files, at most two on the device at a time. Both the CLI and
-`moss-server-hip` free it after the encode (before the DiT loads), so its large pinned host image returns to the system
-instead of sitting in RAM during sampling. On APUs that back device allocations from shared RAM, keeping it slows every
-step by about 9% at 1536x1024 on a 780M; rebuilding it for the next prompt costs about 5 s, which a 50-step run recovers
-many times over. `MI_HIP_KEEP_TE_RESIDENT=1` opts out for very short generations. The VAE's weights (0.1 GiB) load first
+The text encoder reads its layer bytes from the model files into the pinned layer staging at encode time, at most two
+layers on the device at a time; it no longer pins the whole ~10 GiB INT8 image at load. Both the CLI and
+`moss-server-hip` free its device buffers after the encode (before the DiT loads), so they do not compete with sampling.
+On APUs that back device allocations from shared RAM, keeping it resident slows every step; rebuilding it for the next
+prompt costs about 5 s, which a 50-step run recovers many times over. `MI_HIP_KEEP_TE_RESIDENT=1` opts out for very
+short generations. The VAE's weights (0.1 GiB) load first
 and stay; its decode needs 1.5 GiB at 1024x1024, 3.0 GiB at 1456x1456 and 6.0 GiB at 2048x2048 more. With no explicit
 `--vram-budget` the decode relies on real allocation failures rather than `hipMemGetInfo`, which can report 0 free on
 those APUs.

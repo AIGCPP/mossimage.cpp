@@ -820,6 +820,10 @@ __global__ __launch_bounds__(kWave) void rgb8_kernel(const Rgb8Args a) {
 void require(bool ok, const char* op, const std::string& what) {
   if (!ok) throw std::invalid_argument(std::string("hip_vae::") + op + ": " + what);
 }
+// A successful launch does not reset an earlier HIP error. Clear it immediately BEFORE each launch so check_launch()
+// below can only report that launch's error, not an unrelated earlier one.
+inline void clear_launch_error() { (void)hipGetLastError(); }
+
 void check_launch(const char* op) {
   const hipError_t e = hipGetLastError();
   if (e != hipSuccess) throw std::runtime_error(std::string("hip_vae::") + op + ": " + hipGetErrorString(e));
@@ -888,7 +892,11 @@ void conv(const ConvArgs& a, Products products, hipStream_t stream) {
                           round_up(a.n, kConvTileN) * k, a.h, a.w_out, a.c, a.n, k,
                           static_cast<int>(round_up(a.n, kConvTileN) / kConvTileN)};
   const dim3 block(kWave);
-#define MI_CONV_LAUNCH(T, U, P, R, F) conv_kernel<T, U, P, F, R><<<grid, block, 0, stream>>>(cka)
+#define MI_CONV_LAUNCH(T, U, P, R, F)                                              \
+  do {                                                                            \
+    clear_launch_error();                                                         \
+    conv_kernel<T, U, P, F, R><<<grid, block, 0, stream>>>(cka);                   \
+  } while (0)
 // One-product paths: the activation buffer is either fp32 or already the operand's 16-bit format.
 #define MI_CONV_ONE(R)                                                 \
   if (a.x_fmt == R) {                                                  \
@@ -934,6 +942,7 @@ void conv_narrow(const float* x, const float* w_rounded, const float* bias, floa
   require(act_fmt == 0 || act_fmt == round, "conv_narrow", "16-bit activations must match the operand format");
   const NarrowArgs a{x, w_rounded, bias, out, static_cast<std::int64_t>(h) * w, h, w, c, n, round, act_fmt};
   const dim3 grid(grid_of(a.m, kWave, "conv_narrow"));
+  clear_launch_error();
   if (round == 2) {
     if (act_fmt == 2) conv_narrow_kernel<2, 2><<<grid, dim3(kWave), 0, stream>>>(a);
     else conv_narrow_kernel<0, 2><<<grid, dim3(kWave), 0, stream>>>(a);
@@ -957,6 +966,7 @@ void split_pack(const float* src, std::int64_t ld, bool transpose, int rows, int
   const SplitArgs a{src, ld, dst, static_cast<std::int64_t>(rows_pad) * cols_pad, rows, cols, rows_pad, cols_pad / kFrag,
                     src_fmt};
   const dim3 grid(grid_of(static_cast<std::int64_t>(rows_pad) * a.col_groups, kWave, "split_pack"));
+  clear_launch_error();
 #define MI_SPLIT(T, P, F, R)                                                                  \
   do {                                                                                        \
     if (pieces == P) split_pack_kernel<T, P, F, R><<<grid, dim3(kWave), 0, stream>>>(a);        \
@@ -995,6 +1005,7 @@ void piece_gemm(const std::uint16_t* a, std::int64_t a_stride, const std::uint16
   const PieceGemmArgs g{a, a_stride, b, b_stride, out, ldo, k_pad / kFrag, m_rows, n_cols,
                         static_cast<int>(round_up(n_cols, kTileN) / kTileN), out_fmt};
   const dim3 grid(grid_of(static_cast<std::int64_t>(round_up(m_rows, kTileM) / kTileM) * g.n_tiles, 1, "piece_gemm"));
+  clear_launch_error();
 #define MI_GEMM(P, S, F, R)                                                              \
   do {                                                                                  \
     if (pieces == P) piece_gemm_kernel<P, S, F, R><<<grid, dim3(kWave), 0, stream>>>(g);  \
@@ -1020,6 +1031,7 @@ void softmax_pack(const float* s, std::int64_t lds, int rows, int l, float scale
   if (rows <= 0) return;
   const SoftmaxArgs a{s, lds, p, p_stride, l, l_pad, scale};
   const dim3 grid(static_cast<unsigned>(rows));
+  clear_launch_error();
   if (pieces == 1 && round == 2) softmax_pack_kernel<1, 2><<<grid, dim3(kWave), 0, stream>>>(a);
   else if (pieces == 1 && round == 1) softmax_pack_kernel<1, 1><<<grid, dim3(kWave), 0, stream>>>(a);
   else if (pieces == 1) softmax_pack_kernel<1, 0><<<grid, dim3(kWave), 0, stream>>>(a);
@@ -1042,6 +1054,7 @@ void gn_accumulate(const float* x, std::int64_t pixels, int c, void* accum, hipS
   const std::int64_t ppc = std::max<std::int64_t>(1, kGnChunkElems / c);
   const GnAccumArgs aa{x, static_cast<u64*>(accum), pixels, ppc, c, cpg, x_fmt};
   const dim3 grid(grid_of(pixels, ppc, "gn_accumulate"));
+  clear_launch_error();
   if (x_fmt == 2) gn_accumulate_kernel<2><<<grid, dim3(kWave), 0, stream>>>(aa);
   else if (x_fmt == 1) gn_accumulate_kernel<1><<<grid, dim3(kWave), 0, stream>>>(aa);
   else gn_accumulate_kernel<0><<<grid, dim3(kWave), 0, stream>>>(aa);
@@ -1052,6 +1065,7 @@ void gn_finalize(void* accum, std::int64_t count_per_group, float eps, float* st
   require(count_per_group > 0 && count_per_group <= (std::int64_t{1} << 30), "gn_finalize",
           "a group may hold up to 2^30 elements");
   const GnFinalizeArgs fa{static_cast<const u64*>(accum), stats, 1.0 / static_cast<double>(count_per_group), static_cast<double>(eps)};
+  clear_launch_error();
   gn_finalize_kernel<<<dim3(1), dim3(kWave), 0, stream>>>(fa);
   check_launch("gn_finalize");
 }
@@ -1074,6 +1088,7 @@ void group_norm_apply(const float* x, float* y, std::int64_t pixels, int c, cons
   const GnApplyArgs a{x, y, stats, gamma, beta, pixels * c / 4, c, c / kGroups, silu ? 1 : 0};
   if (a.quads == 0) return;
   const dim3 grid(grid_of(a.quads, kWave, "group_norm_apply"));
+  clear_launch_error();
   if (x_fmt == 2) gn_apply_kernel<2><<<grid, dim3(kWave), 0, stream>>>(a);
   else if (x_fmt == 1) gn_apply_kernel<1><<<grid, dim3(kWave), 0, stream>>>(a);
   else gn_apply_kernel<0><<<grid, dim3(kWave), 0, stream>>>(a);
@@ -1085,6 +1100,7 @@ void latent_unpack(const float* z, const float* scale, const float* mean, float*
   require(h > 0 && w > 0, "latent_unpack", "empty latent grid");
   const UnpackArgs a{z, scale, mean, y, 128ll * h * w, h, w};
   const dim3 grid(grid_of(a.count, kWave, "latent_unpack"));
+  clear_launch_error();
   if (y_fmt == 2) latent_unpack_kernel<2><<<grid, dim3(kWave), 0, stream>>>(a);
   else if (y_fmt == 1) latent_unpack_kernel<1><<<grid, dim3(kWave), 0, stream>>>(a);
   else latent_unpack_kernel<0><<<grid, dim3(kWave), 0, stream>>>(a);
@@ -1093,6 +1109,7 @@ void latent_unpack(const float* z, const float* scale, const float* mean, float*
 
 void rgb8(const float* x, std::uint8_t* rgb, std::int64_t n, hipStream_t stream) {
   if (n <= 0) return;
+  clear_launch_error();
   rgb8_kernel<<<dim3(grid_of(n, kWave, "rgb8")), dim3(kWave), 0, stream>>>(Rgb8Args{x, rgb, n});
   check_launch("rgb8");
 }

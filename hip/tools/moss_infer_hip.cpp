@@ -771,7 +771,7 @@ int run(Args a, std::string* report_doc = nullptr) {
   g.sampler = a.sampler;
   g.eta = static_cast<float>(a.eta);
   g.s_noise = static_cast<float>(a.s_noise);
-  g.seed = seed < 0 ? static_cast<std::uint64_t>(std::random_device{}()) : static_cast<std::uint64_t>(seed);
+  g.seed = seed;  // `seed` is unsigned and was already randomized above for a negative CLI seed
   g.cfg_truncation = static_cast<float>(a.cfg_truncation);
   g.memory_mode = a.mode == "min_memory" ? mi::hip::MemoryMode::kMinMemory
                   : a.mode == "balanced" ? mi::hip::MemoryMode::kBalanced

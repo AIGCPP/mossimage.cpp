@@ -431,13 +431,22 @@ void int8_gemm(hip_block::bf16_bits* y, std::int64_t ldy, const std::int8_t* x, 
   constexpr int bm = 128, bn = 128;
   const int gx = (m + bm - 1) / bm;
   const int gy = (n + bn - 1) / bn;
+  const bool rdna2 = device_is_rdna2();
   for (int x0 = 0; x0 < gx; x0 += kChunk) {
     const int xn = std::min(kChunk, gx - x0);
     a.m_block0 = x0;
     dim3 grid(gy, xn, 1);  // x = N blocks, y = M blocks (matches the kernel's grouped ordering)
+    // A successful launch does not clear an earlier HIP error. Clear it immediately before the launch so the check
+    // below can only report this launch, not a sticky error from an unrelated earlier API call.
+    (void)hipGetLastError();
     // Deep K: the 128-thread 4x4 fragment grid has the highest matrix density and the LDS reads are amortised. Shallow
     // K: the 512-thread 2x2 grid yields more blocks to interleave across the GPU's WGPs. RDNA2 runs the VALU tile.
-    if (device_is_rdna2()) {
+    if (rdna2) {
+      // int8_gemm_valu is a __builtin_trap() stub in every non-RDNA2 code object. Fail on the host if this build has
+      // no gfx103x target rather than reaching that trap on a cross-arch launch.
+      const std::string targets = build_target();
+      if (targets.find("gfx103") == std::string::npos)
+        throw std::runtime_error("hip_block::int8_gemm: RDNA2 VALU kernel is not in this build (" + targets + ")");
       hip_block::int8_gemm_valu<<<grid, 256, 0, stream>>>(a, xn);
     } else if (deep) {
       // Model GEMMs have K a multiple of 16, so keep the original single-predicate WMMA staging path there and only
@@ -452,9 +461,9 @@ void int8_gemm(hip_block::bf16_bits* y, std::int64_t ldy, const std::int8_t* x, 
       else
         hip_block::int8_gemm_tiled<128, 128, 64, 4, 4, 2, 2, false><<<grid, 512, 0, stream>>>(a, xn);
     }
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("hip_block::int8_gemm: ") + hipGetErrorString(e));
   }
-  const hipError_t e = hipGetLastError();
-  if (e != hipSuccess) throw std::runtime_error(std::string("hip_block::int8_gemm: ") + hipGetErrorString(e));
 }
 
 }  // namespace mi::hip

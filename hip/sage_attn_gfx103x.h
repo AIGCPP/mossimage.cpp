@@ -29,7 +29,8 @@ struct Gfx103xAttnArgs {
 };
 
 // Run one sequence's attention on the current RDNA2 device. The caller must select this path only on RDNA2
-// (device_is_rdna2()); non-AMD builds throw and a non-RDNA2 AMD code object traps instead of producing zeros.
+// (device_is_rdna2()); non-AMD builds throw, and the launcher rejects a non-RDNA2 device with std::runtime_error
+// before the non-RDNA2 trap stub can be reached.
 void gfx103x_attn(const Gfx103xAttnArgs& a, hipStream_t stream);
 
 // Convert the bf16 V rows of b.qkv + 2*kDim to fp16 bits in the layout above. cu is cu_seqlens on the device.

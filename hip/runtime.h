@@ -123,6 +123,7 @@ class Stream {
 
  private:
   hipStream_t s_ = nullptr;
+  int device_ = 0;  // the device current at construction
 };
 
 class Event {
@@ -141,6 +142,7 @@ class Event {
 
  private:
   hipEvent_t e_ = nullptr;
+  int device_ = 0;  // the device current at construction
 };
 
 // Asynchronous copy on `stream`, ordered with that stream only: other streams order against it with Events. Host

@@ -100,8 +100,9 @@ __global__ __launch_bounds__(256) void gemm_tiled(const Bf16GemmArgs a) {
     }
   };
   float acc[TM][TN] = {};
+  // Only buffer 0 is prefetched here. The loop's k0 = 0 iteration stages tile 1 into the other buffer; doing it here
+  // as well would load the same operands twice. The barrier below still orders both operands before the first MMA.
   load_tile(0, 0);
-  if (BK < a.k) load_tile(1, BK);
   __syncthreads();
 
   using v8h = _Float16 __attribute__((ext_vector_type(8)));
@@ -337,6 +338,9 @@ void bf16_gemm_tiled(bf16* c, std::int64_t ldc, const bf16* a, std::int64_t lda,
     const int xn = x0 + kChunk < gx ? kChunk : gx - x0;
     args.m_block0 = x0;
     dim3 grid(gy, xn, 1);
+    // Clear an earlier sticky error immediately before this chunk's launch, so the post-launch check below can only
+    // report that launch.
+    (void)hipGetLastError();
     if (rdna2) {
       if (tail)
         gemm_tiled<128, 128, 128, 2, 2, 4, 4, true><<<grid, 256, 0, stream>>>(args);
@@ -353,9 +357,9 @@ void bf16_gemm_tiled(bf16* c, std::int64_t ldc, const bf16* a, std::int64_t lda,
       else
         gemm_tiled<128, 128, 64, 4, 4, 2, 2, false><<<grid, 512, 0, stream>>>(args);
     }
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("bf16_gemm_tiled: ") + hipGetErrorString(e));
   }
-  const hipError_t e = hipGetLastError();
-  if (e != hipSuccess) throw std::runtime_error(std::string("bf16_gemm_tiled: ") + hipGetErrorString(e));
 }
 
 }  // namespace mi::hip

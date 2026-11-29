@@ -764,6 +764,7 @@ void rms_norm(const NormArgs& p, hipStream_t stream) {
   const TeNormArgs a{p.x,        p.ldx,  p.hsx,    p.out,     p.ldo, p.hso,
                      p.weight,   p.gate, p.ldg,    p.hsg,     p.rope, p.rope_ld,
                      p.d,        reduce_threads(rows, p.d), static_cast<float>(rows) / static_cast<float>(rows * p.d), p.eps};
+  clear_launch_error();
   te_rms_norm_kernel<<<dim3(static_cast<unsigned>(p.tokens), static_cast<unsigned>(p.heads)), dim3(kWave), 0, stream>>>(a);
   check_launch("te::rms_norm");
 }
@@ -773,6 +774,7 @@ void rope_table(bf16_bits* out, std::int64_t rows, hipStream_t stream) {
   RopeArgs a{};
   a.out = out;
   for (int i = 0; i < 32; ++i) std::memcpy(&a.inv_freq[i], &kRopeInvFreqBits[i], 4);
+  clear_launch_error();
   te_rope_table_kernel<<<dim3(static_cast<unsigned>(rows)), dim3(kWave), 0, stream>>>(a);
   check_launch("te::rope_table");
 }
@@ -781,6 +783,7 @@ void conv_silu(const bf16_bits* x, std::int64_t ldx, const bf16_bits* w, bf16_bi
                const std::int32_t* cu, int seqs, std::int64_t tokens, hipStream_t stream) {
   if (tokens == 0) return;
   const ConvArgs a{x, ldx, w, y, ldy, cu, seqs};
+  clear_launch_error();
   te_conv_silu_kernel<<<dim3(static_cast<unsigned>(tokens), kGdnConvDim / (kWave * kConvVec)), dim3(kWave), 0, stream>>>(a);
   check_launch("te::conv_silu");
 }
@@ -789,6 +792,7 @@ void gates(const bf16_bits* ba, std::int64_t ldba, const bf16_bits* a_log, const
            bf16_bits* beta, std::int64_t tokens, hipStream_t stream) {
   if (tokens == 0) return;
   const GatesArgs a{ba, ldba, a_log, dt_bias, g, beta};
+  clear_launch_error();
   te_gates_kernel<<<dim3(static_cast<unsigned>(tokens)), dim3(kWave), 0, stream>>>(a);
   check_launch("te::gates");
 }
@@ -836,12 +840,16 @@ void gated_delta_rule(const bf16_bits* qkv, std::int64_t ld, const float* g, con
   if (tokens == 0 || max_len == 0) return;
   const GdnArgs a{qkv, ld, g, beta, cu, tokens, out, ws};
   const unsigned chunks = static_cast<unsigned>((max_len + kGdnChunk - 1) / kGdnChunk), s = static_cast<unsigned>(seqs);
+  clear_launch_error();
   te_gdn_qk_kernel<<<dim3(static_cast<unsigned>(tokens), kGdnKeyHeads), dim3(kWave), 0, stream>>>(a);
   check_launch("te::gated_delta_rule (q, k)");
+  clear_launch_error();
   te_gdn_chunk_kernel<<<dim3(chunks, kGdnValueHeads * (kGdnChunk / kChunkRows), s), dim3(kWave), 0, stream>>>(a);
   check_launch("te::gated_delta_rule (chunk)");
+  clear_launch_error();
   te_gdn_solve_kernel<<<dim3(chunks, kGdnValueHeads * (2 * kGdnHeadDim / kSolveCols), s), dim3(kWave), 0, stream>>>(a);
   check_launch("te::gated_delta_rule (solve)");
+  clear_launch_error();
   te_gdn_state_kernel<<<dim3(kGdnHeadDim / kStateCols, kGdnValueHeads, s), dim3(kWave), 0, stream>>>(a);
   check_launch("te::gated_delta_rule (state)");
 }
@@ -855,6 +863,7 @@ void causal_attention(const AttentionArgs& p, hipStream_t stream) {
   const TeAttnArgs a{p.q,   p.k,   p.v,   p.o,   p.gate, p.ldq, p.ldk, p.ldv,      p.ldo,
                      p.ldg, p.hsq, p.hsk, p.hsv, p.hso,  p.hsg, p.cu,  p.kv_group, static_cast<float>(static_cast<double>(p.scale) * kLog2e)};
   const dim3 grid(grid_of(p.max_seqlen, kTeAttnTileM), static_cast<unsigned>(p.batch), static_cast<unsigned>(p.heads));
+  clear_launch_error();
   te_attention_kernel<<<grid, dim3(kWave), 0, stream>>>(a);
   check_launch("te::causal_attention");
 }
@@ -864,6 +873,7 @@ void silu_mul(const bf16_bits* gu, std::int64_t ldg, bf16_bits* out, std::int64_
   require(cols % kMulVec == 0, "silu_mul", "cols must be a multiple of 8");
   if (rows == 0 || cols == 0) return;
   const SiluMulArgs a{gu, ldg, out, ldo, cols};
+  clear_launch_error();
   te_silu_mul_kernel<<<dim3(static_cast<unsigned>(rows), grid_of(cols, kWave * kMulVec)), dim3(kWave), 0, stream>>>(a);
   check_launch("te::silu_mul");
 }
@@ -876,6 +886,7 @@ void gemm_packed(bf16_bits* out, std::int64_t ldo, const bf16_bits* xp, const bf
   if (m == 0 || n == 0) return;
   const Blocking bl = blocking_of(m, n, k, kGemmTileM, kGemmTileN, kGemmTileN);
   const GemmArgs a{out, ldo, nullptr, 0, nullptr, 0, nullptr, m, n, k, bl.bm, bl.bn, xp, wp, nullptr, 0};
+  clear_launch_error();
   gemm_kernel<Epilogue::kPlain><<<dim3(bl.workgroups), dim3(kWave), 0, stream>>>(a);
   check_launch("te::gemm_packed");
 }
@@ -886,6 +897,7 @@ void gemm_packed_residual(bf16_bits* residual, std::int64_t ldr, const bf16_bits
   if (m == 0 || n == 0) return;
   const Blocking bl = blocking_of(m, n, k, kGemmTileM, kGemmTileN, kGemmTileN);
   const GemmArgs a{residual, ldr, nullptr, 0, nullptr, 0, ones, m, n, k, bl.bm, bl.bn, xp, wp, nullptr, 0};
+  clear_launch_error();
   gemm_kernel<Epilogue::kGatedResidual><<<dim3(bl.workgroups), dim3(kWave), 0, stream>>>(a);
   check_launch("te::gemm_packed_residual");
 }

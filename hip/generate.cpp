@@ -117,9 +117,8 @@ struct Engine::State {
 
 Engine::Engine(Device& device) : state_(std::make_unique<State>(device)) {
   // MI_HIP_KEEP_TE_RESIDENT keeps the encoder across runs for very short generations where its ~5 s rebuild costs
-  // more than the few seconds the sampling loop saves. MI_HIP_FREE_TE_AFTER_ENCODE is the old opt-in alias.
+  // more than the few seconds the sampling loop saves. Freeing after each encode is the default.
   if (std::getenv("MI_HIP_KEEP_TE_RESIDENT") != nullptr) state_->release_te_after_run = false;
-  else if (std::getenv("MI_HIP_FREE_TE_AFTER_ENCODE") != nullptr) state_->release_te_after_run = true;
 }
 Engine::~Engine() = default;
 bool Engine::loaded() const noexcept { return state_->loaded; }
@@ -558,8 +557,8 @@ GenerateResult Engine::run(const GenerateRequest& r) {
     }
     out.te_skipped = missing.empty();
     if (!missing.empty() && !state.te) {
-      // A previous run freed the encoder (one-shot path, or MI_HIP_FREE_TE_AFTER_ENCODE). Rebuild it with the same
-      // options so an Engine reused for another generation stays correct.
+      // A previous run freed the encoder (the default after each encode). Rebuild it with the same options so an
+      // Engine reused for another generation stays correct.
       const double t0 = now_s();
       state.te.emplace(device, component_path(state.config, state.config.te_file, "text_encoder"), state.te_options);
       own_te_load_s = now_s() - t0;

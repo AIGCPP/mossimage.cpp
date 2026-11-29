@@ -150,6 +150,7 @@ void launch_gemm(const char* op, bf16_bits* out, std::int64_t ldo, const bf16_bi
   if (m == 0 || n == 0) return;
   const Blocking bl = blocking_of(m, n, k, kGemmTileM, kGemmTileN, kGemmTileN);
   const GemmArgs a{out, ldo, x, ldx, w, ldw, bias, m, n, k, bl.bm, bl.bn, nullptr, nullptr, nullptr, 0};
+  clear_launch_error();
   gemm_kernel<kEpilogue><<<dim3(bl.workgroups), dim3(kWave), 0, stream>>>(a);
   check_launch(op);
 }
@@ -172,12 +173,14 @@ void rms_norm(const bf16_bits* x, std::int64_t ldx, const bf16_bits* weight, bf1
   if (rows == 0) return;
   const PlainNormArgs a{x, ldx, weight, out, ldo, d, torch_threads_per_row(rows, d),
                         static_cast<float>(rows) / static_cast<float>(rows * d), row_stats};
+  clear_launch_error();
   rms_norm_kernel<<<dim3(static_cast<unsigned>(rows)), dim3(kWave), 0, stream>>>(a);
   check_launch("rms_norm");
 }
 
 void silu(const bf16_bits* x, bf16_bits* out, std::int64_t n, hipStream_t stream) {
   if (n == 0) return;
+  clear_launch_error();
   silu_kernel<<<dim3(grid_of(n, kWave)), dim3(kWave), 0, stream>>>(UnaryArgs{x, out, n});
   check_launch("silu");
 }
@@ -186,6 +189,7 @@ void situ_glu(const bf16_bits* up_gate, std::int64_t ld, bf16_bits* out, std::in
               hipStream_t stream) {
   if (rows == 0 || f == 0) return;
   const SituGluArgs a{up_gate, ld, out, ldo, f};
+  clear_launch_error();
   situ_glu_kernel<<<dim3(static_cast<unsigned>(rows), grid_of(f, kSituColsPerWave)), dim3(kWave), 0, stream>>>(a);
   check_launch("situ_glu");
 }
@@ -199,6 +203,7 @@ void rope_table(bf16_bits* out, int height, int width, int text_length, hipStrea
   if (n == 0) return;
   RopeArgs a{out, hw, width, text_length, static_cast<float>((height - 1) / 2.0), static_cast<float>((width - 1) / 2.0), {}};
   for (int i = 0; i < 16; ++i) std::memcpy(&a.bands[i], &kBandBits[i], sizeof(float));
+  clear_launch_error();
   rope_table_kernel<<<dim3(static_cast<unsigned>(n)), dim3(kWave), 0, stream>>>(a);
   check_launch("rope_table");
 }
@@ -217,6 +222,7 @@ void latents_to_tokens(const float* lat, bf16_bits* tokens, int c, int hw, hipSt
   const std::int64_t n = static_cast<std::int64_t>(c) * hw;
   if (n <= 0) return;
   const std::int64_t wanted = (n + 255) / 256;
+  clear_launch_error();
   latents_to_tokens_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(
       lat, tokens, c, hw);
   check_launch("latents_to_tokens");
@@ -257,6 +263,7 @@ void cfg_velocity_euler(float* lat, const bf16_bits* pred, int c, int hw, float 
   if (n <= 0) return;
   const CfgEulerArgs a{lat, pred, c, hw, cfg, h, use_cfg};
   const std::int64_t wanted = (n + 255) / 256;
+  clear_launch_error();
   cfg_euler_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(a);
   check_launch("cfg_velocity_euler");
 }
@@ -278,6 +285,7 @@ void cache_vec(const bf16_bits* x, const bf16_bits* y, bf16_bits* out, std::int6
   if (n <= 0) return;
   const CacheVecArgs a{x, y, out, sub};
   const std::int64_t wanted = (n + 255) / 256;
+  clear_launch_error();
   cache_vec_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(a, n);
   check_launch("cache_vec");
 }
@@ -315,7 +323,9 @@ __global__ void cache_diff_finish(const float* partials, float* sums, int blocks
 void cache_diff(const bf16_bits* r, const bf16_bits* prev, float* partials, float* sums, int blocks, std::int64_t n,
                 hipStream_t stream) {
   if (n <= 0 || blocks <= 0) return;
+  clear_launch_error();
   cache_diff_partial<<<dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream>>>(r, prev, partials, n);
+  clear_launch_error();
   cache_diff_finish<<<dim3(1), dim3(1), 0, stream>>>(partials, sums, blocks);
   check_launch("cache_diff");
 }

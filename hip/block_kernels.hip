@@ -433,6 +433,7 @@ void pack_fragments(bf16_bits* to, const bf16_bits* from, std::int64_t ld, std::
   if (rows_padded == 0 || cols == 0) return;
   if (cols % kFrag != 0) throw std::runtime_error("pack_fragments: cols must be a multiple of 16");
   const PackArgs a{to, from, ld, rows, cols / kFrag};
+  clear_launch_error();
   pack_kernel<<<dim3(static_cast<unsigned>(cols / kFrag), grid_of(rows_padded, kFrag)), dim3(kWave), 0, stream>>>(a);
   check_launch("pack_fragments");
 }
@@ -443,6 +444,7 @@ void rms_norm_modulate(const bf16_bits* x, std::int64_t ldx, const bf16_bits* we
   if (rows == 0) return;
   const NormArgs a{x, ldx, weight, scale, shift, out, ldo, d,
                    static_cast<float>(rows) / static_cast<float>(rows * d)};
+  clear_launch_error();
   rms_norm_modulate_kernel<<<dim3(static_cast<unsigned>(rows)), dim3(kWave), 0, stream>>>(a);
   check_launch("rms_norm_modulate");
 }
@@ -452,6 +454,7 @@ void gemm(bf16_bits* out, std::int64_t ldo, const bf16_bits* x, std::int64_t ldx
   if (m == 0 || n == 0) return;
   const Blocking bl = blocking_of(m, n, k, kGemmTileM, kGemmTileN, kGemmTileN);
   const GemmArgs a{out, ldo, x, ldx, w, ldw, nullptr, m, n, k, bl.bm, bl.bn, nullptr, nullptr, lora_delta, ldl};
+  clear_launch_error();
   gemm_kernel<Epilogue::kPlain><<<dim3(bl.workgroups), dim3(kWave), 0, stream>>>(a);
   check_launch("gemm");
 }
@@ -471,6 +474,7 @@ void qk_norm_rope(bf16_bits* qkv, std::int64_t ld, std::int64_t tokens, int head
   constexpr std::int64_t kChunk = 8192;
   for (std::int64_t s = 0; s < total; s += kChunk) {
     const std::int64_t xn = total - s < kChunk ? total - s : kChunk;
+    clear_launch_error();
     qk_norm_rope_kernel<<<dim3(static_cast<unsigned>(xn)), dim3(kWave), 0, stream>>>(a, s);
   }
   check_launch("qk_norm_rope");
@@ -483,6 +487,7 @@ void attention(const AttentionArgs& p, hipStream_t stream) {
                    p.ldo, p.hsq, p.hsk, p.hsv, p.hso,  p.cu_q, p.cu_k,
                    static_cast<float>(static_cast<double>(p.scale) * kLog2e), p.packed};
   const dim3 grid(grid_of(p.max_seqlen, kAttnTileM), static_cast<unsigned>(p.batch), static_cast<unsigned>(p.heads));
+  clear_launch_error();
   attention_kernel<<<grid, dim3(kWave), 0, stream>>>(a);
   check_launch("attention");
 }
@@ -492,6 +497,7 @@ void gemm_gated_residual(bf16_bits* residual, std::int64_t ldr, const bf16_bits*
   if (m == 0 || n == 0) return;
   const Blocking bl = blocking_of(m, n, k, kGemmTileM, kGemmTileN, kGemmTileN);
   const GemmArgs a{residual, ldr, x, ldx, w, ldw, gate, m, n, k, bl.bm, bl.bn, nullptr, nullptr, lora_delta, ldl};
+  clear_launch_error();
   gemm_kernel<Epilogue::kGatedResidual><<<dim3(bl.workgroups), dim3(kWave), 0, stream>>>(a);
   check_launch("gemm_gated_residual");
 }
@@ -501,6 +507,7 @@ void gemm_situ_glu(bf16_bits* out, std::int64_t ldo, const bf16_bits* x, std::in
   if (m == 0 || f == 0) return;
   const Blocking bl = blocking_of(m, f, k, kSituTileM, kSituTileF, 2 * kSituTileF);
   const GemmArgs a{out, ldo, x, ldx, w_up_gate, ldw, nullptr, m, f, k, bl.bm, bl.bn, nullptr, nullptr, lora_delta, ldl};
+  clear_launch_error();
   gemm_situ_kernel<<<dim3(bl.workgroups), dim3(kWave), 0, stream>>>(a);
   check_launch("gemm_situ_glu");
 }
@@ -522,6 +529,7 @@ void packed_gemm_plain(bf16_bits* out, std::int64_t ldo, const bf16_bits* x, std
   pack_fragments(b.pack, x, ldx, b.tokens, pack_rows(b.tokens), k, stream);
   const Blocking bl = blocking_of(b.tokens, n, k, kGemmTileM, kGemmTileN, kGemmTileN);
   const GemmArgs a{out, ldo, nullptr, 0, nullptr, 0, nullptr, b.tokens, n, k, bl.bm, bl.bn, b.pack, wp, lora_delta, ldl};
+  clear_launch_error();
   gemm_kernel<Epilogue::kPlain><<<dim3(bl.workgroups), dim3(kWave), 0, stream>>>(a);
   check_launch("gemm (packed)");
 }
@@ -530,6 +538,7 @@ void packed_gemm_gated(bf16_bits* residual, std::int64_t ldr, const bf16_bits* x
   pack_fragments(b.pack, x, ldx, b.tokens, pack_rows(b.tokens), k, stream);
   const Blocking bl = blocking_of(b.tokens, n, k, kGemmTileM, kGemmTileN, kGemmTileN);
   const GemmArgs a{residual, ldr, nullptr, 0, nullptr, 0, gate, b.tokens, n, k, bl.bm, bl.bn, b.pack, wp, lora_delta, ldl};
+  clear_launch_error();
   gemm_kernel<Epilogue::kGatedResidual><<<dim3(bl.workgroups), dim3(kWave), 0, stream>>>(a);
   check_launch("gemm_gated_residual (packed)");
 }
@@ -538,6 +547,7 @@ void packed_gemm_situ(bf16_bits* out, std::int64_t ldo, const bf16_bits* x, std:
   pack_fragments(b.pack, x, ldx, b.tokens, pack_rows(b.tokens), k, stream);
   const Blocking bl = blocking_of(b.tokens, f, k, kSituTileM, kSituTileF, 2 * kSituTileF);
   const GemmArgs a{out, ldo, nullptr, 0, nullptr, 0, nullptr, b.tokens, f, k, bl.bm, bl.bn, b.pack, wp, lora_delta, ldl};
+  clear_launch_error();
   gemm_situ_kernel<<<dim3(bl.workgroups), dim3(kWave), 0, stream>>>(a);
   check_launch("gemm_situ_glu (packed)");
 }
@@ -546,6 +556,7 @@ void packed_gemm_situ(bf16_bits* out, std::int64_t ldo, const bf16_bits* x, std:
 void pack_attention(const BlockBuffers& b, hipStream_t stream) {
   const PackAttnArgs a{b.pack_attn, b.qkv, 3 * kDim, b.cu_seqlens, 3 * kDim / kFrag};
   const unsigned groups = static_cast<unsigned>((b.max_seqlen + kAttentionStepN - 1) / kAttentionStepN * (kAttentionStepN / kFrag));
+  clear_launch_error();
   pack_attention_kernel<<<dim3(3 * kDim / kFrag, groups, static_cast<unsigned>(b.batch)), dim3(kWave), 0, stream>>>(a);
   check_launch("pack_attention");
 }
