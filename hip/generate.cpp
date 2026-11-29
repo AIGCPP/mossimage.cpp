@@ -251,8 +251,14 @@ DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, st
     if (const auto it = cache.find(key); it != cache.end()) return it->second;
     try {
       const st::Index probe(path);
-      const std::string qkv = "layers.0.proj.qkv.weight";
-      const bool value = probe.has(qkv) ? probe.at(qkv).dtype == "I8" : probe.at("layers.0.proj.q.weight").dtype == "I8";
+      // True only when every block is INT8. A mixed file must use the larger bf16 block size for budgeting, otherwise
+      // later bf16 resident blocks can exceed the room reserved for them.
+      bool value = true;
+      for (int l = 0; l < kDiTLayers && value; ++l) {
+        const std::string qkv = "layers." + std::to_string(l) + ".proj.qkv.weight";
+        const std::string q = "layers." + std::to_string(l) + ".proj.q.weight";
+        value = probe.has(qkv) ? probe.at(qkv).dtype == "I8" : probe.at(q).dtype == "I8";
+      }
       return cache.emplace(key, value).first->second;
     } catch (...) {
       return cfg.int8_dit;
@@ -406,8 +412,10 @@ GenerateResult Engine::run(const GenerateRequest& r) {
   const bool cfg = r.cfg != 1.0f;
   if (cfg && r.uncond_ids.empty()) fail("the negative prompt has no tokens");
   const bool slg_enabled = r.slg.any() && r.slg_scale > 0;
-  if (slg_enabled && !(r.slg_start >= 0 && r.slg_start < r.slg_stop && r.slg_stop <= 1)) {
-    fail("SLG needs 0 <= slg_start < slg_stop <= 1");
+  // CUDA accepts an empty window (start == stop) as effectively off; keep that parity. The step condition below
+  // uses a half-open interval, so an empty window simply never enables the SLG row.
+  if (slg_enabled && !(r.slg_start >= 0 && r.slg_start <= r.slg_stop && r.slg_stop <= 1)) {
+    fail("SLG needs 0 <= slg_start <= slg_stop <= 1");
   }
   const bool explicit_tile = std::getenv("MI_HIP_VAE_BAND_TILE_PX") != nullptr;
   const auto report = [&](const char* stage, int done, int total) {
@@ -579,8 +587,8 @@ GenerateResult Engine::run(const GenerateRequest& r) {
       out.text_encoder_load_s = own_te_load_s;  // 0 when the weights were already resident
       report("text encoder", 1, 1);
       if (state.release_te_after_run) {
-        // Drop the TE's large pinned host image and device staging before the sampling loop. On APUs that back device
-        // allocations from shared RAM, holding it makes every step measurably slower (~9% at 1536x1024 here). A 50-step
+        // Drop the TE's device weight buffers and streams before the sampling loop; on APUs that back device
+        // allocations from shared RAM they would otherwise compete with the DiT's weights and activations. A 50-step
         // run saves far more than the ~5 s a later prompt spends rebuilding the encoder.
         state.te.reset();
         device.synchronize();
@@ -611,9 +619,8 @@ GenerateResult Engine::run(const GenerateRequest& r) {
     report("encode", 1, 1);
   }
 
-  // The replacement step embedder and the DiT are owned by the resident state.
-  std::optional<TimeEmbedding>& time_embedding = state.time_embedding;
-  (void)time_embedding;  // the DiT already holds the pointer; kept here for the report below
+  // The replacement step embedder and the DiT are owned by the resident state; the DiT holds the step embedder's
+  // pointer, so there is nothing to pass here.
 
   // DiT: resident, the text refiner once per prompt, then the steps.
   {
@@ -715,10 +722,19 @@ GenerateResult Engine::run(const GenerateRequest& r) {
     }
     std::mt19937_64 rng(r.seed);
     std::normal_distribution<float> normal(0.0f, 1.0f);
+    // One pinned host buffer and one event for the whole run. DeviceBuffer::upload() would synchronize every device
+    // stream before and after each stochastic step; the event only waits for the previous copy to finish reading this
+    // buffer, and the copy itself stays ordered on the sampling stream.
+    hip::HostBuffer noise_host(bytes);
+    hip::Event noise_done;
+    bool noise_pending = false;
     const auto draw_noise = [&] {
-      std::vector<float> host(n);
-      for (float& v : host) v = normal(rng);
-      noise_dev.upload(host.data(), bytes);
+      if (noise_pending) noise_done.synchronize();
+      float* p = noise_host.as<float>();
+      for (std::size_t i = 0; i < n; ++i) p[i] = normal(rng);
+      copy_async(noise_dev.data(), noise_host.data(), bytes, st);
+      noise_done.record(st);
+      noise_pending = true;
     };
     // The DiT head emits bf16 velocities; convert and combine them into the sampler's prediction buffer. `slg_index`
     // is the head's row index of the optional SLG row (-1 when absent), matching CUDA's guide_prediction().
@@ -859,7 +875,10 @@ GenerateResult Engine::run(const GenerateRequest& r) {
             sampler::euler_denoised(lat_dev.as<float>(), cur, c[0], c[2], n, st);
           } else {
             sampler::heun_predict(lat_dev.as<float>(), cur, c[0], c[2], tmp1.as<float>(), tmp2.as<float>(), n, st);
-            const DeviceBuffer& head2 = dit.forward(tmp2, lh, lw, sigma_next * 1000.0f, slg ? slg_rows : rows);
+            // Keep the second evaluation's row set in sync with the first one's: with CFG truncation past the window
+            // only the cond row is needed, and combine() reads only that row anyway.
+            const DeviceBuffer& head2 = dit.forward(tmp2, lh, lw, sigma_next * 1000.0f,
+                                                    slg ? slg_rows : (guided ? rows : cond_rows));
             combine(head2, guided, slg_index, sigma_next, den2_dev.as<float>(), tmp2.as<float>());
             sampler::heun_correct(lat_dev.as<float>(), tmp1.as<float>(), tmp2.as<float>(), den2_dev.as<float>(), c[1],
                                   c[2], n, st);
@@ -903,7 +922,9 @@ GenerateResult Engine::run(const GenerateRequest& r) {
       }
       finish_step(s + 1);
     }
-    lat_dev.download(latents.data(), latents.size() * sizeof(float));
+    // All writes to lat_dev are on st; the device-wide synchronize below this block makes the bytes available to the
+    // host before the VAE reads them, so a second pair of device-wide barriers inside download() is redundant.
+    check(hipMemcpyAsync(latents.data(), lat_dev.data(), bytes, hipMemcpyDeviceToHost, st), "hipMemcpyAsync latents");
     out.denoise_s = now_s() - t0;
     sample_peak();
     out.latents = std::move(latents);

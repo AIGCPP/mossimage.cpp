@@ -476,8 +476,10 @@ void qk_norm_rope(bf16_bits* qkv, std::int64_t ld, std::int64_t tokens, int head
     const std::int64_t xn = total - s < kChunk ? total - s : kChunk;
     clear_launch_error();
     qk_norm_rope_kernel<<<dim3(static_cast<unsigned>(xn)), dim3(kWave), 0, stream>>>(a, s);
+    // Check each chunk before the next clear consumes its error; otherwise a failure in any but the last chunk is
+    // silently dropped and part of the joint tokens stays unnormalized.
+    check_launch("qk_norm_rope");
   }
-  check_launch("qk_norm_rope");
 }
 
 void attention(const AttentionArgs& p, hipStream_t stream) {

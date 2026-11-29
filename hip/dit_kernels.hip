@@ -325,9 +325,10 @@ void cache_diff(const bf16_bits* r, const bf16_bits* prev, float* partials, floa
   if (n <= 0 || blocks <= 0) return;
   clear_launch_error();
   cache_diff_partial<<<dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream>>>(r, prev, partials, n);
+  check_launch("cache_diff partial");  // check before the next clear, which would consume this launch's error
   clear_launch_error();
   cache_diff_finish<<<dim3(1), dim3(1), 0, stream>>>(partials, sums, blocks);
-  check_launch("cache_diff");
+  check_launch("cache_diff finish");
 }
 
 }  // namespace hip_block

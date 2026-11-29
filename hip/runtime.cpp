@@ -114,18 +114,25 @@ class DeviceScope {
  public:
   explicit DeviceScope(int device, bool throwing = true) {
     const hipError_t get = hipGetDevice(&previous_);
-    if (throwing) check(get, "hipGetDevice");
+    if (get != hipSuccess) {
+      if (throwing) check(get, "hipGetDevice");
+      return;  // no device to restore; never force device 0 when the query failed
+    }
+    have_previous_ = true;
     if (device != previous_) {
       const hipError_t set = hipSetDevice(device);
       if (throwing) check(set, "hipSetDevice");
     }
   }
-  ~DeviceScope() { (void)hipSetDevice(previous_); }
+  ~DeviceScope() {
+    if (have_previous_) (void)hipSetDevice(previous_);
+  }
   DeviceScope(const DeviceScope&) = delete;
   DeviceScope& operator=(const DeviceScope&) = delete;
 
  private:
   int previous_ = 0;
+  bool have_previous_ = false;
 };
 
 }  // namespace

@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <vector>
 
 #include "text_encoder.h"
 
@@ -154,7 +155,10 @@ struct TextEncoder::Impl {
   std::map<std::string, std::unique_ptr<st::File>> files;
   std::map<std::string, WeightSource> tensors;
   WeightSource embed{}, final_norm{};
-  HostBuffer dequant;    // dequantized I8 weights that stay on the host (embedding, final norm), as BF16
+  // Dequantized I8 weights that stay on the host, as bf16. Pageable: read_layer() only memcpys from it into pinned
+  // staging, so pinning the whole image would needlessly consume device-addressable memory on APUs (and in the
+  // host/exact-dequant modes that image is the entire ~10 GiB weight set).
+  std::vector<bf16> dequant;
   HostBuffer scales_host;
   DeviceBuffer scales_dev;
   DeviceBuffer i8dev;  // H2D staging for the int8 layer weights; one buffer, ordered by dequant_free
@@ -249,9 +253,10 @@ struct TextEncoder::Impl {
         host_i8_bytes += src.info->bytes;
       }
     }
-    dequant = HostBuffer(static_cast<std::size_t>(2 * host_i8_bytes));
+    // host_i8_bytes counts int8 bytes, which equals the number of bf16 elements after dequantization.
+    dequant.resize(static_cast<std::size_t>(host_i8_bytes));
     scales_host = HostBuffer(static_cast<std::size_t>(4 * scale_elems));
-    bf16* dq = dequant.as<bf16>();
+    bf16* dq = dequant.data();
     float* sch = scales_host.as<float>();
     std::vector<std::size_t> host_off(host_keys.size()), scale_off(dev_keys.size());
     std::size_t dq_off = 0, sc_off = 0;

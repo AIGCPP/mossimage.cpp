@@ -644,8 +644,9 @@ Args parse(const std::vector<std::string>& argv) {
     std::fprintf(stderr, "warning: the step-cache threshold has no effect without --step-cache fbcache\n");
   if (a.cfg == 1 && a.cfg_truncation != 1)
     std::fprintf(stderr, "warning: CFG truncation has no effect without CFG (cfg 1)\n");
-  if (a.slg_scale < 0 || a.slg_start < 0 || a.slg_stop > 1 || a.slg_start >= a.slg_stop) {
-    usage("--slg-scale must be nonnegative and 0 <= --slg-start < --slg-stop <= 1.");
+  // An empty window (start == stop) is allowed: the engine's half-open step test simply never enables SLG, as on CUDA.
+  if (a.slg_scale < 0 || a.slg_start < 0 || a.slg_stop > 1 || a.slg_start > a.slg_stop) {
+    usage("--slg-scale must be nonnegative and 0 <= --slg-start <= --slg-stop <= 1.");
   }
   if (a.direct_io && a.buffered_io) usage("--direct-io and --buffered-io contradict each other");
   return a;

@@ -68,8 +68,11 @@ int main(int argc, char** argv) {
   ds.upload(cu, sizeof(cu), reinterpret_cast<std::uint8_t*>(const_cast<std::int32_t*>(b.cu)) -
                                 reinterpret_cast<std::uint8_t*>(ds.data()));
   int8_attn_quantize(dq.as<bf16>(), 3 * dim, b, T, st);
-  const bool gfx103x = std::getenv("MI_I8ATTN_BACKEND") != nullptr &&
-                       std::string(std::getenv("MI_I8ATTN_BACKEND")) == "gfx103x";
+  // The WMMA int8 attention kernel is a trap stub on RDNA2, so select the gfx103x kernel there by default. The env
+  // variable still forces it on other devices (where it is rejected with a clear error) for cross-arch checking.
+  const bool gfx103x = device_is_rdna2() ||
+                       (std::getenv("MI_I8ATTN_BACKEND") != nullptr &&
+                        std::string(std::getenv("MI_I8ATTN_BACKEND")) == "gfx103x");
   // One closure for the actually selected backend. int8_attn_run is a trap on gfx103x, so the benchmark cannot call
   // it unconditionally; timing the selected path also keeps the number meaningful on both targets.
   DeviceBuffer dv_fp16;

@@ -171,7 +171,10 @@ int Dit::resident_blocks_for(std::uint64_t device_budget, std::uint64_t block_by
 
 Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const DitOptions& options)
     : device_(device), options_(options) {
-  if (std::getenv("MI_HIP_OP_TIME") != nullptr) options_.time_ops = true;  // perf diagnostics, off by default
+  if (std::getenv("MI_HIP_OP_TIME") != nullptr) {
+    options_.time_ops = true;  // perf diagnostics, off by default
+    print_ops_ = true;
+  }
   device_.make_current();
   file_index_ = std::make_unique<st::Index>(transformer_dir);
   const st::Index& index = *file_index_;
@@ -343,10 +346,13 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
          std::to_string(minimum_weight_bytes()) +
          " the DiT takes at least (its embedders, modulations and text refiner, and two block slots)");
   }
-  // Probe the first block's dtype once so the budget counts the real block size. An INT8 ConvRot block is about half
-  // a packed bf16 one; using the bf16 figure here would needlessly stream most of an INT8 model's blocks.
-  const bool first_block_int8 = index.at(qkv_names(0).front()).dtype == "I8";
-  const int resident = resident_blocks_for(options.device_budget, first_block_int8 ? kInt8.bytes : kBlock.bytes);
+  // Budget with the file's real block size. An INT8 ConvRot block is about half a packed bf16 one; using the bf16
+  // figure would needlessly stream most of an INT8 model's blocks. For a mixed file, stay conservative and use the
+  // larger bf16 size so a later bf16 block cannot exceed the budget reserved for it.
+  bool all_int8 = true;
+  for (int l = 0; l < kDiTLayers && all_int8; ++l)
+    all_int8 = index.at(qkv_names(l).front()).dtype == "I8";
+  const int resident = resident_blocks_for(options.device_budget, all_int8 ? kInt8.bytes : kBlock.bytes);
   // Only a resident bf16 block needs this (about 226 MiB), but it is written before the upload below, so allocate it up
   // front when there is at least one resident block. With resident == 0 it stays empty and is never touched.
   HostBuffer staging;
@@ -525,6 +531,9 @@ void Dit::begin_run(bool drain) {
   cache_skip_.clear();
   cache_length_.clear();
   cache_hw_ = 0;
+  // Shapes are reused within a run; a new generation rebuilds them. A long-lived server that generates at many sizes
+  // would otherwise keep a cu/rope buffer for every shape it ever saw until release().
+  shape_data_.clear();
   next_ring_ = 0;
   scratch_sync_pending_ = true;
   events_used_ = 0;
@@ -1049,6 +1058,9 @@ const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuf
   }
   mark(-1);
   if (options_.time_ops) {
+    // hipEventElapsedTime needs both events completed. All marks are on stream_, so wait for it before reading the
+    // intervals; otherwise the opt-in timing path throws "device not ready" instead of printing a breakdown.
+    stream_.synchronize();
     // Per op kind, then the waits for streamed copies, then the rest (time embedding, embedders, head) as the last entry.
     op_ms_.assign(hip_block::kBlockOps + 2, 0.0);
     for (std::size_t i = 1; i < events_used_; ++i) {
@@ -1056,7 +1068,7 @@ const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuf
       const double ms = static_cast<double>(events_[i]->elapsed_ms(*events_[i - 1]));
       op_ms_[static_cast<std::size_t>(what < 0 ? hip_block::kBlockOps + 1 : what)] += ms;
     }
-    if (std::getenv("MI_HIP_OP_TIME") != nullptr) {
+    if (print_ops_) {
       std::fprintf(stderr, "[op-time]");
       for (std::size_t i = 0; i < op_ms_.size(); ++i) std::fprintf(stderr, " %zu=%.0fms", i, op_ms_[i]);
       std::fprintf(stderr, "\n");

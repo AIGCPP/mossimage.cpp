@@ -116,14 +116,16 @@ and stay; its decode needs 1.5 GiB at 1024x1024, 3.0 GiB at 1456x1456 and 6.0 Gi
 those APUs.
 
 The DiT keeps as many of its 42 blocks on the device as fit beside the run's activations and a 0.5 GiB reserve: by
-default in the device's free memory, with `--vram-budget` within that budget less the VAE's weights. The other blocks
-are copied into one of two device slots while the block before them runs, every step. INT8 ConvRot blocks are read
+default in the device's free memory (or, when an APU reports little free, in that free memory plus a bounded shared-RAM
+allowance of half the device's total, capped at 8 GiB), with `--vram-budget` within that budget less the VAE's weights.
+Blocks are budgeted at their file's real size: an INT8 ConvRot block is ~108 MiB, a packed bf16 one ~226 MiB. The other
+blocks are copied into one of two device slots while the block before them runs, every step. INT8 ConvRot blocks are read
 from the safetensors file into an 8 x 16 MiB pinned ring on demand instead of being pinned in full (128 MiB plus one
 reused 108 MiB staging block rather than ~4.6 GiB, and a much faster load); bf16 blocks still keep a full pinned copy
 each (~0.21 GiB per block). The DiT's embedders, modulations and text refiner and the two slots stay on the
 device whatever the budget, about 1.03 GiB. For file-backed INT8 ConvRot blocks a streamed run gives the resident run's
-result bit for bit, since the same bytes are staged into the device slot (on the RX 9060 XT: whole runs at 512x512 with 5
-blocks resident and at 1024x1024 with 2 and 17). A bf16 DiT's resident blocks are packed into a pinned staging buffer
+result bit for bit, since the same bytes are staged into the device slot (measured on an RX 9060 XT with several
+resident-block counts). A bf16 DiT's resident blocks are packed into a pinned staging buffer
 and uploaded once at load; the streaming comparison above was measured on INT8 ConvRot models. With `--vram-budget`
 the VAE's decode must also fit in the budget.
 
@@ -144,8 +146,8 @@ On a Radeon RX 9060 XT (16 GiB), Base, 1024x1024, 50 steps, cfg 3:
 | Denoise | 4.24 s per step, 212 s |
 | VAE decode | 0.9 s |
 
-With `--vram-budget 6` (17 of 42 blocks on the device) a step takes 4.43 s, with `--vram-budget 3` (2 blocks) 4.57 s.
-A 512x512 step takes 0.71 s, a 1456x1456 step 14.3 s.
+Smaller `--vram-budget` values stream more blocks and cost a little more per step; the exact resident count depends on
+the file's block dtype. A 512x512 step takes 0.71 s, a 1456x1456 step 14.3 s.
 
 Against the official pipeline's golden case (fridge prompt, seed 42): the DiT's first step gives cosine 0.99998 on
 both the cond and the uncond row, the text encoder stays within 2.5 times torch's own kernel-swap noise on every

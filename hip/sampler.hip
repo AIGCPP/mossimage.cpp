@@ -5,6 +5,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 
@@ -28,13 +30,21 @@ unsigned blocks(std::int64_t n) {
   // same elements in the same order, so this is a safe segmentation rather than a change of results.
   int device = 0;
   const hipError_t get = hipGetDevice(&device);
-  int limit = 0;
-  const hipError_t attr =
-      get == hipSuccess ? hipDeviceGetAttribute(&limit, hipDeviceAttributeMaxGridDimX, device) : get;
-  if (attr == hipSuccess) {
-    if (limit > 0 && b > limit) b = limit;
+  if (get == hipSuccess) {
+    // The attribute does not change for a device; query it once per device instead of on every sampler launch.
+    static std::mutex mutex;
+    static std::map<int, int> limits;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = limits.find(device);
+    if (it == limits.end()) {
+      int limit = 0;
+      const hipError_t attr = hipDeviceGetAttribute(&limit, hipDeviceAttributeMaxGridDimX, device);
+      if (attr != hipSuccess) (void)hipGetLastError();  // a probe failure is not a kernel-launch failure
+      it = limits.emplace(device, attr == hipSuccess ? limit : 0).first;
+    }
+    if (it->second > 0 && b > it->second) b = it->second;
   } else {
-    (void)hipGetLastError();  // a probing failure must not be mistaken for a kernel-launch failure by run()
+    (void)hipGetLastError();
   }
   return static_cast<unsigned>(b);
 }

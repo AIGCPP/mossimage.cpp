@@ -164,9 +164,9 @@ class Engine {
   bool loaded() const noexcept;
   const LoadConfig& config() const noexcept;
   Device& device() noexcept;
-  // Free the text encoder after each encode (the default). Its large pinned host image otherwise sits in system RAM
-  // during the whole sampling loop and measurably slows every step on APUs with shared device memory. The next run
-  // rebuilds it from the stored options. MI_HIP_KEEP_TE_RESIDENT opts out for very short generations.
+  // Free the text encoder's device buffers after each encode (the default). Keeping them resident during sampling
+  // competes with the DiT's weights and activations on APUs with shared device memory. The next run rebuilds the
+  // encoder from the stored options. MI_HIP_KEEP_TE_RESIDENT opts out for very short generations.
   void set_release_te_after_run(bool on) noexcept;
 
   LoadInfo load(const LoadConfig& cfg, const LoadHint& hint = {});

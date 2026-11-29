@@ -168,8 +168,8 @@ int main(int argc, char** argv) {
     } else if (arg == "--time-ops") {
       options.time_ops = true;
     } else if (arg == "--row-major") {
-      // The tiled GEMM is the default and wins regardless of `packed`; to actually compare the legacy operands both
-      // switches have to be off.
+      // The tiled GEMM is the default and wins regardless of `packed`; to compare the row-major operands (the
+      // alternative to MI_HIP_TE_PACKED_GEMM's packed path) both switches have to be off.
       options.packed = false;
       options.tiled_gemm = false;
     } else if (arg == "--exact-dequant") {

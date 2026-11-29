@@ -211,6 +211,7 @@ class Dit {
   std::vector<int> event_what_;
   std::size_t events_used_ = 0;
   std::vector<double> op_ms_;
+  bool print_ops_ = false;  // MI_HIP_OP_TIME at construction; programmatic time_ops can be quiet
 };
 
 }  // namespace mi::hip
