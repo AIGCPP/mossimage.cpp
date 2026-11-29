@@ -4,7 +4,7 @@
 - The launcher spawns it and talks **JSON lines over stdin/stdout**. There are no ports, no firewall prompts and no extra dependencies.
 - It is built only on the public C API (`docs/c-api.md`), linked against `libmossinfer` when the shared library is built.
 - Source: `tools/server/main.cpp`. Target: `moss-server` (full builds; `cmake/modules/server.cmake`). Tests: `tests/server/test_protocol.py`.
-- The AMD backend has `moss-server-hip` (`hip/tools/moss_server_hip.cpp`): the same protocol and `done.report` layout backed by the native HIP engine. Its `hello.capabilities` marks CUDA-only features false, and `preload` / `release` are no-ops because no engine stays resident between generations. See [hip.md](hip.md).
+- The AMD backend has `moss-server-hip` (`hip/tools/moss_server_hip.cpp`): the same protocol and `done.report` layout backed by the native HIP engine. Its `hello.capabilities` marks CUDA-only features false. It keeps one resident engine like the CUDA server: `preload` loads its weights, `release` frees them without another `load`, and HIP reports no in-memory DiT copy. See [hip.md](hip.md).
 
 ```
 moss-server                     # speak the protocol on stdin/stdout

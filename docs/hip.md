@@ -22,9 +22,11 @@ moss-infer-hip --version
 
 `moss-server-hip` is the same engine as a JSON-lines sidecar: it speaks [the server protocol v2](server-protocol.md)
 on stdin/stdout with the same methods, events, error codes and `done.report` layout as the CUDA `moss-server`.
-Because the HIP backend creates a device per generation and keeps no engine resident, `preload` and `release` are
-honest no-ops, and the capabilities for CUDA-only machinery (control, references, components, GGUF, dataspace)
-are false.
+Like the CUDA server it keeps one resident engine: `preload` loads the text encoder, VAE and DiT weights and later
+generations with the same model configuration reuse them; `release` frees the device memory without dropping the
+engine, so the next generation reloads without another `load`. HIP keeps no in-memory DiT copy, so `release` reports
+`host_copy_bytes` 0 and `dit_host_copy` false. The capabilities for CUDA-only machinery (control, references,
+components, GGUF, dataspace) are false.
 
 ## Supported GPUs
 

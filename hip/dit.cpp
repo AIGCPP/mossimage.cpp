@@ -507,6 +507,24 @@ Dit::~Dit() {
   }
 }
 
+void Dit::begin_run(bool drain) {
+  // A previous generation that returned early may still have block copies in flight on the copy stream and kernels on
+  // the sample stream. Drain both before reusing the pinned ring slots. A completed run already drained them, so its
+  // next generation can skip the redundant synchronizations.
+  if (drain) {
+    copy_stream_.synchronize();
+    stream_.synchronize();
+  }
+  cache_valid_ = false;
+  cache_text_.clear();
+  cache_skip_.clear();
+  cache_length_.clear();
+  next_ring_ = 0;
+  scratch_sync_pending_ = true;
+  events_used_ = 0;
+  op_ms_.clear();
+}
+
 std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t rows, std::uint64_t hw, bool int8, bool lora,
                                     int lora_rank) {
   // x, y, attn [T, 3072]; qkv [T, 9216]; ffn [T, 8192]; rope [T, 128]; the packed GEMM input [T rounded up to 96, 8192]

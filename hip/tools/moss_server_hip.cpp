@@ -1,7 +1,8 @@
 // moss-server-hip: the HIP backend as a sidecar process for launchers. JSON lines over stdin/stdout, protocol v2
-// (docs/server-protocol.md). Unlike the CUDA server this backend has no persistent engine: every generation creates a
-// fresh HIP Device and frees it when the run ends. The protocol's shapes and error codes are the same, and the report
-// is the document moss-infer-hip --json-report writes.
+// (docs/server-protocol.md). Like the CUDA server it keeps one resident engine: weights loaded by preload or by the
+// first generation stay for later requests with the same model configuration, and release frees them without dropping
+// the engine. The protocol's shapes and error codes are the same, and the report is the document moss-infer-hip
+// --json-report writes.
 //
 // Threads: the main thread reads and answers requests; one job (generate, preload, release) runs on a worker thread, so
 // cancel and status are answered while it runs; inspect and check run on short-lived threads of their own. Every
@@ -580,6 +581,39 @@ struct GenConfig {
   int hires_width = 0, hires_height = 0, hires_steps = 0, preview_every = 1;
 };
 
+// What the resident HIP engine must load for a job. LoRAs are per-generate in this protocol, so they belong here and
+// a change in the adapter set reloads the DiT; the bundle's paths and budgets come from the load config.
+mi::hip::LoadConfig residency_config(const EngineConfig& e, const GenConfig& g) {
+  mi::hip::LoadConfig c;
+  c.model_dir = e.model;
+  c.dit_file = e.dit_file;
+  c.te_file = e.te_file;
+  c.vae_file = e.vae_file;
+  c.time_embedding_file = e.time_embedding;
+  c.vram_budget = static_cast<std::uint64_t>(std::max<std::int64_t>(0, e.vram_budget));
+  c.memory_mode = e.mode == "min_memory" ? mi::hip::MemoryMode::kMinMemory
+                  : e.mode == "balanced" ? mi::hip::MemoryMode::kBalanced
+                                         : mi::hip::MemoryMode::kMaxSpeed;
+  c.int8_dit = e.tier == "high";
+  for (const LoraSpec& l : g.loras) c.loras.push_back({l.file, static_cast<float>(l.strength)});
+  return c;
+}
+
+// Shape hints used only when weights are actually loaded. Both generate and preload use max_sequence_length rather
+// than this prompt's token count, so changing the prompt does not re-plan (and reload) a resident engine.
+mi::hip::LoadHint residency_hint(const GenConfig& g, std::size_t cond_tokens = 0, std::size_t uncond_tokens = 0) {
+  mi::hip::LoadHint h;
+  h.width = static_cast<std::uint32_t>(std::max(16, g.width));
+  h.height = static_cast<std::uint32_t>(std::max(16, g.height));
+  h.cond_tokens = cond_tokens != 0 ? cond_tokens : static_cast<std::size_t>(std::max(1, g.max_seq));
+  h.uncond_tokens = uncond_tokens != 0 ? uncond_tokens : static_cast<std::size_t>(std::max(1, g.max_seq));
+  h.cfg = std::fabs(g.cfg - 1.0) > 1e-12;
+  h.step_cache_threshold = g.step_cache == "fbcache"
+                               ? static_cast<float>(g.step_cache_threshold > 0 ? g.step_cache_threshold : 0.03)
+                               : 0.0f;
+  return h;
+}
+
 constexpr std::array<std::string_view, 42> kGenKeys = {
     "output", "prompt", "negative_prompt", "width", "height", "steps", "cfg", "shift", "seed",
     "uncond_skip_layers", "slg_layers", "slg_scale", "slg_start", "slg_stop", "max_sequence_length", "sampler",
@@ -794,6 +828,7 @@ std::string vae_decode_label(const mi::hip::GenerateResult& r) {
   if (p == P::kFull) return "full";
   if (p == P::kTiledRequested) return "tiled (--vae-tiled)";
   if (p == P::kTiledBudget) return "tiled (VRAM budget)";
+  if (p == P::kTiledLowMem) return "tiled (low free device memory)";
   if (p == P::kTiledMinMemory) return "tiled (min_memory)";
   if (p == P::kTiledFallback) return "tiled (full decode failed: " + r.vae_decode_note + ")";
   if (p == P::kNone) return "none";
@@ -1000,6 +1035,9 @@ class Server {
     request_cancel();
     join_worker();
     join_threads();
+    if (device_) device_->make_current();
+    resident_.reset();
+    device_.reset();
     loaded_ = false;
   }
 
@@ -1029,6 +1067,8 @@ class Server {
     std::string id;
     Job* job = nullptr;
     Output* out = nullptr;
+    mi::hip::Engine* residency = nullptr;  // the server's long-lived engine, driven only from the worker thread
+    const mi::tok::Tokenizer* tokenizer = nullptr;  // immutable, loaded once by load()
     std::shared_ptr<mi::hip::EmbeddingCache> cache;
     std::string cache_prefix;
     // Timing for progress estimates.
@@ -1115,15 +1155,34 @@ class Server {
     EngineConfig e = engine_request(p);  // validates before any state changes, also while a job runs
     if (generating()) throw busy_error();
     join_worker();
-    // Embeddings are keyed by the encoder's identity as well as the token ids. A new load (or a new device/text
-    // encoder) must never reuse another model's bits for identical tokens.
+    // Stage every fallible step before touching live state, so a failed load leaves the previous engine usable.
+    mi::tok::Tokenizer tokenizer = mi::tok::Tokenizer::load(e.model / "tokenizer" / "tokenizer.json");
+    std::unique_ptr<mi::hip::Device> new_device;
+    mi::hip::Device* target = device_.get();
+    if (target == nullptr || static_cast<std::int64_t>(target->info().index) != e.device) {
+      new_device = std::make_unique<mi::hip::Device>(static_cast<int>(e.device));
+      target = new_device.get();
+    }
+    // The old engine is destroyed on this thread during the commit; its DiT destructor syncs streams created on the
+    // worker's device, so the right device must be current here on either branch.
+    target->make_current();
+    // A new load drops any resident weights, as on CUDA: a fresh engine loads them on the next preload/generation.
+    std::unique_ptr<mi::hip::Engine> new_engine = std::make_unique<mi::hip::Engine>(*target);
+
+    // Commit. Embeddings are keyed by the encoder's identity as well as the token ids: a new model or text encoder
+    // must never reuse another model's bits for identical tokens.
     const fs::path te = e.te_file.empty() ? e.model / "text_encoder" : e.te_file;
     cache_prefix_ = "hip|moss-server|" + mi::util::path_utf8(mi::util::path_key(e.model)) + "|" +
                     mi::util::path_utf8(mi::util::path_key(te)) + "|" + std::to_string(e.device);
     engine_ = std::move(e);
+    tokenizer_ = std::move(tokenizer);
+    // Destroy the old engine while its device is still alive, then swap the device.
+    resident_ = std::move(new_engine);
+    if (new_device) device_ = std::move(new_device);
     loaded_ = true;
     out_.log("info", "engine configured for " + mi::util::path_utf8(engine_.model) + " (mode " + engine_.mode +
-                         ", device " + std::to_string(engine_.device) + "); HIP creates a device on each generation", id);
+                         ", device " + std::to_string(engine_.device) +
+                         "); weights load on preload or the first generation and stay resident", id);
     if (!engine_.embedding_cache) {
       out_.log("info", "embedding_cache is disabled: text embeddings will not be looked up or stored", id);
     }
@@ -1170,6 +1229,8 @@ class Server {
     w->id = id;
     w->job = job_.get();
     w->out = &out_;
+    w->residency = resident_.get();
+    w->tokenizer = &*tokenizer_;
     w->cache = cache_;
     w->cache_prefix = cache_prefix_;
     w->started = std::chrono::steady_clock::now();
@@ -1341,14 +1402,14 @@ class Server {
     g.mode = e.mode;
     g.tier = e.tier;
     const std::string explanation = "Mode " + g.mode + ": " + std::to_string(g.width) + "x" + std::to_string(g.height) +
-                                    ", " + std::to_string(g.steps) + " steps; HIP plans a fresh device and loads weights "
-                                    "during the generation.";
+                                    ", " + std::to_string(g.steps) +
+                                    " steps; HIP keeps weights resident between requests with the same engine config.";
     const std::string tier_reason = g.tier == "high"
                                         ? "High tier: INT8 ConvRot GEMMs, q8_fp16 attention on HIP"
                                         : "Reference tier: bf16 weights, exact attention on HIP";
     return "{\"ok\":true,\"refused_by\":null,\"error\":null,\"planned\":false,\"plan\":null,\"explanation\":" +
            str(explanation) + ",\"tier\":" + str(tier_reason) +
-           ",\"warnings\":[],\"notes\":[\"HIP backend keeps no resident engine between generations\"]"
+           ",\"warnings\":[],\"notes\":[\"HIP keeps one resident engine; preload loads its weights and release frees them\"]"
            ",\"gguf_convert_seconds\":0}";
   }
 
@@ -1368,6 +1429,8 @@ class Server {
     if (generating()) throw busy_error();
     join_worker();
     const bool had = loaded_;
+    if (device_) device_->make_current();
+    resident_.reset();
     loaded_ = false;
     engine_ = EngineConfig{};
     return std::string("{\"unloaded\":") + tf(had) + "}";
@@ -1505,8 +1568,8 @@ class Server {
     const std::string residency = g.mode == "min_memory" ? "streamed" : "resident";
     const std::string explanation = "Mode " + g.mode + ", " + std::to_string(g.width) + "x" + std::to_string(g.height) +
                                     ", " + std::to_string(cond.total_tokens + uncond.total_tokens) +
-                                    " tokens. HIP creates a fresh device per generation; the DiT is " + residency +
-                                    " and the weights load during this run.";
+                                    " tokens. The DiT is " + residency +
+                                    " and its weights stay resident across requests with the same engine config.";
     const std::string plan = "{\"mode\":" + str(g.mode) + ",\"dit\":{\"residency\":" + str(residency) + ",\"precision\":" +
                              str(g.tier == "high" ? "int8" : "bf16") + ",\"attention\":" +
                              str(g.tier == "high" ? "q8_fp16" : "exact") +
@@ -1571,6 +1634,7 @@ class Server {
   }
 
   static std::string error_code_of(const std::exception& e) {
+    if (const auto* re = dynamic_cast<const RequestError*>(&e)) return re->code;
     if (dynamic_cast<const std::invalid_argument*>(&e) != nullptr) return "invalid_argument";
     const std::string m = e.what();
     if (m.find("not found") != std::string::npos || m.find("cannot write") != std::string::npos) return "io";
@@ -1586,12 +1650,13 @@ class Server {
     bool hires_ran = false;
     std::vector<std::string> warns;
     try {
-      mi::hip::Device device(static_cast<int>(w.engine.device));
+      mi::hip::Engine& residency = *w.residency;
+      mi::hip::Device& device = residency.device();
       if (!w.engine.dit_file.empty()) require_file(w.engine.dit_file, "dit_file");
       if (!w.engine.te_file.empty()) require_file(w.engine.te_file, "text_encoder_file");
       if (!w.engine.vae_file.empty()) require_file(w.engine.vae_file, "vae_file");
       if (!w.engine.time_embedding.empty()) require_file(w.engine.time_embedding, "time_embedding_file");
-      const mi::tok::Tokenizer tokenizer = mi::tok::Tokenizer::load(w.engine.model / "tokenizer" / "tokenizer.json");
+      const mi::tok::Tokenizer& tokenizer = *w.tokenizer;
       mi::hip::GenerateRequest g;
       g.model_dir = w.engine.model;
       g.dit_file = w.gen.dit_file;
@@ -1608,6 +1673,11 @@ class Server {
       if (cfg) {
         g.uncond_ids = mi::tok::encode_moss_prompt_report(tokenizer, w.gen.negative, static_cast<std::size_t>(w.gen.max_seq), uncond);
       }
+      // Ensure the weights are resident. With an unchanged model/adapter configuration this is a cheap no-op; the
+      // first request after load, preload or release pays the load and the next ones reuse it.
+      // Plan with max_sequence_length rather than this prompt's exact token count: changing the prompt must not
+      // re-plan (and reload) a resident engine, and max_seq bounds every later sequence at this engine config.
+      const mi::hip::LoadInfo load_info = residency.load(residency_config(w.engine, w.gen), residency_hint(w.gen));
       emit_plan(w, cond, uncond);
       std::uint64_t seed = 0;
       if (w.gen.seed >= 0) seed = static_cast<std::uint64_t>(w.gen.seed);
@@ -1683,7 +1753,12 @@ class Server {
           on_preview(step, total, pw, ph, rgb, &w);
         };
       }
-      r = mi::hip::generate(device, g);
+      r = residency.run(g);
+      // run() sees the weights as already resident; charge this request for the load it asked for above.
+      if (!load_info.reused) {
+        r.text_encoder_load_s = load_info.te_seconds;
+        r.dit_load_s = load_info.dit_seconds;
+      }
       if (w.gen.have_hires && !r.cancelled && !r.rgb.empty()) {
         mi::pipeline::Image first;
         first.width = r.width;
@@ -1709,7 +1784,8 @@ class Server {
           g2.latent_mask = mi::pipeline::latent_mask(m2, w.gen.hires_height / 16, w.gen.hires_width / 16);
         }
         g2.denoise_strength = static_cast<float>(w.gen.hires_strength);
-        mi::hip::GenerateResult r2 = mi::hip::generate(device, g2);
+        // The same resident engine handles the hires pass; its DiT scratch grows to the larger latent grid.
+        mi::hip::GenerateResult r2 = residency.run(g2);
         hires_ran = true;
         r = std::move(r2);
         width = w.gen.hires_width;
@@ -1787,45 +1863,92 @@ class Server {
     out_.emit(done);
   }
 
-  void run_preload(Work& Work_ref) {
-    Work& w = Work_ref;
+  void run_preload(Work& w) {
     Job& job = *w.job;
     mi::tok::PromptTokenReport empty;
     emit_plan(w, empty, empty);
-    emit_progress(w, 1, 0, 0, 0);
-    const std::string note = "HIP backend keeps no resident engine between generations; no weights were kept";
+    // A preload never denoises: its fraction and ETA cover the load steps only.
+    w.est_denoise_s = 0;
+    w.est_total_s = w.est_text_s + w.est_dit_s + w.est_decode_s;
+    emit_progress(w, 0, 0, 0, 0);  // text encoder load
+    if (!w.gen.init_image.empty() || w.gen.have_hires) emit_progress(w, 4, 0, 0, 0);  // VAE encoder
+    emit_progress(w, 1, 0, 0, 0);  // DiT load
+    emit_progress(w, 3, 0, 0, 0);  // VAE decoder load
+    const bool cancelled_before = job.cancel.load();
+    mi::hip::LoadInfo li;
+    if (!cancelled_before) {
+      li = w.residency->load(residency_config(w.engine, w.gen), residency_hint(w.gen));
+    }
+    // A cancel that lands during the (non-interruptible) load is still reported, with an honest note.
+    const bool cancelled = cancelled_before || job.cancel.load();
+    // The protocol's preload_note describes what was NOT loaded; an empty string means the preload succeeded.
+    const std::string note = cancelled ? (cancelled_before ? "cancelled before weights were loaded"
+                                                           : "cancelled while the weights were loading")
+                                       : std::string();
+    // source is null when the DiT was already resident or was not loaded; note describes how bytes were read.
+    const std::string source = cancelled || li.reused ? std::string("null") : str("files");
+    const std::string load_note = li.reused ? std::string("already resident")
+                                  : cancelled ? std::string("cancelled before any weights were loaded")
+                                              : std::string("read from the model's safetensors files; kept resident");
+    const std::string dit_load = "{\"source\":" + source + ",\"io\":null,\"bytes\":" +
+                                 std::to_string(li.device_bytes) + ",\"seconds\":" + num(li.seconds) +
+                                 ",\"note\":" + str(load_note) + "}";
     const std::string report = "{\"mode\":" + str(w.gen.mode) + ",\"tier\":" + str(w.gen.tier) +
-                               ",\"preload_note\":" + str(note) +
-                               ",\"dit_load\":{\"source\":null,\"io\":null,\"bytes\":0,\"seconds\":0,\"note\":" +
-                               str("HIP creates a device on each generation") + "}"
+                               ",\"preload_note\":" + str(note) + ",\"dit_load\":" + dit_load +
                                ",\"embedding_cache\":{\"hits\":0,\"te_skipped\":false},\"backend\":\"hip\"}";
-    // Even a no-op can be cancelled: answer with the documented cancelled status rather than claiming success.
-    const bool cancelled = job.cancel.load();
     std::string done = "{\"event\":\"done\",\"id\":" + job.id +
                        (cancelled ? ",\"status\":\"cancelled\",\"steps_run\":0" : ",\"status\":\"ok\"") +
-                       ",\"report\":" + report +
-                       ",\"preload_note\":" + str(note) + ",\"dit_load\":{\"source\":null,\"io\":null,\"bytes\":0,"
-                       "\"seconds\":0,\"note\":" + str("HIP creates a device on each generation") +
-                       "},\"warnings\":[]}";
+                       ",\"report\":" + report + ",\"preload_note\":" + str(note) +
+                       ",\"dit_load\":" + dit_load + ",\"warnings\":[]}";
     running_.store(false);
     out_.emit(done);
   }
 
   void run_release(Work& w) {
-    const bool cancelled = w.job->cancel.load();
-    const std::string note = cancelled ? "cancelled before it started"
-                                       : "HIP backend keeps no resident engine between generations";
-    const std::string line = "{\"id\":" + w.job->id + ",\"result\":{\"cancelled\":" + tf(cancelled) + ",\"seconds\":0,"
-                             "\"vram_released_bytes\":0,\"host_copy_bytes\":0,\"host_copy_seconds\":0,"
-                             "\"dit_host_copy\":false,\"te_host_copy\":false,\"note\":" + str(note) + "}}";
+    const bool cancelled_before = w.job->cancel.load();
+    mi::hip::ReleaseInfo ri;
+    if (!cancelled_before) ri = w.residency->release(w.gen.keep_host_copy);
+    const bool cancelled = cancelled_before || w.job->cancel.load();
+    const std::string note = cancelled ? (cancelled_before ? "cancelled before it started"
+                                                           : "cancelled while releasing")
+                             : ri.had_weights ? ri.note
+                                              : std::string();
+    const std::string line = "{\"id\":" + w.job->id + ",\"result\":{\"cancelled\":" + tf(cancelled) +
+                             ",\"seconds\":" + num(ri.seconds) +
+                             ",\"vram_released_bytes\":" + std::to_string(ri.vram_released_bytes) +
+                             ",\"host_copy_bytes\":" + std::to_string(ri.host_copy_bytes) +
+                             ",\"host_copy_seconds\":" + num(ri.host_copy_seconds) +
+                             ",\"dit_host_copy\":" + tf(ri.dit_host_copy) +
+                             ",\"te_host_copy\":" + tf(ri.te_host_copy) +
+                             ",\"note\":" + str(note) + "}}";
     running_.store(false);
     out_.emit(line);
   }
 
   void run(Work& w) {
-    if (w.job->kind == Kind::kRelease) return run_release(w);
-    if (w.job->kind == Kind::kPreload) return run_preload(w);
-    run_generate(w);
+    try {
+      if (w.job->kind == Kind::kRelease) return run_release(w);
+      if (w.job->kind == Kind::kPreload) return run_preload(w);
+      run_generate(w);
+    } catch (const std::exception& e) {
+      // An exception escaping a worker thread would terminate the process. Report it on this job's wire instead.
+      const bool release = w.job->kind == Kind::kRelease;
+      const std::string line = release
+                                   ? "{\"id\":" + w.job->id + ",\"error\":" + error_json(error_code_of(e), e.what()) + "}"
+                                   : "{\"event\":\"done\",\"id\":" + w.job->id + ",\"status\":\"error\",\"error\":" +
+                                         error_json(error_code_of(e), e.what()) + ",\"warnings\":[]}";
+      running_.store(false);
+      out_.emit(line);
+    } catch (...) {
+      const bool release = w.job->kind == Kind::kRelease;
+      const std::string line = release
+                                   ? "{\"id\":" + w.job->id + ",\"error\":" + error_json("internal", "unknown job error") + "}"
+                                   : "{\"event\":\"done\",\"id\":" + w.job->id +
+                                         ",\"status\":\"error\",\"error\":" + error_json("internal", "unknown job error") +
+                                         ",\"warnings\":[]}";
+      running_.store(false);
+      out_.emit(line);
+    }
   }
 
   void request_cancel() {
@@ -1840,6 +1963,11 @@ class Server {
   Output& out_;
   bool loaded_ = false;
   EngineConfig engine_;
+  // Long-lived device and resident engine. Both are created by load() and touched only on the worker thread after
+  // join_worker(); load()/unload()/stop() recreate or destroy them while no job is running.
+  std::unique_ptr<mi::hip::Device> device_;
+  std::unique_ptr<mi::hip::Engine> resident_;
+  std::optional<mi::tok::Tokenizer> tokenizer_;
   std::unique_ptr<Job> job_;
   std::thread worker_;
   std::list<std::unique_ptr<Inspection>> inspections_, checks_;

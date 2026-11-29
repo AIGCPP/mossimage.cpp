@@ -107,6 +107,16 @@ class Dit {
   void apply_sampler(DeviceBuffer& latents, const DeviceBuffer& pred, std::uint32_t height, std::uint32_t width,
                      float cfg, float h, bool use_cfg);
 
+  // Prepares a resident Dit for a new, independent generation. Waits for the previous run's copies, invalidates the
+  // First-Block Cache (its identity check compares text-buffer pointers, which the allocator can reuse), and resets
+  // the streaming ring/slot rotation. The timestep cache and the per-shape rope tables are deterministic and stay.
+  void begin_run(bool drain = true);
+  // Changes the First-Block Cache threshold on a resident Dit without reloading its weights. Invalidates the cache.
+  void set_step_cache_threshold(float threshold) {
+    options_.step_cache_threshold = threshold;
+    cache_valid_ = false;
+  }
+
   // With DitOptions::time_ops, the last forward()'s device milliseconds per op kind summed over its blocks
   // (hip_block::block_op_name order), then the time the stream waited for streamed blocks' copies, then the rest (time
   // embedding, embedders, head). Empty otherwise.
