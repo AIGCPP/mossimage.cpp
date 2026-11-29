@@ -99,7 +99,7 @@ struct Engine::State {
   std::optional<VaeDecoder> vae;
   std::optional<TextEncoder> te;
   TextEncoderOptions te_options;
-  bool release_te_after_run = false;
+  bool release_te_after_run = true;
   std::optional<TimeEmbedding> time_embedding;
   std::optional<Dit> dit;
   // Load timings are charged to the first run that uses the weights, so the report keeps its historical shape.
@@ -113,7 +113,12 @@ struct Engine::State {
   explicit State(Device& d) : device(d) {}
 };
 
-Engine::Engine(Device& device) : state_(std::make_unique<State>(device)) {}
+Engine::Engine(Device& device) : state_(std::make_unique<State>(device)) {
+  // MI_HIP_KEEP_TE_RESIDENT keeps the encoder across runs for very short generations where its ~5 s rebuild costs
+  // more than the few seconds the sampling loop saves. MI_HIP_FREE_TE_AFTER_ENCODE is the old opt-in alias.
+  if (std::getenv("MI_HIP_KEEP_TE_RESIDENT") != nullptr) state_->release_te_after_run = false;
+  else if (std::getenv("MI_HIP_FREE_TE_AFTER_ENCODE") != nullptr) state_->release_te_after_run = true;
+}
 Engine::~Engine() = default;
 bool Engine::loaded() const noexcept { return state_->loaded; }
 const LoadConfig& Engine::config() const noexcept { return state_->config; }
@@ -528,9 +533,10 @@ GenerateResult Engine::run(const GenerateRequest& r) {
       out.text_encoder_s = now_s() - t0;
       out.text_encoder_load_s = own_te_load_s;  // 0 when the weights were already resident
       report("text encoder", 1, 1);
-      if (state.release_te_after_run || std::getenv("MI_HIP_FREE_TE_AFTER_ENCODE") != nullptr) {
+      if (state.release_te_after_run) {
         // Drop the TE's large pinned host image and device staging before the sampling loop. On APUs that back device
-        // allocations from shared RAM, holding it makes every step measurably slower (~9% at 1536x1024 here).
+        // allocations from shared RAM, holding it makes every step measurably slower (~9% at 1536x1024 here). A 50-step
+        // run saves far more than the ~5 s a later prompt spends rebuilding the encoder.
         state.te.reset();
         device.synchronize();
       }

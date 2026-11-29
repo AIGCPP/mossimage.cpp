@@ -158,9 +158,9 @@ class Engine {
   bool loaded() const noexcept;
   const LoadConfig& config() const noexcept;
   Device& device() noexcept;
-  // A one-shot run has no later generation to reuse the text encoder. Freeing it after the encode drops its large
-  // pinned host image before the sampling loop, which matters on APUs that back device allocations from shared RAM.
-  // A resident server leaves this off; it can opt in with MI_HIP_FREE_TE_AFTER_ENCODE instead.
+  // Free the text encoder after each encode (the default). Its large pinned host image otherwise sits in system RAM
+  // during the whole sampling loop and measurably slows every step on APUs with shared device memory. The next run
+  // rebuilds it from the stored options. MI_HIP_KEEP_TE_RESIDENT opts out for very short generations.
   void set_release_te_after_run(bool on) noexcept;
 
   LoadInfo load(const LoadConfig& cfg, const LoadHint& hint = {});
