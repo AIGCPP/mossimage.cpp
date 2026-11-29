@@ -11,11 +11,11 @@ MOSS-Image's native kernels for AMD GPUs through ROCm 7, and the same sources th
 
 RDNA2 has no matrix cores and no bf16 instructions: `mma_leaf.h` converts bf16 operands to fp16 on load and accumulates with fp16 dot products, `int8_gemm.hip` uses a VALU tile with `V_DOT4_I32_I8`, and the DiT's attention uses `sage_attn_gfx103x.hip` (int8 Q/K and fp16 V) instead of the WMMA-only int8 SageAttention. Runtime dispatch checks the selected device's architecture (`device_is_rdna2()` for the DiT kernels, `Device::info().arch` for the VAE's operand precision).
 
-An AMD build holds a code object for each architecture in `HIP_TARGET` (a CMake list) and runs on those only; `gfx1103;gfx1035` produces one exe for both. It needs ROCm 7 at run time (`libamdhip64.so.7`). Every kernel launches workgroups of one wave (32 threads) and depends on that (`mma_leaf.h`). On Windows, clang-cl's `/Fo` makes the ROCm driver duplicate one architecture's code object under every target name, so the CMake compile rule is changed to use `-o`.
+An AMD build holds a code object for each architecture in `HIP_TARGET` (a CMake list) and runs on those only; `gfx1103;gfx1035` produces one exe for both. It needs ROCm 7 at run time (`libamdhip64.so.7`). The `mma_leaf.h`-based DiT block kernels (`block_kernels.hip`) launch one wave (32 threads) per workgroup and depend on that wavefront lockstep; other kernels choose their own tile sizes and thread counts. On Windows, clang-cl's `/Fo` makes the ROCm driver duplicate one architecture's code object under every target name, so the CMake compile rule is changed to use `-o`.
 
 ## Features
 
-- `--tier high`: INT8 ConvRot DiT with native gfx11 WMMA intrinsics or RDNA2 dot-product kernels; `--tier reference` uses bf16 GEMMs and exact attention
+- `--tier high` / `--tier reference` are requests, not dtype overrides: `reference` asks for bf16 GEMMs and exact attention where the file allows, `high` for the file's own GEMMs. An INT8 ConvRot DiT runs its INT8 kernels (native gfx11 WMMA intrinsics or RDNA2 dot-product kernels) under either tier
 - Runtime LoRA on all four DiT GEMMs, fused into the base GEMM's fp32 accumulator before bf16 rounding. `--lora` is repeatable with a per-file `--lora-scale`; adapters on one site are concatenated into one higher-rank side branch
 - Euler keeps its original bit-checked path; `ab2`, `euler_ancestral`, `heun`, `dpmpp_2m`, `dpmpp_2m_sde`, `er_sde` and `res_multistep` are also available (stochastic samplers use a host RNG, so they are not bit-identical to CUDA)
 - `--preview <png> [--preview-every N]` writes a fitted linear latent-preview PNG without decoding
@@ -40,11 +40,11 @@ moss-infer-hip generate --model <bundle> --dit <file> --te <file> --vae <file> ^
 
 Safetensors tensors use positional, overlapped reads on Windows (no shared file position, so reader threads keep several reads in flight) and `pread` elsewhere; the text encoder's embedding table is mapped read-only. `MI_HIP_DIRECT_IO` opens weight files with `FILE_FLAG_NO_BUFFERING` (cold loads only; slower on a warm cache; unsupported filesystems silently fall back; a final partial sector stays buffered). `--direct-io` / `--buffered-io` override that environment on Windows; on Linux they have no effect (unbuffered reads are Windows-only).
 
-`--mode min_memory` keeps zero DiT blocks resident and uses a minimum-memory tiled VAE; `balanced` / `max_speed` (default) keep as many blocks as fit. With a `--vram-budget` that leaves blocks out, INT8 ConvRot blocks are read into an 8 x 16 MiB pinned ring and copied into a device slot while the previous block computes: pinned host memory drops from ~4.6 GiB to 128 MiB plus one reused 108 MiB staging block, with bit-identical results. bf16 blocks still keep full pinned copies.
+`--mode min_memory` keeps zero DiT blocks resident and uses a minimum-memory tiled VAE; `balanced` / `max_speed` (default) keep as many blocks as fit. With a `--vram-budget` that leaves blocks out, INT8 ConvRot blocks are read into an 8 x 16 MiB pinned ring and copied into a device slot while the previous block computes: pinned host memory drops from ~4.6 GiB to 128 MiB plus one reused 108 MiB staging block, with bit-identical results for file-backed INT8 ConvRot blocks (the same bytes are staged into the device slot). bf16 blocks still keep full pinned copies (the staging buffer is allocated before the first block is packed), but the measured streamed-vs-resident comparison above covers INT8 ConvRot models.
 
 ### VAE tiling
 
-The decoder runs a full frame by default and retries in exact bands on failure; `--vae-tiled` requests bands up front. Band decoding computes GroupNorm over the whole image, so it is byte-identical to the full decode with no tile seams.
+The decoder runs a full frame by default and retries in exact bands on failure; `--vae-tiled` requests bands up front. Band decoding computes GroupNorm over the whole image, so there are no tile seams; `hip_vae_check` validates byte-identical output against the full decode for the golden cases and architectures it covers (a checked result, not a universal guarantee).
 
 | Variable | Effect |
 |---|---|
@@ -96,7 +96,7 @@ build-hip-amd/moss-infer-hip --model MODEL --prompt "..." -o out.png [--size WxH
 
 On Windows, `hip\build-win.bat` loads the MSVC environment, discovers the TheRock SDK with `rocm-sdk path --root` (or `ROCM_PATH`), configures with Ninja (`MI_HIP_WERROR=OFF`, tools off) and copies the exe plus `amdhip64*.dll`, `rocm_kpack.dll` and `amd_comgr.dll` into `hip\dist\`. `HIP_TARGET` defaults to `gfx1103;gfx1035`; intermediates stay in the git-ignored `hip\build-win\`.
 
-Warnings are errors by default (`MI_HIP_WERROR`); the Windows driver turns them off. An AMD build compiles each kernel a second time per architecture, device only, and runs `check_device.sh` on the assembly and code object: expected WMMA counts, wave/workgroup size 32, no scratch, spills or dynamic stack, no undefined symbols. The executables find `libamdhip64` in `$ROCM_PATH/lib` in the build tree and on the installed RUNPATH (`/opt/rocm/lib`). Checks exit 0 on success, 1 on failure and 2 when no device runs this build.
+Warnings are errors by default (`MI_HIP_WERROR`); the Windows driver turns them off. An AMD build compiles each kernel's device code again per architecture. The static check (`check_device.sh`, Unix hosts only) runs only for the matrix-core architectures in `HIP_TARGET` — `gfx103x` is excluded — and only on `block_kernels.hip`, `dit_kernels.hip`, `te_kernels.hip` and `vae_kernels.hip`: it reads each source's assembly and code object for expected WMMA counts, wave/workgroup size 32, no scratch, spills or dynamic stack, and no undefined symbols. gfx103x's dot-product and quantizer kernels have no WMMA counts to check and are verified by their dedicated tools instead. The executables find `libamdhip64` in `$ROCM_PATH/lib` in the build tree and on the installed RUNPATH (`/opt/rocm/lib`). Checks exit 0 on success, 1 on failure and 2 when no device runs this build.
 
 ## Runtime
 

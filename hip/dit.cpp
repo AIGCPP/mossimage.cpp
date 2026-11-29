@@ -342,7 +342,10 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
          " the DiT takes at least (its embedders, modulations and text refiner, and two block slots)");
   }
   const int resident = resident_blocks_for(options.device_budget);
-  HostBuffer staging;      // only a resident bf16 block needs this (about 226 MiB)
+  // Only a resident bf16 block needs this (about 226 MiB), but it is written before the upload below, so allocate it up
+  // front when there is at least one resident block. With resident == 0 it stays empty and is never touched.
+  HostBuffer staging;
+  if (resident > 0) staging = HostBuffer(kBlock.bytes);
   HostBuffer i8_staging;   // reused by resident INT8 blocks (about 108 MiB), one at a time
   std::vector<bf16> row_major;
   is_int8_.assign(kDiTLayers, false);
@@ -464,7 +467,6 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
     }
     const bf16* base = nullptr;
     if (on_device) {
-      if (staging.bytes() < kBlock.bytes) staging = HostBuffer(kBlock.bytes);
       owned_.emplace_back(kBlock.bytes);
       owned_.back().upload(staging.data(), kBlock.bytes);
       weight_bytes_ += kBlock.bytes;
