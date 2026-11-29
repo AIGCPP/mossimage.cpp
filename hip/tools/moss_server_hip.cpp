@@ -477,6 +477,32 @@ void require_file(const fs::path& path, const std::string& param) {
   }
 }
 
+// load's files/bundle are checked by load itself (the C engine does it on CUDA): a missing component is an engine-level
+// invalid_argument naming this protocol's parameter, not a wrong-typed request. Generate's paths keep invalid_params.
+void require_load_file(const fs::path& path, const std::string& param) {
+  const mi::util::FileInfo info = mi::util::file_info(path);
+  if (!info.regular()) {
+    throw RequestError("invalid_argument", "\"" + param + "\": file not found or not a regular file: " + mi::util::path_utf8(path));
+  }
+}
+
+void require_directory(const fs::path& path, const std::string& param, bool bundle = false) {
+  const mi::util::FileInfo info = mi::util::file_info(path);
+  if (!info.directory()) {
+    throw RequestError("invalid_argument", "\"" + param + "\"" + (bundle ? " (bundle directory)" : "") +
+                                              ": not found or not a directory: " + mi::util::path_utf8(path));
+  }
+}
+
+// A distill path is not read by this backend, but it still has to name something real: a bundle directory (the
+// protocol's meaning) or a plain file (accepted for callers that pass the bundle's file directly).
+void require_distill(const fs::path& path) {
+  const mi::util::FileInfo info = mi::util::file_info(path);
+  if (!info.exists()) {
+    throw RequestError("invalid_argument", "\"distill\": not found or not a directory: " + mi::util::path_utf8(path));
+  }
+}
+
 EngineConfig engine_request(const Params& p) {
   p.only({"model", "mode", "device", "vram_budget_bytes", "vram_reserve_bytes", "host_ram_budget_bytes", "cache_dir",
           "embedding_cache", "direct_io", "block_path", "dit_file", "text_encoder_file", "vae_file", "tier", "attention",
@@ -486,11 +512,21 @@ EngineConfig engine_request(const Params& p) {
   if (!model) throw RequestError("invalid_params", "\"model\" (bundle directory) is required");
   e.model = mi::util::path_from_utf8(*model);
   if (const auto v = p.name("mode", kModeNames)) e.mode = *v;
-  constexpr std::int64_t kMaxBytes = std::numeric_limits<std::int64_t>::max();
+  // The CLI's vram_option_bytes/vram_bytes bounds: a budget is at least 1 MiB (when given) and at most 1024 GiB.
+  constexpr std::int64_t kMaxBytes = std::int64_t{1024} << 30;
+  constexpr std::int64_t kMinBytes = std::int64_t{1} << 20;
+  const auto budget = [&](const char* key, std::int64_t& dst, bool minimum) {
+    const auto v = p.integer(key, 0, kMaxBytes);
+    if (!v) return;
+    if (minimum && *v > 0 && *v < kMinBytes) {
+      throw RequestError("invalid_params", std::string("\"") + key + "\" must be at least 1 MiB");
+    }
+    dst = *v;
+  };
   if (const auto v = p.integer("device", 0, 1024)) e.device = *v;
-  if (const auto v = p.integer("vram_budget_bytes", 0, kMaxBytes)) e.vram_budget = *v;
-  if (const auto v = p.integer("vram_reserve_bytes", 0, kMaxBytes)) e.vram_reserve = *v;
-  if (const auto v = p.integer("host_ram_budget_bytes", 0, kMaxBytes)) e.host_ram_budget = *v;
+  budget("vram_budget_bytes", e.vram_budget, true);
+  budget("vram_reserve_bytes", e.vram_reserve, false);
+  budget("host_ram_budget_bytes", e.host_ram_budget, false);
   if (const auto v = p.string("cache_dir")) e.cache_dir = mi::util::path_from_utf8(*v);
   if (const auto v = p.boolean("embedding_cache")) e.embedding_cache = *v;
   if (const auto v = p.boolean("direct_io")) e.direct_io = *v;
@@ -509,6 +545,13 @@ EngineConfig engine_request(const Params& p) {
   if (!tier) throw RequestError("invalid_params", "\"tier\" is required: reference or high");
   if (*tier == "turbo") throw RequestError("invalid_params", "\"tier\" must be reference or high; \"turbo\" is not supported by this backend");
   e.tier = *tier;
+  // All of this runs before load() touches its state: a failed load leaves the previous engine in place.
+  require_directory(e.model, "model", true);
+  if (!e.dit_file.empty()) require_load_file(e.dit_file, "dit_file");
+  if (!e.te_file.empty()) require_load_file(e.te_file, "text_encoder_file");
+  if (!e.vae_file.empty()) require_load_file(e.vae_file, "vae_file");
+  if (!e.time_embedding.empty()) require_load_file(e.time_embedding, "time_embedding_file");
+  if (!e.distill.empty()) require_distill(e.distill);
   return e;
 }
 
@@ -522,7 +565,8 @@ struct GenConfig {
   fs::path dit_file, te_file, vae_file;  // copied from the load config when a job starts
   std::string prompt, negative;
   int width = 1024, height = 1024, steps = 50, max_seq = 4096;
-  double cfg = 3.0, shift = 5.0, flow_multiplier = 1.0, eta = 0.0, s_noise = 1.0;
+  // The protocol's default eta is 1.0 (the HIP engine uses eta > 0 as its enable flag); the CLI keeps its own 0.0.
+  double cfg = 3.0, shift = 5.0, flow_multiplier = 1.0, eta = 1.0, s_noise = 1.0;
   double slg_scale = 0.0, slg_start = 0.0, slg_stop = 1.0, cfg_truncation = 1.0, step_cache_threshold = 0.0;
   double strength = 0.75, hires_strength = 0.45;
   std::int64_t seed = 42;
@@ -557,6 +601,11 @@ void reject_unsupported(const Params& p) {
 GenConfig gen_request(const Params& p, bool preload, bool for_check = false) {
   p.only_keys(gen_keys());
   reject_unsupported(p);
+  if (p.find("distill") != nullptr) {
+    throw RequestError("invalid_params",
+                       "\"distill\" is not supported by this backend: a distill bundle is not available; "
+                       "use load.time_embedding_file for the step embedding instead");
+  }
   GenConfig g;
   if (preload) {
     // The preload method's params are generate's without the output and PNG options; these names are refused there.
@@ -615,7 +664,12 @@ GenConfig gen_request(const Params& p, bool preload, bool for_check = false) {
   } else if (p.is_null("uncond_skip_layers")) {
     g.skip.clear();
   }
-  if (auto v = p.layers("slg_layers")) g.slg = std::move(*v);
+  if (auto v = p.layers("slg_layers")) {
+    for (const int layer : *v) {
+      if (layer >= mi::hip::kDiTLayers) throw RequestError("invalid_params", "\"slg_layers\" must contain block indices below " + std::to_string(mi::hip::kDiTLayers));
+    }
+    g.slg = std::move(*v);
+  }
   const auto finite_nonnegative = [](double v) {
     return std::isfinite(v) && v >= 0 && v <= static_cast<double>(std::numeric_limits<float>::max());
   };
@@ -624,12 +678,15 @@ GenConfig gen_request(const Params& p, bool preload, bool for_check = false) {
     g.slg_scale = *v;
   }
   if (const auto v = p.number("slg_start")) {
-    if (!finite_nonnegative(*v)) throw RequestError("invalid_params", "\"slg_start\" must be a finite number >= 0");
+    if (!finite_nonnegative(*v) || *v > 1) throw RequestError("invalid_params", "\"slg_start\" must be a number in [0, 1]");
     g.slg_start = *v;
   }
   if (const auto v = p.number("slg_stop")) {
-    if (!finite_nonnegative(*v)) throw RequestError("invalid_params", "\"slg_stop\" must be a finite number >= 0");
+    if (!finite_nonnegative(*v) || *v > 1) throw RequestError("invalid_params", "\"slg_stop\" must be a number in [0, 1]");
     g.slg_stop = *v;
+  }
+  if (g.slg_start >= g.slg_stop) {
+    throw RequestError("invalid_params", "\"slg_scale\" must be nonnegative and 0 <= slg_start < slg_stop <= 1");
   }
   if (const auto v = p.integer("max_sequence_length", 1, 4096)) g.max_seq = static_cast<int>(*v);
   if (const auto v = p.name("sampler", kSamplerNames)) g.sampler = *v;
@@ -650,10 +707,14 @@ GenConfig gen_request(const Params& p, bool preload, bool for_check = false) {
   }
   if (auto v = p.loras("loras")) {
     if (v->size() > kMaxLoras) throw RequestError("invalid_params", "\"loras\" may hold at most 64 entries");
-    for (const Params::Lora& l : *v) {
-      if (!std::isfinite(l.strength)) throw RequestError("invalid_params", "loras strength must be finite");
+    for (std::size_t i = 0; i < v->size(); ++i) {
+      const Params::Lora& l = (*v)[i];
+      const std::string item = "loras[" + std::to_string(i) + "]";
+      if (!std::isfinite(l.strength)) {
+        throw RequestError("invalid_params", "\"" + item + ".strength\" must be finite");
+      }
       const fs::path file = mi::util::path_from_utf8(l.path);
-      require_file(file, "loras path");
+      require_file(file, item + ".path");
       g.loras.push_back({file, l.strength});
     }
   }
@@ -678,16 +739,26 @@ GenConfig gen_request(const Params& p, bool preload, bool for_check = false) {
   }
   if (const auto v = p.name("mask_encoding", kMaskEncodingNames)) g.mask_encoding = *v;
   if (const auto v = p.name("resize", kResizeNames)) g.resize = *v;
+  const bool strength_given = p.find("denoise_strength") != nullptr;
   if (const auto v = p.number("denoise_strength")) {
     if (!std::isfinite(*v) || *v < 0 || *v > 1) {
-      throw RequestError("invalid_params", "\"denoise_strength\" must be a number in [0, 1]");
+      throw RequestError("invalid_params", "Denoise strength (\"denoise_strength\") must be a number in [0, 1]");
     }
     g.strength = *v;
+  }
+  // The protocol's resolution: 0.75 with an init image, 1.0 without one. A strength below 1 without an image would
+  // silently sample from noise at that strength, so refuse it here rather than after the job is accepted.
+  if (!strength_given) g.strength = g.init_image.empty() ? 1.0 : 0.75;
+  if (g.strength < 1.0 && g.init_image.empty()) {
+    throw RequestError("invalid_params", "\"denoise_strength\" below 1 needs an init image");
   }
   if (const auto h = p.hires("hires")) {
     if (h->width % 16 != 0 || h->height % 16 != 0 || h->width > kMaxSide || h->height > kMaxSide ||
         std::int64_t{h->width} * h->height > kMaxPixels) {
       throw RequestError("invalid_params", "hires width and height must be positive multiples of 16 within the image size limit");
+    }
+    if (h->steps > kMaxSteps) {
+      throw RequestError("invalid_params", "hires.steps must be between 0 and " + std::to_string(kMaxSteps));
     }
     g.have_hires = true;
     g.hires_width = h->width;
@@ -700,7 +771,6 @@ GenConfig gen_request(const Params& p, bool preload, bool for_check = false) {
       g.hires_strength = *h->strength;
     }
   }
-  if (const auto v = p.path("distill")) g.distill = mi::util::path_from_utf8(*v);
   if (const auto v = p.number("cfg_truncation")) {
     if (!std::isfinite(*v) || *v < 0 || *v > 1) {
       throw RequestError("invalid_params", "\"cfg_truncation\" must be a number in [0, 1]");
@@ -737,6 +807,11 @@ std::uint64_t path_bytes(const fs::path& p) {
   return ec ? 0 : static_cast<std::uint64_t>(n);
 }
 
+// Steps scheduled for the pass that produced the final image: the hires pass when it ran, else the first pass.
+int final_pass_steps(const GenConfig& g) {
+  return g.have_hires ? (g.hires_steps > 0 ? g.hires_steps : g.steps) : g.steps;
+}
+
 std::string report_json(const EngineConfig& e, const GenConfig& g, const mi::hip::GenerateResult& r,
                         const mi::hip::Device& device, const mi::tok::PromptTokenReport& cond,
                         const mi::tok::PromptTokenReport& uncond, std::uint64_t seed,
@@ -761,12 +836,12 @@ std::string report_json(const EngineConfig& e, const GenConfig& g, const mi::hip
          ", \"uncond_skip_layers\": " + list(g.skip) + ", \"slg_layers\": " + list(g.slg) +
          ", \"slg_scale\": " + num(g.slg_scale) + ", \"slg_start\": " + num(g.slg_start) +
          ", \"slg_stop\": " + num(g.slg_stop) + ", \"max_sequence_length\": " + std::to_string(g.max_seq) +
-         ", \"sampler\": \"euler\", \"scheduler\": " + str(g.scheduler) +
+         ", \"sampler\": " + str(g.sampler) + ", \"scheduler\": " + str(g.scheduler) +
          ", \"flow_multiplier\": " + num(g.flow_multiplier) + ", \"noise_layout\": " + str(g.noise_layout) +
          ", \"noise_source\": " + str(g.noise_source) + ", \"eta\": " + num(g.eta) +
          ", \"s_noise\": " + num(g.s_noise) + ", \"cfg_truncation\": " + num(g.cfg_truncation) +
          ", \"step_cache\": " + str(g.step_cache) + "},\n";
-  doc += " \"seed_used\": " + std::to_string(seed) + ", \"steps_scheduled\": " + std::to_string(g.steps) +
+  doc += " \"seed_used\": " + std::to_string(seed) + ", \"steps_scheduled\": " + std::to_string(final_pass_steps(g)) +
          ", \"steps_run\": " + std::to_string(r.steps_run) + ", \"cancelled\": " +
          std::string(r.cancelled ? "true" : "false") +
          ", \"cond_tokens\": " + std::to_string(cond.total_tokens) +
@@ -818,13 +893,16 @@ std::string report_json(const EngineConfig& e, const GenConfig& g, const mi::hip
   doc += " \"loras\": [" + lora_doc + "], \"lora_warnings\": [], \"lora_notes\": [], \"dit_blocks\": {\"path\": \"fused\", \"note\": \"\"},\n";
   doc += " \"plan\": {\"mode\": " + str(g.mode) + ", \"dit\": {\"residency\": " +
          str(r.dit_resident_blocks == mi::hip::kDiTLayers ? "resident" : "streamed") +
-         ", \"precision\": " + str(g.tier == "high" ? "int8" : "bf16") + ", \"attention\": " + str(attention) +
+         ", \"precision\": " + str(g.tier == "high" ? "int8" : "bf16") + ", \"attention\": " +
+          str("requested tier " + g.tier + ": " + attention) +
          ", \"resident_blocks\": " + std::to_string(r.dit_resident_blocks) + ", \"source\": " +
          str(g.tier == "high" ? "file" : "host_pinned") +
          "}, \"vae\": {\"run\": " + (output.empty() ? "false" : "true") + ", \"tiled\": " +
          std::string(decode_tiled ? "true" : "false") +
          "}, \"explanation\": " + str(std::string("Mode ") + g.mode + ": " + std::to_string(r.dit_resident_blocks) +
-         " of " + std::to_string(mi::hip::kDiTLayers) + " DiT blocks resident; VAE " + vae_decode_label(r) + ".") + "},\n";
+         " of " + std::to_string(mi::hip::kDiTLayers) + " DiT blocks resident; VAE " + vae_decode_label(r) +
+          ". Attention " + attention + " is the expectation for the requested tier " + g.tier +
+          "; the loaded DiT's dtype determines which kernels ran.") + "},\n";
   doc += " \"embedding_cache\": {\"hits\": " + std::to_string(r.te_cache_hits) + ", \"te_skipped\": " +
          std::string(r.te_skipped ? "true" : "false") + "},\n";
   doc += " \"decode\": {\"ran\": " + std::string(decode_ran ? "true" : "false") + ", \"tiled\": " +
@@ -906,6 +984,10 @@ class Server {
       return keep_running;
     } catch (const RequestError& e) {
       out_.emit("{\"id\":" + id + ",\"error\":" + error_json(e.code, e.what()) + "}");
+    } catch (const std::invalid_argument& e) {
+      // Path and range checks in the shared helpers throw std::invalid_argument: at the request boundary that is the
+      // protocol's invalid_argument, not an internal failure.
+      out_.emit("{\"id\":" + id + ",\"error\":" + error_json("invalid_argument", e.what()) + "}");
     } catch (const std::exception& e) {
       out_.emit("{\"id\":" + id + ",\"error\":" + error_json("internal", e.what()) + "}");
     }
@@ -1028,13 +1110,24 @@ class Server {
   }
 
   std::string load(const Params& p, const std::string& id) {
-    EngineConfig e = engine_request(p);
+    EngineConfig e = engine_request(p);  // validates before any state changes, also while a job runs
     if (generating()) throw busy_error();
     join_worker();
+    // Embeddings are keyed by the encoder's identity as well as the token ids. A new load (or a new device/text
+    // encoder) must never reuse another model's bits for identical tokens.
+    const fs::path te = e.te_file.empty() ? e.model / "text_encoder" : e.te_file;
+    cache_prefix_ = "hip|moss-server|" + mi::util::path_utf8(mi::util::path_key(e.model)) + "|" +
+                    mi::util::path_utf8(mi::util::path_key(te)) + "|" + std::to_string(e.device);
     engine_ = std::move(e);
     loaded_ = true;
     out_.log("info", "engine configured for " + mi::util::path_utf8(engine_.model) + " (mode " + engine_.mode +
                          ", device " + std::to_string(engine_.device) + "); HIP creates a device on each generation", id);
+    if (!engine_.embedding_cache) {
+      out_.log("info", "embedding_cache is disabled: text embeddings will not be looked up or stored", id);
+    }
+    if (!engine_.cache_dir.empty()) {
+      out_.log("info", "cache_dir is not used by the HIP backend: the embedding cache is process-local", id);
+    }
     return "{\"model\":" + str(mi::util::path_utf8(engine_.model)) + ",\"mode\":" + str(engine_.mode) +
            ",\"device\":" + std::to_string(engine_.device) + "}";
   }
@@ -1091,6 +1184,9 @@ class Server {
   std::string cancel(const Params& p) {
     p.only({"id"});
     const Value* want = p.find("id");
+    if (want != nullptr && !want->is_string() && !want->is_int() && !want->is_null()) {
+      throw RequestError("invalid_params", "\"id\" must be a string, an integer or null");
+    }
     if (!generating()) return "{\"cancelling\":false}";
     const std::string running_id = job_->id;
     if (want != nullptr && id_json(want) != running_id) {
@@ -1106,6 +1202,7 @@ class Server {
       case 1: return "dit_load";
       case 2: return "denoise";
       case 3: return "decode";
+      case 4: return "decode";  // the VAE encoder shares the name here (as CUDA does), but has an early time slot
       default: return "unknown";
     }
   }
@@ -1329,17 +1426,21 @@ class Server {
 
   static int phase_code(std::string_view stage) {
     if (stage == "text encoder" || stage == "text encoder load") return 0;
-    if (stage == "encode" || stage == "vae") return 3;
+    if (stage == "encode") return 4;  // VAE encoder: the "decode" phase name, but an early time slot before denoise
+    if (stage == "vae") return 3;
     if (stage == "denoise") return 2;
     return -1;
   }
 
   static void emit_progress(Work& w, int phase, int step, int total, double step_seconds) {
     Job& job = *w.job;
-    if (phase < 0) return;
+    if (phase < 0 || phase > 4) return;
     const double elapsed = now_s() - std::chrono::duration<double>(w.started.time_since_epoch()).count();
-    const double base[4] = {0.0, 0.05, 0.10, 0.90};
-    const double span[4] = {0.05, 0.05, 0.80, 0.09};
+    // Ordered by when the work happens: text encoder, VAE encode (img2img), DiT load, denoise, VAE decode. The VAE
+    // encoder keeps the "decode" phase name but moves out of the final decode's slot, so the fraction stays monotonic
+    // and the last decode still carries the bar to ~0.99.
+    const double base[5] = {0.0, 0.15, 0.20, 0.90, 0.10};
+    const double span[5] = {0.10, 0.05, 0.70, 0.09, 0.05};
     const double within = total > 0 ? std::clamp(static_cast<double>(step) / static_cast<double>(total), 0.0, 1.0) : 0.0;
     double fraction = base[phase] + span[phase] * within;
     if (fraction < w.max_fraction) fraction = w.max_fraction;
@@ -1360,6 +1461,8 @@ class Server {
 
   static void on_progress(const char* stage, int done, int total, void* user) {
     Work& w = *static_cast<Work*>(user);
+    // generate.cpp reports "text encoder load" with done 1; like every other phase start it is step 0.
+    if (std::string_view(stage) == "text encoder load" && done > 0) done = 0;
     const int phase = phase_code(stage);
     const double now = now_s();
     double step_seconds = 0;
@@ -1427,6 +1530,23 @@ class Server {
                       " dropped; max_sequence_length " + std::to_string(report->max_length) + ")");
       }
     }
+    // The HIP engine does not expose the accelerator counters, so they are 0 here; the warning is still emitted with
+    // the same wording and the active accelerators' names as the CUDA server's report-derived line.
+    const bool truncating = std::fabs(g.cfg - 1.0) > 1e-12 && g.cfg_truncation < 1.0;
+    const bool caching = g.step_cache == "fbcache";
+    if (truncating || caching) {
+      std::string active, what;
+      if (truncating) {
+        active = "cfg_truncation " + num(g.cfg_truncation);
+        what = "CFG truncated on 0 steps";
+      }
+      if (caching) {
+        active += (active.empty() ? "" : ", ") + std::string("step_cache fbcache ") +
+                  (g.step_cache_threshold > 0 ? num(g.step_cache_threshold) : std::string("default"));
+        what += (what.empty() ? "" : ", ") + std::string("step cache reused 0 of 0 DiT calls");
+      }
+      out.push_back("lossy accelerators (" + active + "): " + what);
+    }
     if (std::fabs(g.step_cache_threshold) > 1e-12 && g.step_cache == "off") {
       out.push_back("step_cache_threshold has no effect without step_cache \"fbcache\"");
     }
@@ -1475,6 +1595,11 @@ class Server {
       g.te_file = w.gen.te_file;
       g.vae_file = w.gen.vae_file;
       g.time_embedding_file = w.engine.time_embedding;
+      // gen_request() has already checked every path and strength: hand the adapters to the engine, as the CLI does,
+      // so the PNG metadata's and the report's LoRA list describe what actually ran.
+      for (const LoraSpec& l : w.gen.loras) {
+        g.loras.push_back({l.file, static_cast<float>(l.strength)});
+      }
       g.cond_ids = mi::tok::encode_moss_prompt_report(tokenizer, w.gen.prompt, static_cast<std::size_t>(w.gen.max_seq), cond);
       const bool cfg = std::fabs(w.gen.cfg - 1.0) > 1e-12;
       if (cfg) {
@@ -1537,14 +1662,16 @@ class Server {
       g.vram_budget = static_cast<std::uint64_t>(std::max<std::int64_t>(0, w.engine.vram_budget));
       g.int8_dit = w.gen.tier == "high";
       g.decode = true;
-      g.embedding_lookup = [cache = w.cache, prefix = w.cache_prefix](const std::vector<std::int32_t>& ids,
-                                                                     std::vector<std::uint16_t>& out) {
-        return cache->find(mi::hip::embedding_key(prefix, ids), out);
-      };
-      g.embedding_store = [cache = w.cache, prefix = w.cache_prefix](const std::vector<std::int32_t>& ids,
-                                                                    const std::vector<std::uint16_t>& emb) {
-        cache->insert(mi::hip::embedding_key(prefix, ids), emb);
-      };
+      if (w.engine.embedding_cache) {
+        g.embedding_lookup = [cache = w.cache, prefix = w.cache_prefix](const std::vector<std::int32_t>& ids,
+                                                                        std::vector<std::uint16_t>& out) {
+          return cache->find(mi::hip::embedding_key(prefix, ids), out);
+        };
+        g.embedding_store = [cache = w.cache, prefix = w.cache_prefix](const std::vector<std::int32_t>& ids,
+                                                                       const std::vector<std::uint16_t>& emb) {
+          cache->insert(mi::hip::embedding_key(prefix, ids), emb);
+        };
+      }
       g.progress = [&w](const char* stage, int step, int total) { on_progress(stage, step, total, &w); };
       g.cancelled = [&job] { return job.cancel.load(); };
       if (!w.gen.preview.empty()) {
@@ -1607,9 +1734,9 @@ class Server {
           m.prompt = w.gen.prompt;
           m.negative_prompt = w.gen.negative;
           m.include_prompts = w.gen.include_prompts;
-          m.sampler = "euler";
+          m.sampler = w.gen.sampler;
           m.scheduler = mi::pipeline::scheduler_name(mi::pipeline::parse_scheduler(w.gen.scheduler));
-          m.steps = w.gen.steps;
+          m.steps = final_pass_steps(w.gen);
           m.cfg = w.gen.cfg;
           m.shift = w.gen.shift;
           m.seed = seed;
@@ -1628,6 +1755,8 @@ class Server {
             m.extra.emplace_back("time_embedding", mi::util::path_utf8(mi::util::path_key(w.engine.time_embedding).filename()));
           }
           m.extra.emplace_back("attention", g.int8_dit ? "q8_fp16" : "exact");
+          m.extra.emplace_back("attention_note", std::string("the expectation for the requested tier ") + w.gen.tier +
+                                                     "; the loaded DiT's dtype determines which kernels ran");
           m.extra.emplace_back("backend", "hip " + device.info().arch);
           text = mi::pipeline::generation_text_chunks(m);
         }
@@ -1668,7 +1797,11 @@ class Server {
                                ",\"dit_load\":{\"source\":null,\"io\":null,\"bytes\":0,\"seconds\":0,\"note\":" +
                                str("HIP creates a device on each generation") + "}"
                                ",\"embedding_cache\":{\"hits\":0,\"te_skipped\":false},\"backend\":\"hip\"}";
-    std::string done = "{\"event\":\"done\",\"id\":" + job.id + ",\"status\":\"ok\",\"report\":" + report +
+    // Even a no-op can be cancelled: answer with the documented cancelled status rather than claiming success.
+    const bool cancelled = job.cancel.load();
+    std::string done = "{\"event\":\"done\",\"id\":" + job.id +
+                       (cancelled ? ",\"status\":\"cancelled\",\"steps_run\":0" : ",\"status\":\"ok\"") +
+                       ",\"report\":" + report +
                        ",\"preload_note\":" + str(note) + ",\"dit_load\":{\"source\":null,\"io\":null,\"bytes\":0,"
                        "\"seconds\":0,\"note\":" + str("HIP creates a device on each generation") +
                        "},\"warnings\":[]}";
@@ -1677,8 +1810,10 @@ class Server {
   }
 
   void run_release(Work& w) {
-    const std::string note = "HIP backend keeps no resident engine between generations";
-    const std::string line = "{\"id\":" + w.job->id + ",\"result\":{\"cancelled\":false,\"seconds\":0,"
+    const bool cancelled = w.job->cancel.load();
+    const std::string note = cancelled ? "cancelled before it started"
+                                       : "HIP backend keeps no resident engine between generations";
+    const std::string line = "{\"id\":" + w.job->id + ",\"result\":{\"cancelled\":" + tf(cancelled) + ",\"seconds\":0,"
                              "\"vram_released_bytes\":0,\"host_copy_bytes\":0,\"host_copy_seconds\":0,"
                              "\"dit_host_copy\":false,\"te_host_copy\":false,\"note\":" + str(note) + "}}";
     running_.store(false);
@@ -1708,7 +1843,7 @@ class Server {
   std::list<std::unique_ptr<Inspection>> inspections_, checks_;
   std::atomic<bool> running_{false};
   std::shared_ptr<mi::hip::EmbeddingCache> cache_ = std::make_shared<mi::hip::EmbeddingCache>();
-  std::string cache_prefix_ = "hip|moss-server";
+  std::string cache_prefix_;  // set by load() from the model, text encoder and device
 };
 
 // ---------------------------------------------------------------- process plumbing

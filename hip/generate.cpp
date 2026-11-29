@@ -9,9 +9,12 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -254,12 +257,21 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     // blocks, and the block-sized staging buffer the resident ones are uploaded through.
     const int resident = Dit::resident_blocks_for(weights);
     // The file decides the actual dtype: --tier is only a request, and --dit can override it. INT8 blocks stream from
-    // the file through a pinned ring plus one reused staging block; bf16 blocks keep a full pinned copy each.
+    // the file through a pinned ring plus one reused staging block; bf16 blocks keep a full pinned copy each. The index
+    // is immutable for the run, so probe it once per (path, device) instead of on both plan() calls of every generate.
+    // Only successful probes are cached: a malformed index keeps the request's tier as the fallback, exactly as before,
+    // and the real loader still reports it.
     const bool actual_int8 = [&] {
+      static std::mutex mutex;
+      static std::map<std::pair<std::filesystem::path, int>, bool> cache;
+      const std::pair<std::filesystem::path, int> key{component(r.dit_file, "transformer"), device.info().index};
+      std::lock_guard<std::mutex> lock(mutex);
+      if (const auto it = cache.find(key); it != cache.end()) return it->second;
       try {
-        const st::Index probe(component(r.dit_file, "transformer"));
+        const st::Index probe(key.first);
         const std::string qkv = "layers.0.proj.qkv.weight";
-        return probe.has(qkv) ? probe.at(qkv).dtype == "I8" : probe.at("layers.0.proj.q.weight").dtype == "I8";
+        const bool value = probe.has(qkv) ? probe.at(qkv).dtype == "I8" : probe.at("layers.0.proj.q.weight").dtype == "I8";
+        return cache.emplace(key, value).first->second;
       } catch (...) {
         return r.int8_dit;  // the real loader will report a malformed file
       }
