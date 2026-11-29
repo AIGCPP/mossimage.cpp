@@ -26,6 +26,10 @@ SageAttention. The gfx1103 (and other matrix-core) paths are unchanged.
   `--then-prompt` follow-ups; an all-hit request skips the text encoder entirely
 - `--time-embedding FILE` installs a distill bundle's replacement step embedder,
   computed in fp32 with the published bf16 modulation rounding
+- `--init-image FILE [--strength X] [--resize crop|fit|stretch]` runs img2img:
+  the image is VAE-encoded to the DiT latent grid, the schedule is truncated by
+  the strength, and the initial latent mixes that image with the seed's noise.
+  `--mask` (inpainting) is not ported yet.
 - INT8 SageAttention-style attention: u8 probabilities on matrix-core devices, int8 Q/K with fp16 V on RDNA2
 - Accepts the `moss-infer generate` flag set, UTF-8 prompts, single-file
   `--dit`/`--te`/`--vae` overrides, varlen batches and high-resolution support.

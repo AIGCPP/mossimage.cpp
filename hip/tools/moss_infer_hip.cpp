@@ -27,6 +27,7 @@
 
 // The engine's headers before the HIP ones (generate.h): those define __noinline__ as a macro, which libstdc++ uses.
 #include "mossinfer/mossinfer.h"
+#include "pipeline/pipeline_image.h"
 #include "pipeline/png_writer.h"
 #include "pipeline/samplers/initial_noise.h"
 #include "pipeline/samplers/schedules.h"
@@ -117,7 +118,8 @@ struct Args {
   double host_ram_budget = 0;
   std::string step_cache = "off";
   bool direct_io = false, buffered_io = false, vae_tiled = false;
-  bool have_prompt = false, metadata = true, quiet = false, verbose = false, list = false, help = false, version = false;
+  bool have_prompt = false, size_given = false, metadata = true, quiet = false, verbose = false, list = false, help = false,
+       version = false;
   int width = 1024, height = 1024, steps = 50, max_seq = 4096, device = -1;
   double cfg = 3.0, shift = 5.0;
   std::uint64_t vram_budget = 0;
@@ -248,6 +250,15 @@ void apply_params(Args& a, const json::Value& doc) {
   };
   checked_int("height", a.height);
   checked_int("width", a.width);
+  if (p.find("height") != nullptr || p.find("width") != nullptr) a.size_given = true;
+  // img2img keys of the engine's parameters.json; a relative image path is relative to the parameters file.
+  if (const json::Value* v = p.find("init_image"); v != nullptr && v->is_string()) {
+    fs::path image = util::path_from_utf8(v->as_string());
+    if (image.is_relative() && !a.params.empty()) image = a.params.parent_path() / image;
+    a.init_image = util::path_utf8(image);
+  }
+  if (const json::Value* v = p.find("denoise_strength"); v != nullptr && v->is_number())
+    a.strength = static_cast<float>(v->as_double());
   checked_int("steps", a.steps);
   if (const json::Value* s = p.find("seed"); s != nullptr) {
     if (s->is_null())
@@ -363,9 +374,10 @@ void apply_flag(Args& a, const std::string& f, const std::string& v) {
       if (x == std::string::npos) usage("--size takes <W>x<H>");
       a.width = int32("--size", v.substr(0, x));
       a.height = int32("--size", v.substr(x + 1));
+      a.size_given = true;
     }
-    else if (f == "--width") a.width = int32(f, v);
-    else if (f == "--height") a.height = int32(f, v);
+    else if (f == "--width") a.width = int32(f, v), a.size_given = true;
+    else if (f == "--height") a.height = int32(f, v), a.size_given = true;
     else if (f == "--steps") a.steps = int32(f, v);
     else if (f == "--cfg") a.cfg = number(f, v);
     else if (f == "--shift") a.shift = number(f, v);
@@ -490,7 +502,7 @@ Args parse(const std::vector<std::string>& argv) {
   if (a.te_host_pin != "auto") note("--te-host-pin");
   if (!a.control_files.empty() || !a.control_images.empty()) note("--control");
   if (!a.references.empty()) note("--reference");
-  if (!a.init_image.empty() || !a.mask.empty()) note("--init-image/--mask");
+  if (!a.mask.empty()) note("--mask (inpainting needs mask blending, not ported yet)");
   if (!a.hires.empty()) note("--hires");
   if (!a.distill.empty()) note("--distill");
   if (!a.dataspace.empty()) note("--dataspace");
@@ -549,7 +561,7 @@ Args parse(const std::vector<std::string>& argv) {
     usage("--lora-placement takes default, merge or side_branch.");
   if (a.vram_reserve < 0) usage("--vram-reserve must be nonnegative.");
   if (a.host_ram_budget < 0) usage("--host-ram-budget must be nonnegative.");
-  if (a.strength <= 0 || a.strength > 1 || a.hires_strength <= 0 || a.hires_strength > 1)
+  if (a.strength < 0 || a.strength > 1 || a.hires_strength < 0 || a.hires_strength > 1)
     usage("--strength and --hires-strength must be between 0 and 1.");
   if (a.strength != 0.75f && a.init_image.empty()) usage("--strength needs --init-image.");
   if (a.step_cache == "off" && a.step_cache_threshold != 0)
@@ -586,7 +598,8 @@ fs::path followup_path(const fs::path& out, std::size_t n) {
 }
 
 // With report_doc set, the JSON body (without the closing brace) is returned to run_main, which adds the followups.
-int run(const Args& a, std::string* report_doc = nullptr) {
+int run(Args a, std::string* report_doc = nullptr) {
+  std::string report_init;  // the init image path, when img2img actually ran
   hip::Device device(a.device);
   if (a.verbose && !a.quiet)
     std::fprintf(stderr, "hip: device %d, %s (%s); kernels: %s, %s\n", device.info().index, device.info().name.c_str(),
@@ -638,6 +651,20 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   }
   g.width = static_cast<std::uint32_t>(a.width);
   g.height = static_cast<std::uint32_t>(a.height);
+  g.denoise_strength = static_cast<float>(a.strength);
+  if (!a.init_image.empty() && a.strength < 1.0f) {
+    const pipeline::Image image = pipeline::load_image(a.init_image, 3);
+    if (!a.size_given) {
+      // As the CUDA CLI, an init image without an explicit --size sets the output size (a multiple of 16).
+      g.width = static_cast<std::uint32_t>(std::max(16, static_cast<int>(image.width / 16) * 16));
+      g.height = static_cast<std::uint32_t>(std::max(16, static_cast<int>(image.height / 16) * 16));
+      a.width = static_cast<int>(g.width);
+      a.height = static_cast<int>(g.height);
+    }
+    const pipeline::Image sized = pipeline::resize_to(image, static_cast<int>(g.width), static_cast<int>(g.height),
+                                                      pipeline::parse_resize_mode(a.resize));
+    g.init_image.assign(sized.pixels.begin(), sized.pixels.end());
+  }
   g.noise = pipeline::initial_noise(pipeline::parse_noise_layout(a.noise_layout), seed, hip::kDiTLatentChannels,
                                     a.height / 16, a.width / 16);
   const pipeline::FlowSampling flow{a.shift, a.flow_multiplier};
@@ -695,6 +722,7 @@ int run(const Args& a, std::string* report_doc = nullptr) {
   hip::GenerateResult r;
   try {
     r = hip::generate(device, g);
+    if (r.img2img && !r.cancelled) report_init = util::path_utf8(a.init_image);
   } catch (const std::invalid_argument& e) {
     throw std::runtime_error(e.what());  // an internal check, not a usage error: the request was checked above
   }
@@ -730,6 +758,12 @@ int run(const Args& a, std::string* report_doc = nullptr) {
       m.width = a.width;
       m.height = a.height;
       m.extra.emplace_back("noise_layout", pipeline::noise_layout_name(pipeline::parse_noise_layout(a.noise_layout)));
+      if (!report_init.empty()) {
+        m.extra.emplace_back("init_image", util::path_utf8(util::path_key(a.init_image).filename()));
+        char strength_buf[32];
+        std::snprintf(strength_buf, sizeof strength_buf, "%g", a.strength);
+        m.extra.emplace_back("denoise_strength", strength_buf);
+      }
       if (!a.time_embedding.empty())
         m.extra.emplace_back("time_embedding", util::path_utf8(util::path_key(a.time_embedding).filename()));
       m.extra.emplace_back("attention", g.int8_dit ? "q8_fp16" : "exact");
@@ -791,7 +825,11 @@ int run(const Args& a, std::string* report_doc = nullptr) {
            token_obj(uncond_report, 0) + "},\n";
     doc += " \"image\": " + (a.out_png.empty() || r.cancelled ? "null" : path(a.out_png)) + ", \"latents\": " +
            (a.out_latent.empty() ? "null" : path(a.out_latent)) + ",\n";
-    doc += " \"mode\": " + str(a.mode) + ", \"img2img\": null, \"control\": null, \"references\": null,\n";
+    doc += " \"mode\": " + str(a.mode) + ", \"img2img\": " +
+           (report_init.empty() ? std::string("null")
+                                : "{\"init_image\": " + str(report_init) + ", \"denoise_strength\": " + num(a.strength) +
+                                      ", \"encoded\": true}") +
+           ", \"control\": null, \"references\": null,\n";
     doc += " \"accelerators\": {\"lossy\": " + std::string(lossy ? "true" : "false") + ", \"active\": " +
            str(lossy ? (a.step_cache == "off" ? "cfg_truncation" : "fbcache") : "off") +
            ", \"step_cache_threshold\": " + (a.step_cache == "off" ? "null" : num(a.step_cache_threshold)) +
@@ -833,7 +871,7 @@ int run(const Args& a, std::string* report_doc = nullptr) {
            ", \"schedule\": " + str(vae_decode_label(r)) + ", \"planned_tiled\": " +
            std::string(decode_tiled ? "true" : "false") + "},\n";
     doc += " \"timings_s\": {\"total\": " + num(r.total_s) + ", \"load\": " +
-           num(r.text_encoder_load_s + r.dit_load_s) + ", \"encode\": " + num(r.text_encoder_s) +
+           num(r.text_encoder_load_s + r.dit_load_s) + ", \"encode\": " + num(r.text_encoder_s) + ", \"vae_encode\": " + num(r.encode_s) +
            ", \"denoise\": " + num(r.denoise_s) + ", \"decode\": " + num(r.vae_s) +
            ", \"text_encoder_load\": " + num(r.text_encoder_load_s) + ", \"text_encoder\": " +
            num(r.text_encoder_s) + ", \"dit_load\": " + num(r.dit_load_s) + ", \"vae\": " + num(r.vae_s) +

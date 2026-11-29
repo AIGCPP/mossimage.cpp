@@ -55,6 +55,10 @@ struct GenerateRequest {
   // Whether the DiT's blocks use the INT8 ConvRot path. The planner adds its activation scratch only then; a bf16
   // ("reference") DiT does not allocate those buffers.
   bool int8_dit = true;
+  // img2img: an RGB8 image [height, width, 3] to VAE-encode into the starting latents. strength < 1 skips the first
+  // steps of the schedule and mixes the image's latents into the initial noise, as in the CUDA engine.
+  std::vector<std::uint8_t> init_image;
+  float denoise_strength = 1.0f;
   bool decode = true;  // false: stop at the final latents
   bool verbose = false;  // print the HIP-only device/copy/progress details (off matches the CUDA CLI's output)
   bool vae_tiled = false;  // --vae-tiled: decode in tiles; MI_HIP_VAE_BAND_TILE_PX sets the band height
@@ -79,7 +83,8 @@ struct GenerateResult {
   std::uint32_t width = 0, height = 0;
   std::vector<std::uint8_t> rgb;  // [height, width, 3]; empty without the decode
   std::vector<float> latents;     // the final latents, f32 [128, height / 16, width / 16]
-  double text_encoder_s = 0, text_encoder_load_s = 0, dit_load_s = 0, denoise_s = 0, vae_s = 0;
+  double text_encoder_s = 0, text_encoder_load_s = 0, dit_load_s = 0, denoise_s = 0, vae_s = 0, encode_s = 0;
+  bool img2img = false;  // an init image was encoded and the schedule was truncated by its strength
   bool cancelled = false;                 // stopped by GenerateRequest::cancelled
   int steps_run = 0;                      // sampling steps actually executed
   double total_s = 0;                     // wall time of generate(), as in the CUDA CLI's summary
