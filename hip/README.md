@@ -118,6 +118,7 @@ bf16 blocks use the packed path (weights packed on the host at load, ~216 MiB pe
 - The text encoder's INT8 ConvRot weights dequantize to bf16 on the host or device via the same radix-4 H4 butterfly stages (`dequant_fast.h`, `te_dequant.hip`), O(g log g) instead of O(g²). `MI_HIP_TE_EXACT_DEQUANT` selects the slower bit-exact reference; `MI_HIP_TE_DEVICE_DEQUANT=0` and `MI_HIP_TE_PACKED_GEMM` select the alternative GEMM paths.
 - The DiT attention head stride is the head dimension (128), not the full residual width; the LoRA delta is added before the base GEMM's bf16 rounding, not after.
 - Grids that scale with token count are chunked to stay within driver limits; partial M tiles are padded and launch errors are checked. `MI_HIP_OP_TIME` prints a per-op DiT timing breakdown.
+- The one-shot CLI releases the text encoder after its encode, so its large pinned host image does not sit in system RAM while sampling; on APUs that back device allocations from shared RAM this removes a ~9% per-step slowdown at 1536x1024. The server keeps the encoder resident for later requests; set `MI_HIP_FREE_TE_AFTER_ENCODE=1` to drop it after every encode instead (pays about 5 s to rebuild on the next prompt, worth it for long generations). Both paths produce identical images.
 
 ## Checks and benchmarks
 

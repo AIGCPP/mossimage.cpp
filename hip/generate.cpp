@@ -98,6 +98,8 @@ struct Engine::State {
   std::optional<Lora> lora;
   std::optional<VaeDecoder> vae;
   std::optional<TextEncoder> te;
+  TextEncoderOptions te_options;
+  bool release_te_after_run = false;
   std::optional<TimeEmbedding> time_embedding;
   std::optional<Dit> dit;
   // Load timings are charged to the first run that uses the weights, so the report keeps its historical shape.
@@ -116,6 +118,7 @@ Engine::~Engine() = default;
 bool Engine::loaded() const noexcept { return state_->loaded; }
 const LoadConfig& Engine::config() const noexcept { return state_->config; }
 Device& Engine::device() noexcept { return state_->device; }
+void Engine::set_release_te_after_run(bool on) noexcept { state_->release_te_after_run = on; }
 
 // One component's file: a single-file override, or the named component under the bundle directory.
 std::filesystem::path component_path(const LoadConfig& cfg, const std::filesystem::path& file, const char* sub) {
@@ -299,14 +302,13 @@ LoadInfo Engine::load(const LoadConfig& cfg, const LoadHint& hint) {
 
   {
     double t0 = now_s();
-    TextEncoderOptions te_options;
     const char* ed = std::getenv("MI_HIP_TE_EXACT_DEQUANT");
-    te_options.exact_dequant = ed != nullptr && std::strcmp(ed, "0") != 0;
+    s.te_options.exact_dequant = ed != nullptr && std::strcmp(ed, "0") != 0;
     const char* pg = std::getenv("MI_HIP_TE_PACKED_GEMM");
-    te_options.tiled_gemm = pg == nullptr || std::strcmp(pg, "0") == 0;
+    s.te_options.tiled_gemm = pg == nullptr || std::strcmp(pg, "0") == 0;
     const char* dd = std::getenv("MI_HIP_TE_DEVICE_DEQUANT");
-    te_options.device_dequant = dd == nullptr || std::strcmp(dd, "0") != 0;
-    s.te.emplace(s.device, component_path(cfg, cfg.te_file, "text_encoder"), te_options);
+    s.te_options.device_dequant = dd == nullptr || std::strcmp(dd, "0") != 0;
+    s.te.emplace(s.device, component_path(cfg, cfg.te_file, "text_encoder"), s.te_options);
     s.te_load_s = now_s() - t0;
     info.te_seconds = s.te_load_s;
   }
@@ -504,6 +506,13 @@ GenerateResult Engine::run(const GenerateRequest& r) {
         missing.push_back(i);
     }
     out.te_skipped = missing.empty();
+    if (!missing.empty() && !state.te) {
+      // A previous run freed the encoder (one-shot path, or MI_HIP_FREE_TE_AFTER_ENCODE). Rebuild it with the same
+      // options so an Engine reused for another generation stays correct.
+      const double t0 = now_s();
+      state.te.emplace(device, component_path(state.config, state.config.te_file, "text_encoder"), state.te_options);
+      own_te_load_s = now_s() - t0;
+    }
     if (!missing.empty()) {
       report("text encoder load", 1, 1);
       t0 = now_s();
@@ -519,6 +528,12 @@ GenerateResult Engine::run(const GenerateRequest& r) {
       out.text_encoder_s = now_s() - t0;
       out.text_encoder_load_s = own_te_load_s;  // 0 when the weights were already resident
       report("text encoder", 1, 1);
+      if (state.release_te_after_run || std::getenv("MI_HIP_FREE_TE_AFTER_ENCODE") != nullptr) {
+        // Drop the TE's large pinned host image and device staging before the sampling loop. On APUs that back device
+        // allocations from shared RAM, holding it makes every step measurably slower (~9% at 1536x1024 here).
+        state.te.reset();
+        device.synchronize();
+      }
     } else {
       // Every sequence came from the cache: the encoder's weights were never loaded, so both stages take no time.
       // Keep the same pair of progress notifications as a real encode (0 then 1 for each stage).
@@ -889,6 +904,7 @@ GenerateResult Engine::run(const GenerateRequest& r) {
 
 GenerateResult generate(Device& device, const GenerateRequest& r) {
   Engine engine(device);
+  engine.set_release_te_after_run(true);  // one-shot: no later run can reuse the encoder
   const LoadInfo li = engine.load(config_from_request(r), hint_from_request(r));
   GenerateResult out = engine.run(r);
   // The one-shot form keeps its historical report: the load it just performed belongs to this generation.
