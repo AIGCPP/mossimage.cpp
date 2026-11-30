@@ -95,6 +95,9 @@ class VaeDecoder {
   // The schedule with the smallest workspace for this band height, and among those the fastest. tile is in image
   // pixels, a multiple of 8.
   static VaeTilePlan plan_tiled_min_memory(int base_channels, std::uint32_t h, std::uint32_t w, int tile);
+  // The fastest exact band-tiled schedule that fits `budget_bytes` of workspace, searching every plausible band
+  // height and checkpoint cap. The cost model is the same one plan_tiled_min_memory uses to rank equal-memory paths.
+  static VaeTilePlan plan_tiled(int base_channels, std::uint32_t h, std::uint32_t w, std::size_t budget_bytes);
   // A fixed schedule: segments of at most six units, each banded at `tile` (or one band when that covers the
   // segment). Useful for testing every band grid, including a partial final band.
   static VaeTilePlan plan_tiled_uniform(int base_channels, std::uint32_t h, std::uint32_t w, int tile);

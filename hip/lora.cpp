@@ -144,80 +144,93 @@ struct Adapter {
 
 }  // namespace
 
-Lora::Lora(const std::filesystem::path& file, float strength, int blocks) {
-  const std::u8string path_u8 = file.u8string();
-  path_ = std::string(path_u8.begin(), path_u8.end());
-  blocks_.assign(static_cast<std::size_t>(blocks), LoraBlock{});
-  if (file.empty()) return;
-  if (!std::filesystem::is_regular_file(file)) fail("not a file: " + path_);
+Lora::Lora(const std::filesystem::path& file, float strength, int blocks)
+    : Lora(std::vector<Spec>{{file, strength}}, blocks) {}
 
-  st::File st_file(file);
-  // Alpha names are built in normalized form, but safetensors lookup is by the file's original key. Keep the mapping
-  // so `lora_unet_layers_0_proj_q.alpha` or `diffusion_model.layers.0.proj.q.alpha` is found from
-  // `layers.0.proj.q.alpha`.
-  std::unordered_map<std::string, std::string> original_key;
-  for (const st::TensorInfo& info : st_file.tensors()) original_key.emplace(normalize(info.name), info.name);
-  // Group the file's keys by (layer, module). A module may have lora_down/lora_up/alpha separately.
-  std::vector<Target> targets;
-  for (const st::TensorInfo& info : st_file.tensors()) {
-    Target t;
-    if (!parse_target(info.name, st_file, t)) continue;
-    if (t.layer < 0 || t.layer >= blocks) continue;
-    std::size_t slot = targets.size();
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-      if (targets[i].layer == t.layer && targets[i].module == t.module) {
-        slot = i;
-        break;
-      }
-    }
-    if (slot == targets.size()) targets.push_back(t);
-    Target& found = targets[slot];
-    if (t.down) found.down = t.down;
-    if (t.up) found.up = t.up;
-  }
+Lora::Lora(const std::vector<Spec>& specs, int blocks) {
+  blocks_.assign(static_cast<std::size_t>(blocks), LoraBlock{});
+  if (specs.empty()) return;
 
   constexpr int kDim = 3072, kFfn = 8192;
-  // PEFT/diffusers files put alpha in lora_adapter_metadata instead of an alpha tensor. Without it the adapter runs
-  // at alpha/rank = 1, which is wrong for those files (the engine uses the same fallback).
-  const std::optional<double> meta_alpha = st_file.lora_metadata_alpha();
   std::vector<Adapter> adapters;
-  for (const Target& t : targets) {
-    if (t.down == nullptr || t.up == nullptr) continue;
-    const int rank = static_cast<int>(t.down->shape[0]);
-    if (rank <= 0) fail("a LoRA rank is zero");
-    float alpha = 0;  // 0: no alpha anywhere, use alpha / rank = 1
-    const auto ak = original_key.find(t.alpha_name);
-    if (ak != original_key.end()) {
-      const st::TensorInfo* ai = st_file.find(ak->second);
-      if (ai != nullptr) {
-        const std::vector<float> av = read_f32(st_file, *ai);
-        if (!av.empty() && std::isfinite(av[0])) alpha = av[0];
-      }
-    }
-    if (alpha == 0 && meta_alpha.has_value() && std::isfinite(*meta_alpha) && *meta_alpha > 0)
-      alpha = static_cast<float>(*meta_alpha);
-    if (alpha == 0) alpha = static_cast<float>(rank);
-    const float coef = strength * (alpha / static_cast<float>(rank));
-    int n = 0, k = 0;
-    switch (static_cast<LoraSite>(t.site)) {
-      // A fused adapter stores q|k|v as one [3 kDim, rank] up factor; the engine splits it into three sites. The branch
-      // assembly below keeps a fused factor intact (n == 3 kDim) and concatenates separate q/k/v factors into one.
-      case LoraSite::kQkv: n = t.module == "qkv" ? 3 * kDim : kDim, k = kDim; break;
-      case LoraSite::kO: n = kDim, k = kDim; break;
-      case LoraSite::kUpGate: n = 2 * kFfn, k = kDim; break;
-      case LoraSite::kDown: n = kDim, k = kFfn; break;
-    }
-    Adapter a;
-    a.layer = t.layer;
-    a.site = t.site;
-    a.module = t.module;
-    a.data = read_one(st_file, *t.down, *t.up, coef, n, k);
-    adapters.push_back(std::move(a));
-    ++adapters_;
-  }
-  if (adapters.empty()) fail("no DiT block adapters found in " + path_);
+  for (const Spec& spec : specs) {
+    if (spec.file.empty()) continue;
+    const std::u8string path_u8 = spec.file.u8string();
+    const std::string path_str(path_u8.begin(), path_u8.end());
+    if (!std::filesystem::is_regular_file(spec.file)) fail("not a file: " + path_str);
 
-  // Assemble one branch per (block, site). q, k and v adapters share the fused qkv site's output rows.
+    st::File st_file(spec.file);
+    // Alpha names are built in normalized form, but safetensors lookup is by the file's original key. Keep the mapping
+    // so `lora_unet_layers_0_proj_q.alpha` or `diffusion_model.layers.0.proj.q.alpha` is found from
+    // `layers.0.proj.q.alpha`.
+    std::unordered_map<std::string, std::string> original_key;
+    for (const st::TensorInfo& info : st_file.tensors()) original_key.emplace(normalize(info.name), info.name);
+    // Group the file's keys by (layer, module). A module may have lora_down/lora_up/alpha separately.
+    std::vector<Target> targets;
+    for (const st::TensorInfo& info : st_file.tensors()) {
+      Target t;
+      if (!parse_target(info.name, st_file, t)) continue;
+      if (t.layer < 0 || t.layer >= blocks) continue;
+      std::size_t slot = targets.size();
+      for (std::size_t i = 0; i < targets.size(); ++i) {
+        if (targets[i].layer == t.layer && targets[i].module == t.module) {
+          slot = i;
+          break;
+        }
+      }
+      if (slot == targets.size()) targets.push_back(t);
+      Target& found = targets[slot];
+      if (t.down) found.down = t.down;
+      if (t.up) found.up = t.up;
+    }
+
+    // PEFT/diffusers files put alpha in lora_adapter_metadata instead of an alpha tensor. Without it the adapter runs
+    // at alpha/rank = 1, which is wrong for those files (the engine uses the same fallback).
+    const std::optional<double> meta_alpha = st_file.lora_metadata_alpha();
+    int file_adapters = 0;
+    for (const Target& t : targets) {
+      if (t.down == nullptr || t.up == nullptr) continue;
+      const int rank = static_cast<int>(t.down->shape[0]);
+      if (rank <= 0) fail("a LoRA rank is zero in " + path_str);
+      float alpha = 0;  // 0: no alpha anywhere, use alpha / rank = 1
+      const auto ak = original_key.find(t.alpha_name);
+      if (ak != original_key.end()) {
+        const st::TensorInfo* ai = st_file.find(ak->second);
+        if (ai != nullptr) {
+          const std::vector<float> av = read_f32(st_file, *ai);
+          if (!av.empty() && std::isfinite(av[0])) alpha = av[0];
+        }
+      }
+      if (alpha == 0 && meta_alpha.has_value() && std::isfinite(*meta_alpha) && *meta_alpha > 0)
+        alpha = static_cast<float>(*meta_alpha);
+      if (alpha == 0) alpha = static_cast<float>(rank);
+      const float coef = spec.strength * (alpha / static_cast<float>(rank));
+      int n = 0, k = 0;
+      switch (static_cast<LoraSite>(t.site)) {
+        // A fused adapter stores q|k|v as one [3 kDim, rank] up factor; the engine splits it into three sites. The
+        // branch assembly below keeps a fused factor intact (n == 3 kDim) and concatenates separate q/k/v factors
+        // into one, or concatenates fused factors from several files.
+        case LoraSite::kQkv: n = t.module == "qkv" ? 3 * kDim : kDim, k = kDim; break;
+        case LoraSite::kO: n = kDim, k = kDim; break;
+        case LoraSite::kUpGate: n = 2 * kFfn, k = kDim; break;
+        case LoraSite::kDown: n = kDim, k = kFfn; break;
+      }
+      Adapter a;
+      a.layer = t.layer;
+      a.site = t.site;
+      a.module = t.module;
+      a.data = read_one(st_file, *t.down, *t.up, coef, n, k);
+      adapters.push_back(std::move(a));
+      ++adapters_;
+      ++file_adapters;
+    }
+    if (file_adapters == 0) fail("no DiT block adapters found in " + path_str);
+  }
+  if (adapters.empty()) fail("no DiT block adapters found in the LoRA files");
+
+  // Assemble one branch per (block, site). Every adapter's rank appends rows to A and columns to B, so a stack of
+  // files is computed by the same two GEMMs: sum_i coef_i B_i (A_i x) = B_stack (A_stack x). The separate
+  // q/k/v factors land in their own output rows, and a fused q|k|v factor stays in the row range [0, 3 kDim).
   struct Branch {
     int layer = 0, site = 0;
     Loaded data;
@@ -233,39 +246,47 @@ Lora::Lora(const std::filesystem::path& file, float strength, int blocks) {
       Branch br;
       br.layer = l;
       br.site = s;
-      if (s == static_cast<int>(LoraSite::kQkv) && adapters[parts[0]].data.n != 3 * kDim) {
-        int rank = 0;
-        for (std::size_t i : parts) rank += adapters[i].data.rank;
-        br.data.rank = rank;
-        br.data.n = 3 * kDim;
-        br.data.k = kDim;
-        br.data.a.assign(static_cast<std::size_t>(rank) * kDim, 0);
-        br.data.b.assign(static_cast<std::size_t>(3 * kDim) * rank, 0);
-        int col = 0;
-        for (std::size_t i : parts) {
-          const Adapter& part = adapters[i];
-          const int r = part.data.rank;
-          int row0 = 0;
-          if (part.module == "k") row0 = kDim;
-          if (part.module == "v") row0 = 2 * kDim;
-          for (int j = 0; j < r; ++j) {
-            std::memcpy(br.data.a.data() + static_cast<std::size_t>(col + j) * kDim,
-                        part.data.a.data() + static_cast<std::size_t>(j) * kDim,
-                        static_cast<std::size_t>(kDim) * sizeof(bf16));
-          }
-          for (int row = 0; row < kDim; ++row) {
-            std::memcpy(br.data.b.data() + static_cast<std::size_t>(row0 + row) * rank + col,
-                        part.data.b.data() + static_cast<std::size_t>(row) * r,
-                        static_cast<std::size_t>(r) * sizeof(bf16));
-          }
-          col += r;
+      int rank = 0, n = 0, k = 0;
+      for (std::size_t i : parts) {
+        rank += adapters[i].data.rank;
+        n = std::max(n, adapters[i].data.n);
+        if (k == 0) k = adapters[i].data.k;
+        else if (k != adapters[i].data.k) fail("mixed LoRA input widths on one DiT site");
+      }
+      // Separate q/k/v factors each have n == kDim, but they write into three row blocks of the fused qkv branch;
+      // a fused q|k|v factor already has n == 3 kDim. Either way the branch owns the full 3 kDim output rows.
+      if (s == static_cast<int>(LoraSite::kQkv)) n = 3 * kDim;
+      br.data.rank = rank;
+      br.data.n = n;
+      br.data.k = k;
+      br.data.a.assign(static_cast<std::size_t>(rank) * k, 0);
+      br.data.b.assign(static_cast<std::size_t>(n) * rank, 0);
+      int col = 0;
+      for (std::size_t i : parts) {
+        const Adapter& part = adapters[i];
+        const int r = part.data.rank;
+        int row0 = 0;
+        if (part.module == "k") row0 = kDim;
+        if (part.module == "v") row0 = 2 * kDim;
+        for (int j = 0; j < r; ++j) {
+          std::memcpy(br.data.a.data() + static_cast<std::size_t>(col + j) * k,
+                      part.data.a.data() + static_cast<std::size_t>(j) * k,
+                      static_cast<std::size_t>(k) * sizeof(bf16));
         }
-      } else {
-        br.data = std::move(adapters[parts[0]].data);
+        for (int row = 0; row < part.data.n; ++row) {
+          std::memcpy(br.data.b.data() + static_cast<std::size_t>(row0 + row) * rank + col,
+                      part.data.b.data() + static_cast<std::size_t>(row) * r,
+                      static_cast<std::size_t>(r) * sizeof(bf16));
+        }
+        col += r;
       }
       branches.push_back(std::move(br));
     }
   }
+  // The per-file factors are no longer needed once the branches hold their assembled copies. A large stack would
+  // otherwise keep three host copies of its weights alive at once (files, branches, pinned upload buffer).
+  adapters.clear();
+  adapters.shrink_to_fit();
 
   std::uint64_t total = 0;
   for (const Branch& br : branches) {
@@ -276,7 +297,7 @@ Lora::Lora(const std::filesystem::path& file, float strength, int blocks) {
   HostBuffer host(total);
   auto* base = static_cast<std::byte*>(host.data());
   std::uint64_t off = 0;
-  for (const Branch& br : branches) {
+  for (Branch& br : branches) {
     const std::size_t a_bytes = static_cast<std::size_t>(br.data.rank) * br.data.k * 2;
     const std::size_t b_bytes = static_cast<std::size_t>(br.data.n) * br.data.rank * 2;
     std::memcpy(base + off, br.data.a.data(), a_bytes);
@@ -292,7 +313,11 @@ Lora::Lora(const std::filesystem::path& file, float strength, int blocks) {
     site.k = br.data.k;
     site.a = a_dev;
     site.b = b_dev;
+    br.data.a.clear();
+    br.data.b.clear();
   }
+  branches.clear();
+  branches.shrink_to_fit();
   weights_ = DeviceBuffer(total);
   weights_.upload(host.data(), total);
   auto* dev = static_cast<std::byte*>(weights_.data());
@@ -305,5 +330,4 @@ Lora::Lora(const std::filesystem::path& file, float strength, int blocks) {
   }
   loaded_ = true;
 }
-
 }  // namespace mi::hip

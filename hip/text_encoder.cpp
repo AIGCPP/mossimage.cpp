@@ -53,6 +53,7 @@ struct WeightSource {
   const st::File* file = nullptr;      // set for file tensors
   const st::TensorInfo* info = nullptr;  // set for file tensors
   const bf16* host_bf16 = nullptr;     // set for dequantized I8 weights or device-dequant int8 weights
+  const bf16* mapped = nullptr;        // read-only view of a file tensor (the embedding table)
   std::uint64_t bytes = 0;
   bool is_i8 = false;                  // raw int8, to be dequantized on the device
   std::uint64_t scale_off = 0;         // into the device scale array
@@ -180,7 +181,7 @@ struct TextEncoder::Impl {
       const std::string shard_key(shard_u8.begin(), shard_u8.end());
       auto& file = files[shard_key];
       if (!file) file = std::make_unique<st::File>(shard);
-      tensors[key] = {file.get(), &file->at(name), nullptr, file->at(name).bytes};
+      tensors[key] = {file.get(), &file->at(name), nullptr, nullptr, file->at(name).bytes};
     }
     // The high tier's text encoder ships int8 ConvRot weights. By default the layer weights stay int8 on the device and
     // te_dequant.hip runs the radix-4 transform there; the embedding and final norm stay on the host path because they
@@ -266,12 +267,12 @@ struct TextEncoder::Impl {
     for (std::size_t i = 0; i < host_keys.size(); ++i) {
       const std::string& key = host_keys[i];
       const std::size_t count = static_cast<std::size_t>(tensors[key].info->bytes);
-      tensors[key] = {nullptr, nullptr, dq + host_off[i], 2 * count};
+      tensors[key] = {nullptr, nullptr, dq + host_off[i], nullptr, 2 * count};
     }
     for (std::size_t i = 0; i < dev_keys.size(); ++i) {
       const std::string& key = dev_keys[i];
       const std::size_t count = static_cast<std::size_t>(tensors[key].info->bytes);
-      tensors[key] = {nullptr, nullptr, reinterpret_cast<const bf16*>(i8p + dev_off[i]), count, true, scale_off[i]};
+      tensors[key] = {nullptr, nullptr, reinterpret_cast<const bf16*>(i8p + dev_off[i]), nullptr, count, true, scale_off[i]};
     }
     if (devdq && scale_elems != 0) {
       scales_dev = DeviceBuffer(static_cast<std::size_t>(4 * scale_elems));
@@ -282,6 +283,8 @@ struct TextEncoder::Impl {
       fail("language_model.embed_tokens.weight must be [vocab, 4096]");
     }
     embed = it->second;
+    if (embed.file != nullptr && embed.info != nullptr && embed.host_bf16 == nullptr)
+      embed.mapped = static_cast<const bf16*>(embed.file->map(*embed.info));
     vocab = static_cast<std::int64_t>(embed.bytes / (2 * kTeHidden));
     final_norm = lookup("language_model.norm.weight", {kTeHidden});
     for (int i = 0; i < kTeLayers; ++i) layers.push_back(plan_layer(i));
@@ -735,7 +738,10 @@ std::vector<std::vector<bf16>> TextEncoder::Impl::encode(const std::vector<std::
       std::size_t r = 0;
       for (const auto& sq : seqs) {
         for (const std::int32_t id : sq) {
-          if (embed.file) {
+          if (embed.mapped) {
+            std::memcpy(rows.data() + r++ * kTeHidden, embed.mapped + static_cast<std::size_t>(id) * kTeHidden,
+                        kTeHidden * 2);
+          } else if (embed.file) {
             embed.file->read(*embed.info, rows.data() + r++ * kTeHidden, static_cast<std::uint64_t>(id) * kTeHidden * 2,
                              kTeHidden * 2);
           } else {

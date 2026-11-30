@@ -35,8 +35,17 @@ struct LoraBlock {
 
 class Lora {
  public:
+  // One adapter file and the strength applied to every adapter it contains.
+  struct Spec {
+    std::filesystem::path file;
+    float strength = 1.0f;
+  };
+
   // Throws std::runtime_error on an unreadable file or an adapter with no supported target. `blocks` is the DiT's
-  // layer count; `strength` scales every adapter in the file.
+  // layer count. Several files on the same site are concatenated into one higher-rank side branch, so multiple
+  // adapters are computed by the same two GEMMs as one (their deltas sum exactly, up to bf16 rounding).
+  Lora(const std::vector<Spec>& specs, int blocks);
+  // Backwards-compatible single-file form.
   Lora(const std::filesystem::path& file, float strength, int blocks);
 
   bool loaded() const { return loaded_; }
@@ -53,7 +62,6 @@ class Lora {
   };
 
  private:
-  std::string path_;
   bool loaded_ = false;
   int adapters_ = 0, max_rank_ = 0, max_n_ = 0;
   DeviceBuffer weights_;  // all blocks' A/B factors, contiguous

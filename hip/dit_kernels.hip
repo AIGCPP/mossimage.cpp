@@ -203,4 +203,121 @@ void rope_table(bf16_bits* out, int height, int width, int text_length, hipStrea
   check_launch("rope_table");
 }
 
+// The host's latent-to-token loop, on the device. lat[c, p] -> tokens[p, c], rounded once to bf16 in the same order.
+__global__ void latents_to_tokens_kernel(const float* lat, bf16_bits* tokens, int c, int hw) {
+  const std::int64_t n = static_cast<std::int64_t>(c) * hw;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    const int p = static_cast<int>(i % hw), ch = static_cast<int>(i / hw);
+    tokens[static_cast<std::int64_t>(p) * c + ch] = bf(lat[i]);
+  }
+}
+
+void latents_to_tokens(const float* lat, bf16_bits* tokens, int c, int hw, hipStream_t stream) {
+  const std::int64_t n = static_cast<std::int64_t>(c) * hw;
+  if (n <= 0) return;
+  const std::int64_t wanted = (n + 255) / 256;
+  latents_to_tokens_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(
+      lat, tokens, c, hw);
+  check_launch("latents_to_tokens");
+}
+
+struct CfgEulerArgs {
+  float* lat;
+  const bf16_bits* pred;
+  int c, hw;
+  float cfg, h;
+  bool use_cfg;
+};
+
+// sampler_kernels.h's cfg_velocity + velocity_euler, in that order and with the same fp32 rounding. The head produces
+// bf16 [row, hw, c]; i = c * hw + p addresses pred[i] = pred[p * c + ch], matching the host's [row][c * hw + p].
+__global__ void cfg_euler_kernel(const CfgEulerArgs a) {
+  const std::int64_t n = static_cast<std::int64_t>(a.c) * a.hw;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    const int p = static_cast<int>(i % a.hw), ch = static_cast<int>(i / a.hw);
+    const std::int64_t at = static_cast<std::int64_t>(p) * a.c + ch;  // pred is [row, hw, c]
+    const float c = f(a.pred[at]);
+    float v = c;
+    if (a.use_cfg) {
+      const float u = f(a.pred[n + at]);
+      const float diff = c - u;
+      const float scaled = a.cfg * diff;
+      v = u + scaled;
+    }
+    const float step = a.h * v;
+    a.lat[i] = a.lat[i] + step;
+  }
+}
+
+void cfg_velocity_euler(float* lat, const bf16_bits* pred, int c, int hw, float cfg, float h, bool use_cfg,
+                        hipStream_t stream) {
+  const std::int64_t n = static_cast<std::int64_t>(c) * hw;
+  if (n <= 0) return;
+  const CfgEulerArgs a{lat, pred, c, hw, cfg, h, use_cfg};
+  const std::int64_t wanted = (n + 255) / 256;
+  cfg_euler_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(a);
+  check_launch("cfg_velocity_euler");
+}
+
+struct CacheVecArgs {
+  const bf16_bits* x, *y;
+  bf16_bits* out;
+  bool sub;
+};
+
+__global__ void cache_vec_kernel(const CacheVecArgs a, std::int64_t n) {
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    a.out[i] = bf(a.sub ? f(a.x[i]) - f(a.y[i]) : f(a.x[i]) + f(a.y[i]));
+  }
+}
+
+void cache_vec(const bf16_bits* x, const bf16_bits* y, bf16_bits* out, std::int64_t n, bool sub, hipStream_t stream) {
+  if (n <= 0) return;
+  const CacheVecArgs a{x, y, out, sub};
+  const std::int64_t wanted = (n + 255) / 256;
+  cache_vec_kernel<<<dim3(static_cast<unsigned>(wanted < 65535 ? wanted : 65535)), dim3(256), 0, stream>>>(a, n);
+  check_launch("cache_vec");
+}
+
+void cache_sub(const bf16_bits* x, const bf16_bits* base, bf16_bits* out, std::int64_t n, hipStream_t stream) {
+  cache_vec(x, base, out, n, true, stream);
+}
+
+void cache_add_inplace(bf16_bits* x, const bf16_bits* delta, std::int64_t n, hipStream_t stream) {
+  cache_vec(x, delta, x, n, false, stream);
+}
+
+__global__ void cache_diff_partial(const bf16_bits* r, const bf16_bits* prev, float* partials, std::int64_t n) {
+  float num = 0.0f, den = 0.0f;
+  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+       i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    const float a = f(r[i]), b = f(prev[i]);
+    num += fabsf(a - b);
+    den += fabsf(b);
+  }
+  partials[2 * blockIdx.x] = num;
+  partials[2 * blockIdx.x + 1] = den;
+}
+
+__global__ void cache_diff_finish(const float* partials, float* sums, int blocks) {
+  float num = 0.0f, den = 0.0f;
+  for (int b = 0; b < blocks; ++b) {
+    num += partials[2 * b];
+    den += partials[2 * b + 1];
+  }
+  sums[0] = num;
+  sums[1] = den;
+}
+
+void cache_diff(const bf16_bits* r, const bf16_bits* prev, float* partials, float* sums, int blocks, std::int64_t n,
+                hipStream_t stream) {
+  if (n <= 0 || blocks <= 0) return;
+  cache_diff_partial<<<dim3(static_cast<unsigned>(blocks)), dim3(256), 0, stream>>>(r, prev, partials, n);
+  cache_diff_finish<<<dim3(1), dim3(1), 0, stream>>>(partials, sums, blocks);
+  check_launch("cache_diff");
+}
+
 }  // namespace hip_block

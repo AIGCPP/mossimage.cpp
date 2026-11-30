@@ -10,14 +10,19 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <stdexcept>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
 #endif
 
+#include "latent_preview.h"
 #include "lora.h"
+#include "sampler.h"
+#include "safetensors.h"
 #include "text_encoder.h"
+#include "time_embedding.h"
 #include "vae.h"
 
 namespace mi::hip {
@@ -70,6 +75,13 @@ int band_tile_px() {
 }  // namespace
 
 GenerateResult generate(Device& device, const GenerateRequest& r) {
+  const double t_start = now_s();
+  const std::uint64_t total_mem = device.info().total_memory;
+  GenerateResult out;
+  const auto sample_peak = [&] {
+    const std::uint64_t free = device.free_memory();
+    out.peak_device_bytes = std::max(out.peak_device_bytes, total_mem > free ? total_mem - free : 0);
+  };
   if (r.width == 0 || r.height == 0 || r.width % 16 != 0 || r.height % 16 != 0) fail("width and height must be multiples of 16");
   const std::uint32_t lh = r.height / 16, lw = r.width / 16;
   if (r.noise.size() != std::size_t{kDiTLatentChannels} * lh * lw) fail("noise must be [128, height / 16, width / 16]");
@@ -77,11 +89,11 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   if (r.cond_ids.empty()) fail("the prompt has no tokens");
   const bool cfg = r.cfg != 1.0f;
   if (cfg && r.uncond_ids.empty()) fail("the negative prompt has no tokens");
+  const bool explicit_tile = std::getenv("MI_HIP_VAE_BAND_TILE_PX") != nullptr;
   const auto report = [&](const char* stage, int done, int total) {
     if (r.progress) r.progress(stage, done, total);
   };
 
-  GenerateResult out;
   out.width = r.width;
   out.height = r.height;
   // A component may be a single safetensors file (--dit/--te/--vae) instead of the bundle's directory.
@@ -92,9 +104,12 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   // The adapter holds device weights for the whole run. Allocate it before any memory budget is computed so that
   // the budget and the later activation check both account for it.
   std::optional<Lora> lora;
-  if (!r.lora_file.empty()) {
+  if (!r.loras.empty()) {
     device.make_current();
-    lora.emplace(r.lora_file, r.lora_scale, kDiTLayers);
+    std::vector<Lora::Spec> specs;
+    specs.reserve(r.loras.size());
+    for (const GenerateRequest::LoraSpec& s : r.loras) specs.push_back({s.file, s.strength});
+    lora.emplace(specs, kDiTLayers);
   }
   const std::uint64_t lora_bytes = lora != std::nullopt ? static_cast<std::uint64_t>(lora->device_bytes()) : 0;
   if (r.vram_budget != 0 && lora_bytes >= r.vram_budget)
@@ -105,7 +120,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   // The VAE first (about 0.1 GiB of weights, kept through the run). A full decode that fails is retried in tiles
   // after the text encoder and DiT have been freed.
   std::optional<VaeDecoder> vae;
-  bool force_tiled = false;
+  bool force_tiled = r.memory_mode == MemoryMode::kMinMemory;
   if (r.decode) {
     vae.emplace(device, component(r.vae_file, "vae/diffusion_pytorch_model.safetensors"));
     vae->set_profile(std::getenv("MI_HIP_VAE_PROFILE") != nullptr);
@@ -114,7 +129,10 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     if (budget_limit != 0 && vae->weight_bytes() + vae->workspace_bytes(lh, lw) > budget_limit) {
       std::uint64_t tiled_bytes = 0;
       try {
-        tiled_bytes = VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px()).workspace_bytes;
+        const std::uint64_t budget = budget_limit > vae->weight_bytes() ? budget_limit - vae->weight_bytes() : 0;
+        tiled_bytes = explicit_tile
+                          ? VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px()).workspace_bytes
+                          : VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, budget).workspace_bytes;
       } catch (const std::exception& e) {
         std::fprintf(stderr, "moss-infer-hip: no tiled VAE schedule: %s\n", e.what());
       }
@@ -144,7 +162,8 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   // scratch kept by the Dit (its input and SiTU-GLU buffers, at the longest prompt) and the refined text rows, plus a
   // reserve for the code objects and the runtime; and the device memory of its weights, what the device has free beside
   // that (the automatic budget) or what the VRAM budget leaves beside the VAE's weights and that, the smaller of the two,
-  // less the allocations' rounding. The blocks past it stream from pinned host memory. A budget below
+  // less the allocations' rounding. INT8 blocks past it stream from the file through a pinned ring; bf16 ones from pinned
+  // host copies. A budget below
   // Dit::minimum_weight_bytes() is refused, never raised: the weights then keep within it. Checked from the token counts
   // before the text encoder runs, so a run that cannot be held is refused without it, and again from the encoder's
   // output lengths with the memory free when the DiT loads.
@@ -173,7 +192,14 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       text_rows += length;
       longest = std::max(longest, length);
     }
-    return Dit::activation_bytes(tokens, lengths.size(), hw, int8, lora.has_value()) +
+    // The opt-in First-Block Cache keeps five bf16 video-token snapshots per row (x0, x1, r0, prev r0, tail residual),
+    // plus a two-float reduction; charge them so an FBCache run cannot be planned out of memory.
+    const std::uint64_t fb = r.step_cache_threshold > 0
+                                 ? 5 * hw * std::uint64_t{kDiTDim} * kBf16 * lengths.size() + 2 * sizeof(float)
+                                 : 0;
+    return Dit::activation_bytes(tokens, lengths.size(), hw, int8, lora.has_value(),
+                                 lora.has_value() ? lora->max_rank() : 0) +
+           fb +
            longest * (kDiTTextDim + 2 * std::uint64_t{kDiTFfnDim}) * kBf16 + text_rows * kDiTDim * kBf16;
   };
   struct DitPlan {
@@ -202,7 +228,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       }
       room = std::min(room, budget_limit - vae_bytes - need);
     }
-    const std::uint64_t weights = room > kWeightRounding ? room - kWeightRounding : 0;
+    std::uint64_t weights = room > kWeightRounding ? room - kWeightRounding : 0;
     if (weights < Dit::minimum_weight_bytes()) {
       std::snprintf(msg, sizeof msg,
                     "%s leaves %.2f GiB of device memory for the DiT's weights beside the %.2f GiB it needs at %ux%u (%s "
@@ -212,16 +238,33 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
                     gib(Dit::minimum_weight_bytes()));
       throw std::runtime_error(msg);
     }
+    // min_memory deliberately gives the DiT only its globals and two block slots: every block streams from the file.
+    if (r.memory_mode == MemoryMode::kMinMemory) weights = Dit::minimum_weight_bytes();
     // The DiT's pinned host memory must be there to pin, with 1 GiB to spare for the rest of the process: the streamed
     // blocks, and the block-sized staging buffer the resident ones are uploaded through.
     const int resident = Dit::resident_blocks_for(weights);
-    const std::uint64_t pinned = std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();
+    // The file decides the actual dtype: --tier is only a request, and --dit can override it. INT8 blocks stream from
+    // the file through a pinned ring plus one reused staging block; bf16 blocks keep a full pinned copy each.
+    const bool actual_int8 = [&] {
+      try {
+        const st::Index probe(component(r.dit_file, "transformer"));
+        const std::string qkv = "layers.0.proj.qkv.weight";
+        return probe.has(qkv) ? probe.at(qkv).dtype == "I8" : probe.at("layers.0.proj.q.weight").dtype == "I8";
+      } catch (...) {
+        return r.int8_dit;  // the real loader will report a malformed file
+      }
+    }();
+    const std::uint64_t pinned =
+        actual_int8 ? kFileRingBytes + Dit::block_bytes()
+                    : std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();
     constexpr std::uint64_t kHostSpare = std::uint64_t{1} << 30;
     if (const std::uint64_t available = host_available_bytes(); pinned + kHostSpare > available) {
       std::snprintf(msg, sizeof msg,
-                    "%s keeps %d of the DiT's %d blocks on the device; loading it pins %.2f GiB of host memory (the other "
-                    "%d blocks and a staging block) and leaves 1 GiB, this machine has %.2f GiB available",
-                    budget, resident, kDiTLayers, gib(pinned), kDiTLayers - resident, gib(available));
+                    "%s keeps %d of the DiT's %d blocks on the device; loading it pins %.2f GiB of host memory (%s) and "
+                    "leaves 1 GiB, this machine has %.2f GiB available",
+                    budget, resident, kDiTLayers, gib(pinned),
+                    actual_int8 ? "a pinned file ring and a staging block" : "the other blocks and a staging block",
+                    gib(available));
       throw std::runtime_error(msg);
     }
     return DitPlan{activations, weights};
@@ -246,21 +289,57 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     te_options.tiled_gemm = pg == nullptr || std::strcmp(pg, "0") == 0;
     const char* dd = std::getenv("MI_HIP_TE_DEVICE_DEQUANT");
     te_options.device_dequant = dd == nullptr || std::strcmp(dd, "0") != 0;
-    std::optional<TextEncoder> encoder;
-    encoder.emplace(device, component(r.te_file, "text_encoder"), te_options);
-    const double load_s = now_s() - t0;
-    report("text encoder load", 1, 1);
-    t0 = now_s();
-    report("text encoder", 0, 1);
     std::vector<std::vector<std::int32_t>> sequences{r.cond_ids};
     if (cfg) sequences.push_back(r.uncond_ids);
-    embeds = encoder->encode(sequences);
-    out.text_encoder_s = now_s() - t0;
-    report("text encoder", 1, 1);
-    out.text_encoder_load_s = load_s;
-    encoder.reset();
-    device.synchronize();
+    embeds.resize(sequences.size());
+    std::vector<std::size_t> missing;
+    for (std::size_t i = 0; i < sequences.size(); ++i) {
+      // A callback is free to return a stale/partial vector; only an exact [tokens, kDiTTextDim] size is a usable hit.
+      const bool hit = r.embedding_lookup && r.embedding_lookup(sequences[i], embeds[i]) &&
+                       embeds[i].size() == sequences[i].size() * static_cast<std::size_t>(kDiTTextDim);
+      if (hit)
+        ++out.te_cache_hits;
+      else
+        missing.push_back(i);
+    }
+    out.te_skipped = missing.empty();
+    if (!missing.empty()) {
+      std::optional<TextEncoder> encoder;
+      encoder.emplace(device, component(r.te_file, "text_encoder"), te_options);
+      const double load_s = now_s() - t0;
+      report("text encoder load", 1, 1);
+      t0 = now_s();
+      report("text encoder", 0, 1);
+      std::vector<std::vector<std::int32_t>> pending;
+      pending.reserve(missing.size());
+      for (std::size_t i : missing) pending.push_back(sequences[i]);
+      auto encoded = encoder->encode(pending);
+      for (std::size_t k = 0; k < missing.size(); ++k) {
+        embeds[missing[k]] = std::move(encoded[k]);
+        if (r.embedding_store) r.embedding_store(sequences[missing[k]], embeds[missing[k]]);
+      }
+      out.text_encoder_s = now_s() - t0;
+      out.text_encoder_load_s = load_s;
+      report("text encoder", 1, 1);
+      encoder.reset();
+      device.synchronize();
+    } else {
+      // Every sequence came from the cache: the encoder's weights were never loaded, so both stages take no time.
+      // Keep the same pair of progress notifications as a real encode (0 then 1 for each stage).
+      report("text encoder load", 1, 1);
+      report("text encoder", 0, 1);
+      report("text encoder", 1, 1);
+    }
   }
+  if (r.cancelled && r.cancelled()) {
+    out.cancelled = true;
+    out.total_s = now_s() - t_start;
+    return out;
+  }
+
+  // The replacement step embedder is loaded once and kept alive through the DiT's steps.
+  std::optional<TimeEmbedding> time_embedding;
+  if (!r.time_embedding_file.empty()) time_embedding.emplace(load_time_embedding(r.time_embedding_file));
 
   // DiT: resident, the text refiner once per prompt, then the steps.
   {
@@ -271,6 +350,8 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     DitOptions options;
     options.device_budget = p.weights;  // >= Dit::minimum_weight_bytes(), so never 0 (every block resident)
     options.lora = lora.has_value() ? &*lora : nullptr;
+    options.step_cache_threshold = r.step_cache_threshold;
+    options.time_embedding = time_embedding.has_value() ? &*time_embedding : nullptr;
     Dit dit(device, component(r.dit_file, "transformer"), options);
     out.dit_resident_blocks = dit.resident_blocks();
     // What is left must hold the activations; the reserve absorbs the runtime's own allocations and the rounding.
@@ -297,75 +378,252 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       texts.push_back(dit.encode_text(embeds[i], length));
       rows.push_back({&texts.back(), length, i == 0 ? SkipSet{} : r.uncond_skip});
     }
+    const std::vector<Dit::Row> cond_rows = {rows[0]};  // CFG truncation drops the uncond row in later steps
     out.dit_load_s = now_s() - t0;
+    sample_peak();
+    if (r.cancelled && r.cancelled()) {
+      out.cancelled = true;
+      out.total_s = now_s() - t_start;
+      return out;
+    }
 
     t0 = now_s();
     std::vector<float> latents = r.noise;
     const int steps = static_cast<int>(r.timesteps.size());
-    report("denoise", 0, steps);
-    for (int s = 0; s < steps; ++s) {
-      const auto si = static_cast<std::size_t>(s);
-      const std::vector<std::vector<float>> pred = dit.forward(latents, lh, lw, r.timesteps[si], rows);
-      // CFG then the official Euler step in the engine's op order (sampler_kernels.cu): u + g (c - u); x + h v, with
-      // h = sigma_next - sigma rounded once from double. The fp32 expressions below compile without contraction.
-      const float h = static_cast<float>(static_cast<double>(r.sigmas[si + 1]) - static_cast<double>(r.sigmas[si]));
-      for (std::size_t i = 0; i < latents.size(); ++i) {
-        float v = pred[0][i];
-        if (cfg) {
-          const float diff = pred[0][i] - pred[1][i];
-          const float scaled = r.cfg * diff;
-          v = pred[1][i] + scaled;
+    const std::size_t n = latents.size();
+    const hipStream_t st = dit.stream();
+    const sampler::Kind sk = sampler::parse(r.sampler);
+    const bool denoised = sampler::uses_denoised(sk);
+    const int per = sampler::coefficients_per_step(sk);
+    const std::vector<float> coef = sampler::coefficients(sk, r.sigmas, r.eta, st);
+    const auto bytes = n * sizeof(float);
+    DeviceBuffer lat_dev(bytes), pred_dev(bytes), old_dev(bytes), vc_dev(bytes), vu_dev(bytes), den2_dev(bytes),
+                  tmp1(bytes), tmp2(bytes), noise_dev(bytes), dd_dev(bytes), olddd_dev(bytes);
+    lat_dev.upload(latents.data(), bytes);
+    float* cur = pred_dev.as<float>();
+    float* prev = old_dev.as<float>();
+    float* dd = dd_dev.as<float>();
+    float* old_dd = olddd_dev.as<float>();
+    std::mt19937_64 rng(r.seed);
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+    const auto draw_noise = [&] {
+      std::vector<float> host(n);
+      for (float& v : host) v = normal(rng);
+      noise_dev.upload(host.data(), bytes);
+    };
+    // The DiT head emits bf16 velocities; convert and combine them into the sampler's prediction buffer.
+    const auto combine = [&](const DeviceBuffer& head, bool guided, float sigma, float* out,
+                             const float* model_input = nullptr) {
+      const float* xi = model_input != nullptr ? model_input : lat_dev.as<float>();
+      const auto* bits = reinterpret_cast<const std::uint16_t*>(head.data());
+      sampler::bf16_to_float(bits, vc_dev.as<float>(), n, kDiTLatentChannels, static_cast<int>(hw), st);
+      if (denoised) {
+        if (guided && cfg) {
+          sampler::bf16_to_float(bits + n, vu_dev.as<float>(), n, kDiTLatentChannels, static_cast<int>(hw), st);
+          sampler::cfg_denoised(xi, vc_dev.as<float>(), vu_dev.as<float>(), sigma, r.cfg, out, n, st);
+        } else {
+          sampler::velocity_to_denoised(xi, vc_dev.as<float>(), sigma, out, n, st);
         }
-        const float step = h * v;
-        latents[i] = latents[i] + step;
+      } else {
+        const bool two_rows = guided && cfg;
+        sampler::bf16_velocity(bits, two_rows ? bits + n : bits, two_rows ? r.cfg : 0.0f, out, n, kDiTLatentChannels,
+                               static_cast<int>(hw), st);
       }
-      report("denoise", s + 1, steps);
+    };
+    // Latent preview is opt-in: its buffers and the per-step copy of the previous latents exist only when the caller
+    // asked for a preview, so the default path keeps its exact kernel sequence and memory footprint.
+    const int preview_every = std::max(1, r.preview_every);  // the CUDA engine clamps, rather than rejecting, small values
+    const bool preview_on = r.on_preview != nullptr;
+    const std::size_t preview_bytes = static_cast<std::size_t>(r.width) * r.height * 3;
+    DeviceBuffer prev_lat_dev, x0_dev, preview_rgb_dev, preview_ws;
+    std::vector<std::uint8_t> preview_host;
+    if (preview_on) {
+      prev_lat_dev = DeviceBuffer(bytes);
+      x0_dev = DeviceBuffer(bytes);
+      preview_rgb_dev = DeviceBuffer(preview_bytes);
+      preview_ws = DeviceBuffer(latent_preview::workspace_bytes(static_cast<int>(lh), static_cast<int>(lw)));
+      preview_host.resize(preview_bytes);
+      check(hipMemcpyAsync(prev_lat_dev.data(), lat_dev.data(), bytes, hipMemcpyDeviceToDevice, st),
+            "hipMemcpyAsync preview seed");
     }
+    // The CUDA CLI estimates x0 from this step's effective velocity (the last step's latents are their own x0), writes
+    // the preview every N steps and on the last one, then keeps the current latents as the next step's `prev`.
+    const auto finish_step = [&](int step) {
+      out.steps_run = step;
+      report("denoise", step, steps);
+      if (!preview_on) return;
+      const std::size_t si = static_cast<std::size_t>(step);
+      if (step % preview_every == 0 || step == steps) {
+        const double s_now = r.sigmas[si], s_prev = r.sigmas[si - 1];
+        const float c = s_prev != s_now ? static_cast<float>(s_now / (s_prev - s_now)) : 0.0f;
+        latent_preview::extrapolate(lat_dev.as<float>(), prev_lat_dev.as<float>(), c, x0_dev.as<float>(), n, st);
+        latent_preview::preview(x0_dev.as<float>(), static_cast<int>(lh), static_cast<int>(lw),
+                                preview_rgb_dev.as<std::uint8_t>(), static_cast<int>(r.height),
+                                static_cast<int>(r.width), preview_ws.data(), preview_ws.bytes(), st);
+        check(hipMemcpyAsync(preview_host.data(), preview_rgb_dev.data(), preview_bytes, hipMemcpyDeviceToHost, st),
+              "hipMemcpyAsync preview readback");
+        check(hipStreamSynchronize(st), "hipStreamSynchronize preview");  // the callback reads the host image now
+        r.on_preview(step, steps, static_cast<int>(r.width), static_cast<int>(r.height), preview_host.data());
+      }
+      if (step < steps)
+        check(hipMemcpyAsync(prev_lat_dev.data(), lat_dev.data(), bytes, hipMemcpyDeviceToDevice, st),
+              "hipMemcpyAsync preview prev");
+    };
+    report("denoise", 0, steps);
+    double h_prev = 0;
+    for (int s = 0; s < steps; ++s) {
+      if (r.cancelled && r.cancelled()) {
+        out.cancelled = true;
+        break;
+      }
+      const auto si = static_cast<std::size_t>(s);
+      const float sigma = r.sigmas[si], sigma_next = r.sigmas[si + 1];
+      const bool guided = cfg && static_cast<double>(s) / steps < r.cfg_truncation;
+      const DeviceBuffer& head = dit.forward(lat_dev, lh, lw, r.timesteps[si], guided ? rows : cond_rows);
+      if (sk == sampler::Kind::kEuler) {
+        // Keep the original, bit-checked Euler path; the generic sampler path below is for the other algorithms.
+        const float h0 = static_cast<float>(static_cast<double>(sigma_next) - static_cast<double>(sigma));
+        dit.apply_sampler(lat_dev, head, lh, lw, r.cfg, h0, guided);
+        finish_step(s + 1);
+        continue;
+      }
+      combine(head, guided, sigma, cur);
+      const float* c = coef.empty() ? nullptr : coef.data() + si * per;
+      const float h = static_cast<float>(static_cast<double>(sigma_next) - static_cast<double>(sigma));
+      switch (sk) {
+        case sampler::Kind::kEuler:
+          sampler::velocity_euler(lat_dev.as<float>(), cur, h, n, st);
+          break;
+        case sampler::Kind::kAb2: {
+          const double hd = static_cast<double>(sigma_next) - static_cast<double>(sigma);
+          if (s == 0) sampler::velocity_euler(lat_dev.as<float>(), cur, static_cast<float>(hd), n, st);
+          else {
+            const float ratio = static_cast<float>(hd / (2.0 * h_prev));
+            sampler::ab2(lat_dev.as<float>(), cur, prev, static_cast<float>(hd), 1.0f + ratio, ratio, n, st);
+          }
+          h_prev = hd;
+          std::swap(cur, prev);
+          break;
+        }
+        case sampler::Kind::kEulerAncestral:
+          if (c[0] != 0.0f) {
+            sampler::copy_float(cur, lat_dev.as<float>(), n, st);
+          } else {
+            if (r.eta > 0) draw_noise();
+            sampler::ancestral(lat_dev.as<float>(), cur, r.eta > 0 ? noise_dev.as<float>() : nullptr, c[1], c[2], c[3],
+                               c[4], r.s_noise, n, st);
+          }
+          break;
+        case sampler::Kind::kHeun:
+          if (sigma_next == 0.0f) {
+            sampler::euler_denoised(lat_dev.as<float>(), cur, c[0], c[2], n, st);
+          } else {
+            sampler::heun_predict(lat_dev.as<float>(), cur, c[0], c[2], tmp1.as<float>(), tmp2.as<float>(), n, st);
+            const DeviceBuffer& head2 = dit.forward(tmp2, lh, lw, sigma_next * 1000.0f, rows);
+            combine(head2, guided, sigma_next, den2_dev.as<float>(), tmp2.as<float>());
+            sampler::heun_correct(lat_dev.as<float>(), tmp1.as<float>(), tmp2.as<float>(), den2_dev.as<float>(), c[1],
+                                  c[2], n, st);
+          }
+          break;
+        case sampler::Kind::kDpmpp2m:
+          sampler::dpm2m(lat_dev.as<float>(), cur, (s == 0 || sigma_next == 0.0f) ? nullptr : prev, c[0], c[1], c[2],
+                         c[3], n, st);
+          std::swap(cur, prev);
+          break;
+        case sampler::Kind::kDpmpp2mSde:
+          if (c[0] != 0.0f) {
+            sampler::copy_float(cur, lat_dev.as<float>(), n, st);
+          } else {
+            const bool add_noise = r.eta > 0 && r.s_noise > 0;
+            if (add_noise) draw_noise();
+            sampler::dpm2m_sde(lat_dev.as<float>(), cur, s > 0 ? prev : nullptr,
+                               add_noise ? noise_dev.as<float>() : nullptr, c[1], c[2], c[3], c[5], c[4], r.s_noise, n,
+                               st);
+          }
+          std::swap(cur, prev);
+          break;
+        case sampler::Kind::kErSde:
+          if (c[0] != 0.0f) {
+            sampler::copy_float(cur, lat_dev.as<float>(), n, st);
+          } else {
+            const int stage = std::min(3, s + 1);
+            const bool add_noise = r.s_noise > 0;
+            if (add_noise) draw_noise();
+            sampler::er_sde(lat_dev.as<float>(), cur, prev, dd, old_dd, add_noise ? noise_dev.as<float>() : nullptr,
+                            stage, c[1], c[2], c[3], c[4], c[5], c[6], c[8], r.s_noise, c[7], n, st);
+            if (stage >= 2) std::swap(dd, old_dd);
+          }
+          std::swap(cur, prev);
+          break;
+        case sampler::Kind::kResMultistep:
+          if (s == 0 || sigma_next == 0.0f) sampler::euler_denoised(lat_dev.as<float>(), cur, c[0], c[1], n, st);
+          else sampler::res_multistep(lat_dev.as<float>(), cur, prev, c[2], c[3], c[4], c[5], n, st);
+          std::swap(cur, prev);
+          break;
+      }
+      finish_step(s + 1);
+    }
+    lat_dev.download(latents.data(), latents.size() * sizeof(float));
     out.denoise_s = now_s() - t0;
+    sample_peak();
     out.latents = std::move(latents);
   }
   device.synchronize();
 
   // VAE decode, after handing the final latents to the caller (a failed decode keeps them).
-  if (r.on_latents) r.on_latents(out.latents);
-  if (r.decode) {
+  if (r.on_latents && !out.cancelled) r.on_latents(out.latents);
+  if (r.decode && !out.cancelled) {
     const double t0 = now_s();
     report("vae", 0, 1);
     VaeDecodeStats vst;
     // --vae-tiled requests tiling up front; a full decode that throws is retried the same way. This is an error
     // fallback, not a memory prediction. The exact band decoder is byte-identical to the full decode.
     const auto tiled = [&]() -> VaeDecodeStats {
-      const VaeTilePlan plan = VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px());
-      std::fprintf(stderr, "moss-infer-hip: exact band-tiled VAE: %s\n", plan.describe().c_str());
+      // An explicit band height in MI_HIP_VAE_BAND_TILE_PX still fixes it; otherwise pick the cheapest exact schedule
+      // that fits the remaining workspace: a hard --vram-budget must be respected, otherwise what the device has free.
+      const std::uint64_t workspace_budget =
+          budget_limit != 0 && budget_limit > vae->weight_bytes() ? budget_limit - vae->weight_bytes()
+                                                                  : device.free_memory();
+      const VaeTilePlan plan = [&] {
+        if (explicit_tile) return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px());
+        if (r.memory_mode == MemoryMode::kMinMemory)
+          return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, 8);
+        return VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, workspace_budget);
+      }();
+      if (r.verbose) std::fprintf(stderr, "moss-infer-hip: exact band-tiled VAE: %s\n", plan.describe().c_str());
       return vae->decode_tiled_exact(out.latents.data(), lh, lw, out.rgb, plan);
     };
     if (r.vae_tiled || force_tiled) {
-      std::fprintf(stderr, "moss-infer-hip: VAE decode: exact band tiling (%s)\n",
-                   r.vae_tiled ? "--vae-tiled" : "explicit VRAM budget");
+      if (r.verbose)
+        std::fprintf(stderr, "moss-infer-hip: VAE decode: exact band tiling (%s)\n",
+                     r.vae_tiled ? "--vae-tiled"
+                                 : r.memory_mode == MemoryMode::kMinMemory ? "--mode min_memory" : "explicit VRAM budget");
       out.vae_decode_path = r.vae_tiled ? GenerateResult::VaeDecodePath::kTiledRequested
-                                        : GenerateResult::VaeDecodePath::kTiledBudget;
+                            : r.memory_mode == MemoryMode::kMinMemory ? GenerateResult::VaeDecodePath::kTiledMinMemory
+                                                                      : GenerateResult::VaeDecodePath::kTiledBudget;
       vst = tiled();
     } else {
-      std::fprintf(stderr, "moss-infer-hip: VAE decode: full frame\n");
+      if (r.verbose) std::fprintf(stderr, "moss-infer-hip: VAE decode: full frame\n");
       try {
         vst = vae->decode(out.latents.data(), lh, lw, out.rgb);
         out.vae_decode_path = GenerateResult::VaeDecodePath::kFull;
       } catch (const std::exception& e) {
-        std::fprintf(stderr, "moss-infer-hip: full VAE decode failed (%s); falling back to exact band tiling\n",
-                     e.what());
+        std::fprintf(stderr, "warning: full VAE decode failed (%s); falling back to exact band tiling\n", e.what());
         out.vae_decode_note = e.what();
         out.vae_decode_path = GenerateResult::VaeDecodePath::kTiledFallback;
         vst = tiled();
       }
     }
-    if (!vst.profile.empty()) {
+    if (r.verbose && !vst.profile.empty()) {
       std::fprintf(stderr, "[vae-op]");
       for (const auto& [name, ms] : vst.profile) std::fprintf(stderr, " %s=%.0fms", name.c_str(), ms);
       std::fprintf(stderr, "\n");
     }
     out.vae_s = now_s() - t0;
+    sample_peak();
     report("vae", 1, 1);
   }
+  out.total_s = now_s() - t_start;
   return out;
 }
 
