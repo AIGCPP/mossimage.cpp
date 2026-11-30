@@ -132,3 +132,12 @@ With the tools on (the default, `MOSSINFER_HIP_TOOLS`) it also builds the backen
 (`hip_te_check`, `hip_dit_run`, `hip_vae_check`). See [hip/README.md](../hip/README.md). `-DHIP_TARGET=nvidia` builds
 the same sources for a CUDA device through HIP's NVIDIA headers, with a scalar matrix leaf: a logic check, not a
 product.
+
+
+## RDNA4 status
+
+<!-- RDNA4-TEMP-SKIP -->
+gfx1200/gfx1201 remain known HIP targets but are skipped by default (`MOSSINFER_HIP_SKIP_RDNA4=ON`): there was no gfx12
+hardware on this machine to validate the gfx12 WMMA leaves, so those targets are neither supported nor tested here. Radeon
+RX 9000 users should use `moss-infer-vulkan` meanwhile. CI keeps the targets in `HIP_TARGET` and skips them through that
+option, so it builds and statically checks gfx1100 only.

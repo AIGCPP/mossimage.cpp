@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -246,6 +247,16 @@ void close_fd(int fd) {
 #endif
 }
 
+std::optional<double> parse_lora_alpha(const std::string& text) {
+  const Json v = Parser(text).parse_document();
+  if (v.kind != Json::Kind::kObject) return std::nullopt;
+  const Json* a = v.find("lora_alpha");
+  if (a == nullptr || a->kind != Json::Kind::kNumber || !std::isfinite(a->number)) return std::nullopt;
+  if (const Json* p = v.find("alpha_pattern"); p != nullptr && p->kind == Json::Kind::kObject && !p->keys.empty())
+    return std::nullopt;  // per-module alphas are a different rule; do not guess one value for every site
+  return a->number;
+}
+
 }  // namespace
 
 File::File(const std::filesystem::path& file) : path_(utf8(file)) {
@@ -270,7 +281,18 @@ File::File(const std::filesystem::path& file) : path_(utf8(file)) {
     for (std::size_t m = 0; m < root.keys.size(); ++m) {
       const std::string& name = root.keys[m];
       const Json& v = root.values[m];
-      if (name == "__metadata__") continue;
+      if (name == "__metadata__") {
+        if (v.kind == Json::Kind::kObject) {
+          for (std::size_t k = 0; k < v.keys.size(); ++k) {
+            const Json& mv = v.values[k];
+            if (mv.kind == Json::Kind::kString)
+              metadata_[v.keys[k]] = mv.text;
+            else if (mv.kind == Json::Kind::kNumber)
+              metadata_[v.keys[k]] = std::to_string(mv.number);
+          }
+        }
+        continue;
+      }
       const Json* dtype = v.find("dtype");
       const Json* shape = v.find("shape");
       const Json* offsets = v.find("data_offsets");
@@ -304,6 +326,11 @@ File::File(const std::filesystem::path& file) : path_(utf8(file)) {
 
 File::~File() { close_fd(fd_); }
 
+std::optional<double> File::lora_metadata_alpha() const {
+  const auto it = metadata_.find("lora_adapter_metadata");
+  return it == metadata_.end() ? std::nullopt : parse_lora_alpha(it->second);
+}
+
 const TensorInfo* File::find(const std::string& name) const {
   const auto it = by_name_.find(name);
   return it == by_name_.end() ? nullptr : &tensors_[it->second];
@@ -336,6 +363,32 @@ std::map<std::string, std::string> read_index(const std::filesystem::path& file)
     if (shard.kind != Json::Kind::kString) fail("weight_map entry " + map->keys[m] + " is not a string");
     out[map->keys[m]] = shard.text;
   }
+  return out;
+}
+
+std::map<std::string, std::filesystem::path> index_files(const std::filesystem::path& path) {
+  std::map<std::string, std::filesystem::path> out;
+  const auto add = [&](const std::filesystem::path& file) {
+    File f(file);
+    for (const TensorInfo& t : f.tensors()) out.emplace(t.name, file);
+  };
+  if (!std::filesystem::is_directory(path)) {
+    add(path);
+    return out;
+  }
+  std::vector<std::filesystem::path> indexes, files;
+  for (const auto& entry : std::filesystem::directory_iterator(path)) {
+    const std::string name = utf8(entry.path().filename());
+    if (name.ends_with(".safetensors.index.json")) indexes.push_back(entry.path());
+    else if (name.ends_with(".safetensors")) files.push_back(entry.path());
+  }
+  if (indexes.size() > 1) fail("safetensors: " + utf8(path) + " holds more than one index file");
+  if (indexes.empty()) {
+    if (files.size() != 1) fail("safetensors: " + utf8(path) + " holds no index file and not exactly one .safetensors file");
+    add(files.front());
+    return out;
+  }
+  for (const auto& [name, shard] : read_index(indexes.front())) out.emplace(name, path / shard);
   return out;
 }
 

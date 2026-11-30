@@ -62,7 +62,7 @@ jobs:
           test "${PIPESTATUS[0]}" = 0
           checks=$(grep -c "kernels checked" build-hip/build.log)
           echo "device checks: $checks"
-          test "$checks" -eq 12
+          test "$checks" -eq 4
 
       - name: Package
         run: |
@@ -84,7 +84,7 @@ jobs:
           ls pkg/mossinfer-*-linux-hip-x86_64/share/doc/mossinfer/hip.md
           version=$("$exe" --version)
           echo "$version"
-          [[ "$version" == *"(kernels: gfx1100,gfx1200,gfx1201)" ]]
+          [[ "$version" == *"(kernels: gfx1100)" ]]
           devices=$("$exe" --list-devices)
           echo "$devices"
           [ "$devices" = "no HIP devices" ]

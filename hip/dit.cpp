@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 
+#include "bf16_gemm.h"
 #include "dit_kernels.h"
 #include "safetensors.h"
 
@@ -71,6 +74,49 @@ constexpr BlockLayout block_layout() {
 }
 constexpr BlockLayout kBlock = block_layout();
 
+// The INT8 ConvRot block layout: the bf16 norms, then each linear's int8 weight [n, k] and its per-row float scale [n].
+struct Int8Layout {
+  std::size_t qkv_q, qkv_scale, o_q, o_scale, up_q, up_scale, down_q, down_scale, bytes;
+};
+constexpr Int8Layout int8_layout() {
+  Int8Layout l{};
+  const std::size_t norms = 2 * kDim * kBf16 + 2 * kHead * kBf16;
+  l.qkv_q = norms;
+  l.qkv_scale = l.qkv_q + 3 * kDim * kDim;
+  l.o_q = l.qkv_scale + 3 * kDim * 4;
+  l.o_scale = l.o_q + kDim * kDim;
+  l.up_q = l.o_scale + kDim * 4;
+  l.up_scale = l.up_q + 2 * kFfn * kDim;
+  l.down_q = l.up_scale + 2 * kFfn * 4;
+  l.down_scale = l.down_q + kDim * kFfn;
+  l.bytes = l.down_scale + kDim * 4;
+  return l;
+}
+constexpr Int8Layout kInt8 = int8_layout();
+
+// Rebuild the block's pointers from a device base (a resident block or a streaming slot).
+Int8BlockWeights int8_weights_at(const char* base) {
+  const auto fp = [&](std::size_t o) { return reinterpret_cast<const float*>(base + o); };
+  Int8BlockWeights w;
+  w.norm1 = reinterpret_cast<const bf16*>(base);
+  w.norm2 = reinterpret_cast<const bf16*>(base + kDim * kBf16);
+  w.q_norm = reinterpret_cast<const bf16*>(base + 2 * kDim * kBf16);
+  w.k_norm = reinterpret_cast<const bf16*>(base + 2 * kDim * kBf16 + kHead * kBf16);
+  w.qkv.q = reinterpret_cast<const std::int8_t*>(base + kInt8.qkv_q);
+  w.qkv.scale = fp(kInt8.qkv_scale);
+  w.qkv.bias = nullptr;
+  w.o.q = reinterpret_cast<const std::int8_t*>(base + kInt8.o_q);
+  w.o.scale = fp(kInt8.o_scale);
+  w.o.bias = nullptr;
+  w.up_gate.q = reinterpret_cast<const std::int8_t*>(base + kInt8.up_q);
+  w.up_gate.scale = fp(kInt8.up_scale);
+  w.up_gate.bias = nullptr;
+  w.down.q = reinterpret_cast<const std::int8_t*>(base + kInt8.down_q);
+  w.down.scale = fp(kInt8.down_scale);
+  w.down.bias = nullptr;
+  return w;
+}
+
 // The shapes of the tensors the constructor loads into its two kinds of resident buffers, in their order: the globals
 // (embedders, time embedding, modulations, head, the refiner's projection), and each of the two refiner blocks.
 std::vector<std::vector<std::int64_t>> global_shapes() {
@@ -112,6 +158,7 @@ int Dit::resident_blocks_for(std::uint64_t device_budget) {
 
 Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const DitOptions& options)
     : device_(device), options_(options) {
+  if (std::getenv("MI_HIP_OP_TIME") != nullptr) options_.time_ops = true;  // perf diagnostics, off by default
   device_.make_current();
   const st::Index index(transformer_dir);
   const auto check_tensor = [&](const std::string& name, const std::vector<std::int64_t>& shape) {
@@ -164,14 +211,21 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
   }
 
   // The blocks: the first `resident` on the device, the rest in pinned host memory, all packed on the host.
+  // The official bf16 bundle keeps proj.q/k/v.weight apart (the engine fuses them at load); the converted
+  // INT8 ConvRot bundle stores one proj.qkv.weight. Accept both so --tier reference works with either file.
+  const bool fused_qkv = index.has("layers.0.proj.qkv.weight");
+  const auto qkv_names = [&](int l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    return fused_qkv ? std::vector<std::string>{p + "proj.qkv.weight"}
+                     : std::vector<std::string>{p + "proj.q.weight", p + "proj.k.weight", p + "proj.v.weight"};
+  };
   const auto block_names = [](int l) {
     const std::string p = "layers." + std::to_string(l) + ".";
     return std::vector<std::string>{p + "norm1.weight", p + "norm2.weight", p + "q_norm.weight", p + "k_norm.weight",
-                                    p + "proj.q.weight", p + "proj.k.weight", p + "proj.v.weight", p + "proj.o.weight",
-                                    p + "proj.ffn_up_gate.weight", p + "proj.ffn_down.weight"};
+                                    p + "proj.o.weight", p + "proj.ffn_up_gate.weight", p + "proj.ffn_down.weight"};
   };
-  const std::vector<std::vector<std::int64_t>> block_shapes = {{d}, {d}, {kHead}, {kHead}, {d, d}, {d, d}, {d, d}, {d, d},
-                                                               {2 * f, d}, {d, f}};
+  const std::vector<std::vector<std::int64_t>> block_shapes = {{d}, {d}, {kHead}, {kHead}, {d, d}, {2 * f, d},
+                                                               {d, f}};
   // The globals and the refiner stay resident, and streaming needs its two slots: a budget below that cannot hold.
   if (options.device_budget > 0 && options.device_budget < minimum_weight_bytes()) {
     fail("a device budget of " + std::to_string(options.device_budget) + " bytes is below the " +
@@ -181,9 +235,84 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
   const int resident = resident_blocks_for(options.device_budget);
   HostBuffer staging(resident > 0 ? kBlock.bytes : 0);
   std::vector<bf16> row_major;
+  is_int8_.assign(kDiTLayers, false);
+  int8_blocks_.resize(kDiTLayers);
+  // INT8 blocks use the same resident/streaming split as bf16 blocks. An INT8 block is about half the size of a packed
+  // bf16 one, so a budget sized from bf16 blocks is conservative; the slots take the larger of the two layouts so a
+  // mixed model can stream either kind.
+  const std::size_t i8_block_bytes = kInt8.bytes;
+  const std::size_t slot_bytes = std::max(kBlock.bytes, kInt8.bytes);
   for (int l = 0; l < kDiTLayers; ++l) {
+    const std::vector<std::string> qkv = qkv_names(l);
+    const bool is_int8 = index.at(qkv.front()).dtype == "I8";
+    is_int8_[l] = is_int8;
+    if (is_int8) {
+      const std::string p = "layers." + std::to_string(l) + ".";
+      const auto i8_check = [&](const std::string& name, const std::vector<std::int64_t>& shape, const std::string& dt) {
+        const st::TensorInfo& t = index.at(name);
+        if (t.dtype != dt) fail(name + " is " + t.dtype + ", expected " + dt);
+        if (t.shape != shape) fail(name + " has an unexpected shape");
+      };
+      i8_check(p + "norm1.weight", {d}, "BF16");
+      i8_check(p + "norm2.weight", {d}, "BF16");
+      i8_check(p + "q_norm.weight", {kHead}, "BF16");
+      i8_check(p + "k_norm.weight", {kHead}, "BF16");
+      const std::int64_t qrows = fused_qkv ? 3 * d : d;
+      for (const std::string& name : qkv) {
+        i8_check(name, {qrows, d}, "I8");
+        i8_check(name + "_scale", {qrows, 1}, "F32");
+      }
+      i8_check(p + "proj.o.weight", {d, d}, "I8");
+      i8_check(p + "proj.o.weight_scale", {d, 1}, "F32");
+      i8_check(p + "proj.ffn_up_gate.weight", {2 * f, d}, "I8");
+      i8_check(p + "proj.ffn_up_gate.weight_scale", {2 * f, 1}, "F32");
+      i8_check(p + "proj.ffn_down.weight", {d, f}, "I8");
+      i8_check(p + "proj.ffn_down.weight_scale", {d, 1}, "F32");
+      HostBuffer streamed(i8_block_bytes);
+      char* dst = static_cast<char*>(streamed.data());
+      index.read_into(p + "norm1.weight", dst + 0, d * kBf16);
+      index.read_into(p + "norm2.weight", dst + d * kBf16, d * kBf16);
+      index.read_into(p + "q_norm.weight", dst + 2 * d * kBf16, kHead * kBf16);
+      index.read_into(p + "k_norm.weight", dst + 2 * d * kBf16 + kHead * kBf16, kHead * kBf16);
+      for (std::size_t i = 0; i < qkv.size(); ++i) {
+        index.read_into(qkv[i], dst + kInt8.qkv_q + static_cast<std::size_t>(i * qrows * d),
+                        static_cast<std::size_t>(qrows * d));
+        index.read_into(qkv[i] + "_scale", dst + kInt8.qkv_scale + static_cast<std::size_t>(i * qrows * 4),
+                        static_cast<std::size_t>(qrows * 4));
+      }
+      index.read_into(p + "proj.o.weight", dst + kInt8.o_q, d * d);
+      index.read_into(p + "proj.o.weight_scale", dst + kInt8.o_scale, d * 4);
+      index.read_into(p + "proj.ffn_up_gate.weight", dst + kInt8.up_q, 2 * f * d);
+      index.read_into(p + "proj.ffn_up_gate.weight_scale", dst + kInt8.up_scale, 2 * f * 4);
+      index.read_into(p + "proj.ffn_down.weight", dst + kInt8.down_q, d * f);
+      index.read_into(p + "proj.ffn_down.weight_scale", dst + kInt8.down_scale, d * 4);
+      if (l < resident) {
+        owned_.emplace_back(i8_block_bytes);
+        owned_.back().upload(streamed.data(), i8_block_bytes);
+        weight_bytes_ += i8_block_bytes;
+        int8_blocks_[l] = int8_weights_at(reinterpret_cast<const char*>(at(owned_.back(), 0)));
+        slot_of_.push_back(-1);
+        host_blocks_.emplace_back();  // resident blocks need no pinned host copy
+      } else {
+        const int s = (l - resident) % 2;
+        if (slots_[s].bytes() == 0) {
+          slots_[s] = DeviceBuffer(slot_bytes);
+          slot_free_[s] = std::make_unique<Event>();
+          copy_done_[s] = std::make_unique<Event>();
+          weight_bytes_ += slot_bytes;
+        }
+        host_weight_bytes_ += i8_block_bytes;
+        slot_of_.push_back(s);
+      }
+      // Keep blocks_ aligned with the layer index: a model with mixed INT8/bf16 blocks indexes this vector by l.
+      blocks_.push_back(hip_block::BlockWeights{});
+      if (l >= resident) host_blocks_.push_back(std::move(streamed));
+      continue;
+    }
     const std::vector<std::string> names = block_names(l);
     for (std::size_t i = 0; i < names.size(); ++i) check_tensor(names[i], block_shapes[i]);
+    const std::int64_t qrows = fused_qkv ? 3 * d : d;
+    for (const std::string& name : qkv) check_tensor(name, {qrows, d});
     const bool on_device = l < resident;
     HostBuffer streamed;
     if (!on_device) streamed = HostBuffer(kBlock.bytes);
@@ -191,9 +320,17 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
     std::memset(dst, 0, kBlock.bytes);
     const std::size_t plain[4] = {kBlock.norm1, kBlock.norm2, kBlock.q_norm, kBlock.k_norm};
     for (std::size_t i = 0; i < 4; ++i) index.read_into(names[i], dst + plain[i], index.at(names[i]).bytes);
-    // q, k and v are packed one after the other: each holds whole row groups, so that is the [9216, 3072] weight's packing.
-    const std::size_t packed_at[6] = {kBlock.qkv, kBlock.qkv + d * d * kBf16, kBlock.qkv + 2 * d * d * kBf16, kBlock.o,
-                                      kBlock.up_gate, kBlock.down};
+    // qkv is stored as [3d, d] = q, k, v stacked (whether it came from one fused tensor or three separate ones);
+    // packing it whole gives the [9216, 3072] qkv layout. o, up_gate and down pack to their slots.
+    row_major.resize(static_cast<std::size_t>(3 * d * d));
+    bf16* qkv_rm = row_major.data();
+    for (std::size_t i = 0; i < qkv.size(); ++i) {
+      std::vector<bf16> part(static_cast<std::size_t>(qrows * d));
+      index.read_into(qkv[i], part.data(), part.size() * kBf16);
+      std::memcpy(qkv_rm + static_cast<std::size_t>(i * d * d), part.data(), part.size() * kBf16);
+    }
+    pack_host(reinterpret_cast<bf16*>(dst + kBlock.qkv), qkv_rm, 3 * d, d);
+    const std::size_t packed_at[3] = {kBlock.o, kBlock.up_gate, kBlock.down};
     for (std::size_t i = 4; i < names.size(); ++i) {
       const std::vector<std::int64_t>& s = block_shapes[i];
       row_major.resize(static_cast<std::size_t>(s[0] * s[1]));
@@ -210,10 +347,10 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
     } else {
       const int s = (l - resident) % 2;
       if (slots_[s].bytes() == 0) {
-        slots_[s] = DeviceBuffer(kBlock.bytes);
+        slots_[s] = DeviceBuffer(slot_bytes);
         slot_free_[s] = std::make_unique<Event>();
         copy_done_[s] = std::make_unique<Event>();
-        weight_bytes_ += kBlock.bytes;
+        weight_bytes_ += slot_bytes;
       }
       base = at(slots_[s], 0);
       slot_of_.push_back(s);
@@ -241,14 +378,32 @@ Dit::~Dit() {
   }
 }
 
-std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t rows, std::uint64_t hw) {
+std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t rows, std::uint64_t hw, bool int8, bool lora) {
   // x, y, attn [T, 3072]; qkv [T, 9216]; ffn [T, 8192]; rope [T, 128]; the packed GEMM input [T rounded up to 96, 8192]
   // and the packed attention input [T + 32 rows, 9216]; the video tokens [hw, 128] and each row's projection; the time
   // and modulation vectors.
   const std::uint64_t pack_rows = (tokens + hip_block::kPackRowsMultiple - 1) / hip_block::kPackRowsMultiple * hip_block::kPackRowsMultiple;
-  return (tokens * (3 * kDim + kQkv + kFfn + kHead) + pack_rows * kFfn + (tokens + 32 * rows) * kQkv +
-          hw * kDiTLatentChannels * (1 + rows) + 10 * kDim + kDiTFreqDim) *
-         kBf16;
+  std::uint64_t bytes = (tokens * (3 * kDim + kQkv + kFfn + kHead) + pack_rows * kFfn +
+                         (tokens + hip_block::kAttentionStepN * rows) * kQkv +
+                         hw * kDiTLatentChannels * (1 + rows) + 10 * kDim + kDiTFreqDim) *
+                        kBf16;
+  // The INT8 path adds quantized activations and the up_gate bf16 output; the LoRA side branch adds its low-rank t and
+  // the full-size delta fused into the base GEMM. Include them in the planner's accounting so a large image cannot be
+  // planned as if those buffers were free.
+  if (int8) {
+    bytes += tokens * (kDim + 5 * kFfn + 1) + tokens * sizeof(float);
+    // The int8 attention's q/k/v, scales and varlen metadata.
+    const std::uint64_t padded = (tokens + 63u) / 64u * 64u + 64u * rows;
+    const std::uint64_t h = static_cast<std::uint64_t>(hip_block::kHeads) * hip_block::kHeadDim;
+    bytes += padded * 3u * h + padded * hip_block::kHeads * sizeof(float) +
+             padded / 16u * hip_block::kHeads * sizeof(float) + tokens * sizeof(std::int32_t) +
+             ((tokens + 255u) / 256u) * h * sizeof(float);
+    // RDNA2's gfx103x attention needs a fp16 copy of V; charge it even on builds without RDNA2 so the budget is the
+    // same across the dual-architecture binary.
+    bytes += padded * h * 2u;
+  }
+  if (lora) bytes += tokens * (2 * kFfn) * kBf16;
+  return bytes;
 }
 
 DeviceBuffer& Dit::scratch(DeviceBuffer& b, std::size_t bytes) {
@@ -265,6 +420,18 @@ void Dit::mark(int what) {
   event_what_.resize(events_.size());
   event_what_[events_used_] = what;
   events_[events_used_++]->record(stream_.get());
+}
+
+const bf16* Dit::compute_lora_delta(const LoraBranch& branch, const bf16* x, int k, int n, int m, hipStream_t stream) {
+  if (!branch.active || branch.k != k || branch.n != n || m == 0) return nullptr;
+  // t = bf16(x · Aᵀ); delta = bf16(t · Bᵀ); out += delta before the site's epilogue. B's columns already carry the
+  // adapter's coefficient (folded in on load), so no separate scaling kernel is needed.
+  const int r = branch.rank;
+  bf16* t = lora_t32_.as<bf16>();
+  bf16* delta = lora_delta_.as<bf16>();
+  bf16_gemm_tiled(t, r, x, k, branch.a, k, m, r, k, stream);
+  bf16_gemm_tiled(delta, n, t, r, branch.b, r, m, n, r, stream);
+  return delta;
 }
 
 DeviceBuffer Dit::encode_text(const std::vector<std::uint16_t>& embeds, std::uint32_t length) {
@@ -369,10 +536,32 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
   const std::uint64_t pack_rows =
       (total + hip_block::kPackRowsMultiple - 1) / hip_block::kPackRowsMultiple * hip_block::kPackRowsMultiple;
   scratch(pack_, pack_rows * kFfn * kBf16);
-  scratch(pack_attn_, (total + 32 * rows.size()) * kQkv * kBf16);
+  scratch(pack_attn_, (total + hip_block::kAttentionStepN * rows.size()) * kQkv * kBf16);
   DeviceBuffer& rope = scratch(rope_, total * kHead * kBf16);
   DeviceBuffer& tokens = scratch(tokens_, hw * kDiTLatentChannels * kBf16);
   DeviceBuffer& proj = scratch(proj_, rows.size() * hw * kDiTLatentChannels * kBf16);
+  // The INT8 block's scratch (rotated+quantized activations and their GEMM outputs), sized when any block is INT8.
+  if (std::any_of(is_int8_.begin(), is_int8_.end(), [](bool v) { return v; })) {
+    scratch(i8_y_, total * kDim);
+    scratch(i8_ffn_, total * kFfn);
+    scratch(i8_scale_, total * sizeof(float));
+    scratch(i8_ug_, total * 2 * kFfn * kBf16);
+    const std::size_t padded = int8_attn_padded(static_cast<int>(total), static_cast<int>(rows.size()));
+    const std::size_t h = static_cast<std::size_t>(hip_block::kHeads) * hip_block::kHeadDim;
+    scratch(i8_q_, padded * h);
+    scratch(i8_k_, padded * h);
+    scratch(i8_v_, padded * h);
+    scratch(i8_q_scale_, padded * hip_block::kHeads * sizeof(float));
+    scratch(i8_k_scale_, padded / 16 * hip_block::kHeads * sizeof(float));
+    scratch(i8_v_scale_, h * sizeof(float));
+    scratch(i8_part_, ((static_cast<std::size_t>(total) + 255) / 256) * h * sizeof(float));
+    if (device_is_rdna2())
+      scratch(i8_v_fp16_, int8_attn_fp16_v_bytes(static_cast<int>(total), static_cast<int>(rows.size())));
+  }
+  if (options_.lora != nullptr && options_.lora->loaded()) {
+    scratch(lora_t32_, total * options_.lora->max_rank() * kBf16);
+    scratch(lora_delta_, total * options_.lora->max_n() * kBf16);
+  }
 
   // The video tokens [hw, 128] in bf16 (the reference's .to(bf16) of the transposed latents), the same for every row.
   std::vector<bf16> host_tokens(hw * kDiTLatentChannels);
@@ -431,8 +620,13 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
       copy_async(slots_[s].data(), src.data(), src.bytes(), copy_stream_.get());
       copy_done_[s]->record(copy_stream_.get());
       copy_done_[s]->wait(st);
+      if (is_int8_[static_cast<std::size_t>(l)])
+        int8_blocks_[static_cast<std::size_t>(l)] = int8_weights_at(reinterpret_cast<const char*>(slots_[s].data()));
       mark(hip_block::kBlockOps);
     }
+    const LoraBlock* lb = options_.lora != nullptr && options_.lora->loaded()
+                              ? &options_.lora->block(l)
+                              : nullptr;
     for (const Run& run : runs[static_cast<std::size_t>(l)]) {
       hip_block::BlockBuffers b{};
       b.x = at(x, off[run.r0] * kDim * kBf16);
@@ -449,9 +643,70 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
       b.tokens = static_cast<int>(off[run.r1] - off[run.r0]);
       b.pack = pack_.as<bf16>();
       b.pack_attn = pack_attn_.as<bf16>();
-      for (int op = 0; op < hip_block::kBlockOps; ++op) {
-        hip_block::run_block_op(op, blocks_[static_cast<std::size_t>(l)], b, st);
-        mark(op);
+      if (is_int8_[static_cast<std::size_t>(l)]) {
+        Int8Buffers ib{};
+        ib.i8_y = i8_y_.as<std::int8_t>();
+        ib.i8_ffn = i8_ffn_.as<std::int8_t>();
+        ib.scale = i8_scale_.as<float>();
+        ib.ug = i8_ug_.as<bf16>();
+        ib.attn.q = i8_q_.as<std::int8_t>();
+        ib.attn.k = i8_k_.as<std::int8_t>();
+        ib.attn.v = i8_v_.as<std::int8_t>();
+        ib.attn.q_scale = i8_q_scale_.as<float>();
+        ib.attn.k_scale = i8_k_scale_.as<float>();
+        ib.attn.v_scale = i8_v_scale_.as<float>();
+        ib.attn.part = i8_part_.as<float>();
+        ib.attn.v_fp16 = i8_v_fp16_.as<std::uint16_t>();
+        ib.attn.cu = cu.as<std::int32_t>() + run.cu_at;
+        ib.attn.batch = b.batch;
+        ib.attn.padded = static_cast<int>(int8_attn_padded(static_cast<int>(total),
+                                                          static_cast<int>(rows.size())));
+        for (int op = 0; op < hip_block::kBlockOps; ++op) {
+          const bf16* lora_delta = nullptr;
+          std::int64_t ldl = 0;
+          if (lb != nullptr) {
+            if (op == 1) {
+              lora_delta = compute_lora_delta(lb->site[static_cast<int>(LoraSite::kQkv)], b.y, kDim, 3 * kDim, b.tokens, st);
+              ldl = 3 * kDim;
+            } else if (op == 4) {
+              lora_delta = compute_lora_delta(lb->site[static_cast<int>(LoraSite::kO)], b.attn, kDim, kDim, b.tokens, st);
+              ldl = kDim;
+            } else if (op == 6) {
+              lora_delta = compute_lora_delta(lb->site[static_cast<int>(LoraSite::kUpGate)], b.y, kDim, 2 * kFfn, b.tokens, st);
+              ldl = 2 * kFfn;
+            } else if (op == 7) {
+              lora_delta = compute_lora_delta(lb->site[static_cast<int>(LoraSite::kDown)], b.ffn, kFfn, kDim, b.tokens, st);
+              ldl = kDim;
+            }
+          }
+          run_int8_block_op(op, int8_blocks_[static_cast<std::size_t>(l)], b, ib, st, lora_delta, ldl, lb == nullptr);
+          mark(op);
+        }
+      } else {
+        for (int op = 0; op < hip_block::kBlockOps; ++op) {
+          const bf16* lora_delta = nullptr;
+          std::int64_t ldl = 0;
+          if (lb != nullptr) {
+            if (op == 1) {
+              lora_delta = compute_lora_delta(lb->site[static_cast<int>(LoraSite::kQkv)], b.y, kDim, 3 * kDim, b.tokens,
+                                              st);
+              ldl = 3 * kDim;
+            } else if (op == 4) {
+              lora_delta = compute_lora_delta(lb->site[static_cast<int>(LoraSite::kO)], b.attn, kDim, kDim, b.tokens, st);
+              ldl = kDim;
+            } else if (op == 6) {
+              lora_delta = compute_lora_delta(lb->site[static_cast<int>(LoraSite::kUpGate)], b.y, kDim, 2 * kFfn,
+                                              b.tokens, st);
+              ldl = 2 * kFfn;
+            } else if (op == 7) {
+              lora_delta = compute_lora_delta(lb->site[static_cast<int>(LoraSite::kDown)], b.ffn, kFfn, kDim, b.tokens,
+                                              st);
+              ldl = kDim;
+            }
+          }
+          hip_block::run_block_op(op, blocks_[static_cast<std::size_t>(l)], b, st, lora_delta, ldl);
+          mark(op);
+        }
       }
     }
     if (s >= 0) slot_free_[s]->record(st);
@@ -482,6 +737,11 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
       const int what = event_what_[i];
       const double ms = static_cast<double>(events_[i]->elapsed_ms(*events_[i - 1]));
       op_ms_[static_cast<std::size_t>(what < 0 ? hip_block::kBlockOps + 1 : what)] += ms;
+    }
+    if (std::getenv("MI_HIP_OP_TIME") != nullptr) {
+      std::fprintf(stderr, "[op-time]");
+      for (std::size_t i = 0; i < op_ms_.size(); ++i) std::fprintf(stderr, " %zu=%.0fms", i, op_ms_[i]);
+      std::fprintf(stderr, "\n");
     }
   }
   return out;
