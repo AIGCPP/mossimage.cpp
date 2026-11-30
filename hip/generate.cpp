@@ -17,6 +17,7 @@
 #include <windows.h>
 #endif
 
+#include "encoder_kernels.h"
 #include "latent_preview.h"
 #include "lora.h"
 #include "sampler.h"
@@ -24,6 +25,7 @@
 #include "text_encoder.h"
 #include "time_embedding.h"
 #include "vae.h"
+#include "vae_encoder.h"
 
 namespace mi::hip {
 namespace {
@@ -176,7 +178,15 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   // refusing on that report; an explicit --vram-budget remains a hard limit.
   constexpr std::uint64_t kAllocatorSlack = 16ull << 30;
   const std::uint64_t hw = std::uint64_t{lh} * lw;
-  const std::uint64_t vae_bytes = vae ? vae->weight_bytes() : 0;
+  // img2img loads the encoder alongside the decoder; both stay until the latents are ready, before the DiT loads.
+  std::optional<VaeEncoder> encoder;
+  if (!r.init_image.empty() && (r.denoise_strength < 1.0f || !r.latent_mask.empty())) {
+    const std::size_t need = static_cast<std::size_t>(r.width) * r.height * 3;
+    if (r.init_image.size() != need) fail("the init image must be [height, width, 3]");
+    encoder.emplace(device, component(r.vae_file, "vae/diffusion_pytorch_model.safetensors"));
+    out.img2img = true;
+  }
+  const std::uint64_t vae_bytes = (vae ? vae->weight_bytes() : 0) + (encoder ? encoder->weight_bytes() : 0);
   char budget[64];
   if (r.vram_budget != 0) {
     std::snprintf(budget, sizeof budget, "a VRAM budget of %.2f GiB", gib(r.vram_budget));
@@ -337,6 +347,18 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     return out;
   }
 
+  // img2img: encode the image to the DiT latent grid, then release the encoder weights before the DiT loads.
+  std::vector<float> z0;
+  if (encoder) {
+    const double t0 = now_s();
+    report("encode", 0, 1);
+    z0 = encoder->encode(r.init_image.data(), static_cast<int>(r.height), static_cast<int>(r.width));
+    out.encode_s = now_s() - t0;
+    encoder.reset();
+    device.synchronize();
+    report("encode", 1, 1);
+  }
+
   // The replacement step embedder is loaded once and kept alive through the DiT's steps.
   std::optional<TimeEmbedding> time_embedding;
   if (!r.time_embedding_file.empty()) time_embedding.emplace(load_time_embedding(r.time_embedding_file));
@@ -388,14 +410,36 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     }
 
     t0 = now_s();
+    // img2img drops the first `skip` steps and mixes the encoded image into the noise at the pass' first sigma,
+    // exactly as the CUDA engine's strength_pass and flow_noise_scaling do.
+    std::vector<float> sigmas = r.sigmas, timesteps = r.timesteps;
+    int skip = 0;
+    if (out.img2img) {
+      const double nsteps = static_cast<double>(r.timesteps.size());
+      skip = static_cast<int>(std::max(nsteps - std::min(nsteps * r.denoise_strength, nsteps), 0.0));
+    }
     std::vector<float> latents = r.noise;
-    const int steps = static_cast<int>(r.timesteps.size());
+    if (skip >= static_cast<int>(timesteps.size())) {
+      latents = z0;  // strength 0: the VAE round trip, no DiT steps
+      sigmas.assign(1, 0.0f);
+      timesteps.clear();
+    } else {
+      if (skip > 0) {
+        sigmas.erase(sigmas.begin(), sigmas.begin() + skip);
+        timesteps.erase(timesteps.begin(), timesteps.begin() + skip);
+      }
+      if (!z0.empty()) {
+        const float sigma0 = sigmas.front(), keep = 1.0f - sigma0;
+        for (std::size_t i = 0; i < latents.size(); ++i) latents[i] = sigma0 * latents[i] + keep * z0[i];
+      }
+    }
+    const int steps = static_cast<int>(timesteps.size());
     const std::size_t n = latents.size();
     const hipStream_t st = dit.stream();
     const sampler::Kind sk = sampler::parse(r.sampler);
     const bool denoised = sampler::uses_denoised(sk);
     const int per = sampler::coefficients_per_step(sk);
-    const std::vector<float> coef = sampler::coefficients(sk, r.sigmas, r.eta, st);
+    const std::vector<float> coef = sampler::coefficients(sk, sigmas, r.eta, st);
     const auto bytes = n * sizeof(float);
     DeviceBuffer lat_dev(bytes), pred_dev(bytes), old_dev(bytes), vc_dev(bytes), vu_dev(bytes), den2_dev(bytes),
                   tmp1(bytes), tmp2(bytes), noise_dev(bytes), dd_dev(bytes), olddd_dev(bytes);
@@ -404,6 +448,20 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     float* prev = old_dev.as<float>();
     float* dd = dd_dev.as<float>();
     float* old_dd = olddd_dev.as<float>();
+    // Inpainting keeps the init image's trajectory in the masked region at every step, with the seed's original noise.
+    const bool inpaint = !r.latent_mask.empty() && !z0.empty();
+    DeviceBuffer z0_dev, mask_dev, inpaint_noise_dev;
+    std::size_t mask_plane = 0;
+    if (inpaint) {
+      mask_plane = r.latent_mask.size();
+      if (mask_plane != static_cast<std::size_t>(lh) * lw) fail("the inpaint mask must have the latent grid's size");
+      z0_dev = DeviceBuffer(bytes);
+      z0_dev.upload(z0.data(), bytes);
+      mask_dev = DeviceBuffer(mask_plane * sizeof(float));
+      mask_dev.upload(r.latent_mask.data(), mask_plane * sizeof(float));
+      inpaint_noise_dev = DeviceBuffer(bytes);
+      inpaint_noise_dev.upload(r.noise.data(), bytes);
+    }
     std::mt19937_64 rng(r.seed);
     std::normal_distribution<float> normal(0.0f, 1.0f);
     const auto draw_noise = [&] {
@@ -451,10 +509,15 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     const auto finish_step = [&](int step) {
       out.steps_run = step;
       report("denoise", step, steps);
+      if (inpaint) {
+        const float sigma_now = sigmas[static_cast<std::size_t>(step)];
+        encoder_kernels::inpaint_blend(lat_dev.as<float>(), z0_dev.as<float>(), inpaint_noise_dev.as<float>(),
+                                       mask_dev.as<float>(), sigma_now, n, mask_plane, st);
+      }
       if (!preview_on) return;
       const std::size_t si = static_cast<std::size_t>(step);
       if (step % preview_every == 0 || step == steps) {
-        const double s_now = r.sigmas[si], s_prev = r.sigmas[si - 1];
+        const double s_now = sigmas[si], s_prev = sigmas[si - 1];
         const float c = s_prev != s_now ? static_cast<float>(s_now / (s_prev - s_now)) : 0.0f;
         latent_preview::extrapolate(lat_dev.as<float>(), prev_lat_dev.as<float>(), c, x0_dev.as<float>(), n, st);
         latent_preview::preview(x0_dev.as<float>(), static_cast<int>(lh), static_cast<int>(lw),
@@ -477,9 +540,9 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
         break;
       }
       const auto si = static_cast<std::size_t>(s);
-      const float sigma = r.sigmas[si], sigma_next = r.sigmas[si + 1];
+      const float sigma = sigmas[si], sigma_next = sigmas[si + 1];
       const bool guided = cfg && static_cast<double>(s) / steps < r.cfg_truncation;
-      const DeviceBuffer& head = dit.forward(lat_dev, lh, lw, r.timesteps[si], guided ? rows : cond_rows);
+      const DeviceBuffer& head = dit.forward(lat_dev, lh, lw, timesteps[si], guided ? rows : cond_rows);
       if (sk == sampler::Kind::kEuler) {
         // Keep the original, bit-checked Euler path; the generic sampler path below is for the other algorithms.
         const float h0 = static_cast<float>(static_cast<double>(sigma_next) - static_cast<double>(sigma));
