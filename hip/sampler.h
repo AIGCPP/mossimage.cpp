@@ -27,7 +27,6 @@ void bf16_to_float(const std::uint16_t* in, float* out, std::int64_t n, int c, i
 void copy_float(const float* in, float* out, std::int64_t n, hipStream_t stream);
 void bf16_velocity(const std::uint16_t* cond, const std::uint16_t* uncond, float cfg, float* out, std::int64_t n,
                    int c, int hw, hipStream_t stream);
-void cfg_velocity(const float* cond, const float* uncond, float cfg, float* out, std::int64_t n, hipStream_t stream);
 void euler_denoised(float* x, const float* den, float sigma, float dt, std::int64_t n, hipStream_t stream);
 void velocity_euler(float* x, const float* v, float h, std::int64_t n, hipStream_t stream);
 void velocity_to_denoised(const float* x, const float* v, float sigma, float* out, std::int64_t n, hipStream_t stream);

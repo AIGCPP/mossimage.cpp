@@ -164,11 +164,6 @@ void DeviceBuffer::download(void* dst, std::size_t bytes, std::size_t offset) co
   check(hipDeviceSynchronize(), "hipDeviceSynchronize after a download");
 }
 
-void DeviceBuffer::fill(int byte, hipStream_t stream) {
-  if (bytes_ == 0) return;
-  check(hipMemsetAsync(p_, byte, bytes_, stream), "hipMemsetAsync");
-}
-
 HostBuffer::HostBuffer(std::size_t bytes) : bytes_(bytes) {
   if (bytes == 0) return;
   check(hipHostMalloc(&p_, bytes, hipHostMallocDefault), ("hipHostMalloc of " + std::to_string(bytes) + " bytes").c_str());

@@ -1,15 +1,16 @@
 // Text to image on the HIP backend: the text encoder, the DiT's sampling loop with CFG and the official Euler step, and
-// the VAE decode. The VAE's weights (about 0.1 GiB) load first and stay; the text encoder streams its layers and is freed
-// before the DiT loads; the DiT is freed before the VAE decodes. Memory the run cannot have (the decode, the DiT's
-// activations and weights, the streamed blocks' pinned host memory) is refused with the sizes before the text encoder
-// runs, and the DiT's part again when it loads. The caller supplies what the engine computes on the host for any
-// backend: token ids (tokenizer and chat template), the initial noise (the seed's torch-compatible draw) and the
+// the VAE decode. `generate()` is the one-shot form used by the CLI; `Engine` is the same pipeline split into load, run
+// and release so a server can keep the weights resident between generations. Both share one implementation, so a seed
+// gives the same inputs and the same pixels on either path. The caller supplies what the engine computes on the host for
+// any backend: token ids (tokenizer and chat template), the initial noise (the seed's torch-compatible draw) and the
 // schedule, so a seed gives the same inputs as on CUDA.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -91,7 +92,7 @@ struct GenerateResult {
   double total_s = 0;                     // wall time of generate(), as in the CUDA CLI's summary
   std::uint64_t peak_device_bytes = 0;    // largest observed device footprint, sampled after each phase
   // Which VAE path actually ran, including the reason when tiling was used instead of a full decode.
-  enum class VaeDecodePath { kNone, kFull, kTiledRequested, kTiledBudget, kTiledMinMemory, kTiledFallback };
+  enum class VaeDecodePath { kNone, kFull, kTiledRequested, kTiledBudget, kTiledMinMemory, kTiledFallback, kTiledLowMem };
   VaeDecodePath vae_decode_path = VaeDecodePath::kNone;
   std::string vae_decode_note;  // the original full-decode error, when that decode failed and tiling was retried
   int dit_resident_blocks = 0;  // of 42; the rest streamed from host memory every step
@@ -100,6 +101,79 @@ struct GenerateResult {
   bool te_skipped = false;  // every sequence hit: the text encoder did not run
 };
 
+// The identity of the weights an Engine holds. Two configs are equal when no weight, adapter or memory layout has to
+// change; a different prompt or image size is not part of this (the DiT's scratch grows lazily, its weights do not).
+struct LoadConfig {
+  std::filesystem::path model_dir;
+  std::filesystem::path dit_file, te_file, vae_file, time_embedding_file;
+  std::vector<GenerateRequest::LoraSpec> loras;
+  std::uint64_t vram_budget = 0;
+  MemoryMode memory_mode = MemoryMode::kMaxSpeed;
+  bool int8_dit = true;
+  bool operator==(const LoadConfig& o) const;
+  bool operator!=(const LoadConfig& o) const { return !(*this == o); }
+};
+
+// Shape information used once, when weights are actually loaded, to size the DiT's device budget. It does not affect
+// LoadConfig's identity: a later run at another size reuses the loaded weights and grows its scratch as needed.
+struct LoadHint {
+  std::uint32_t width = 1024, height = 1024;
+  std::size_t cond_tokens = 4096, uncond_tokens = 4096;
+  bool cfg = true;
+  float step_cache_threshold = 0;
+};
+
+struct LoadInfo {
+  double seconds = 0;       // the whole load; 0 when the weights were already resident
+  double te_seconds = 0;    // text encoder construction (charged to the first run's report)
+  double dit_seconds = 0;   // DiT weight load (charged to the first run's report)
+  std::uint64_t device_bytes = 0;
+  std::uint64_t host_bytes = 0;
+  int resident_blocks = 0;
+  bool reused = false;
+  std::string note;
+};
+
+struct ReleaseInfo {
+  bool had_weights = false;
+  double seconds = 0;
+  std::uint64_t vram_released_bytes = 0;
+  std::uint64_t host_copy_bytes = 0;
+  double host_copy_seconds = 0;
+  bool dit_host_copy = false;
+  bool te_host_copy = false;
+  std::string note;
+};
+
+// The resident pipeline. Every method is called from one worker thread at a time; the caller owns that serialization.
+// `load()` is idempotent for an unchanged config, `run()` loads on demand if nothing is resident, and `release()` frees
+// the weights but keeps the engine so the next run can load again without another `load()` call.
+class Engine {
+ public:
+  explicit Engine(Device& device);
+  ~Engine();
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+
+  bool loaded() const noexcept;
+  const LoadConfig& config() const noexcept;
+  Device& device() noexcept;
+  // Free the text encoder after each encode (the default). Its large pinned host image otherwise sits in system RAM
+  // during the whole sampling loop and measurably slows every step on APUs with shared device memory. The next run
+  // rebuilds it from the stored options. MI_HIP_KEEP_TE_RESIDENT opts out for very short generations.
+  void set_release_te_after_run(bool on) noexcept;
+
+  LoadInfo load(const LoadConfig& cfg, const LoadHint& hint = {});
+  GenerateResult run(const GenerateRequest& r);
+  ReleaseInfo release(bool keep_host_copy);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
+
+// One-shot form: load the weights described by `request`, run it, and free everything. The CLI uses this; the server
+// uses Engine directly so consecutive generations share the loaded weights.
 GenerateResult generate(Device& device, const GenerateRequest& request);
 
 }  // namespace mi::hip

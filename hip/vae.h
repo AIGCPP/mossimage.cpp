@@ -75,7 +75,10 @@ class VaeDecoder {
   static std::uint64_t workspace_bytes(int base_channels, std::uint32_t h, std::uint32_t w);
   std::uint64_t workspace_bytes(std::uint32_t h, std::uint32_t w) const { return workspace_bytes(base_, h, w); }
   // Throws std::runtime_error naming both sizes when the device's free memory is below workspace_bytes(h, w).
+  // On APUs hipMemGetInfo can report 0 free while hipMalloc still succeeds from shared system memory; with an
+  // automatic budget the caller can skip this guard and let a real allocation failure, if any, be the error.
   void require_fits(std::uint32_t h, std::uint32_t w) const;
+  void set_ignore_free_memory(bool on) { ignore_free_memory_ = on; }
 
   // The convolutions' products: kTf32 (exact TF32 products), kTf32Drop, kFp16 (the gfx103x default) or kBf16 (the
   // gfx11/gfx12 default). Must agree with the weights' packing and activation mode chosen at construction. Only the
@@ -118,6 +121,7 @@ class VaeDecoder {
   hip_vae::Products conv_products_ = hip_vae::Products::kTf32;
   int act_fmt_ = 0;  // activation storage: 0 = fp32, 1 = fp16 bits, 2 = bf16 bits (set with the operand mode)
   bool profile_ = false;
+  bool ignore_free_memory_ = false;
 };
 
 }  // namespace mi::hip

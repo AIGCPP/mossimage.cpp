@@ -107,6 +107,16 @@ class Dit {
   void apply_sampler(DeviceBuffer& latents, const DeviceBuffer& pred, std::uint32_t height, std::uint32_t width,
                      float cfg, float h, bool use_cfg);
 
+  // Prepares a resident Dit for a new, independent generation. Waits for the previous run's copies, invalidates the
+  // First-Block Cache (its identity check compares text-buffer pointers, which the allocator can reuse), and resets
+  // the streaming ring/slot rotation. The timestep cache and the per-shape rope tables are deterministic and stay.
+  void begin_run(bool drain = true);
+  // Changes the First-Block Cache threshold on a resident Dit without reloading its weights. Invalidates the cache.
+  void set_step_cache_threshold(float threshold) {
+    options_.step_cache_threshold = threshold;
+    cache_valid_ = false;
+  }
+
   // With DitOptions::time_ops, the last forward()'s device milliseconds per op kind summed over its blocks
   // (hip_block::block_op_name order), then the time the stream waited for streamed blocks' copies, then the rest (time
   // embedding, embedders, head). Empty otherwise.
@@ -134,6 +144,13 @@ class Dit {
   bool scratch_sync_pending_ = true;
   void stage_time(float timestep);  // the time sinusoid to the device, the time scratch sized
   void time_modulation();            // the time MLP and both modulations, on the stream
+  // Pinned staging for the small per-step host uploads. The H2D copy runs on stream_, ahead of the kernels that read
+  // it; the event guards the host write against a copy from the same slot still in flight.
+  struct UploadStage {
+    HostBuffer buf;
+    std::unique_ptr<Event> done;
+  };
+  void stage_upload(DeviceBuffer& dst, UploadStage& stage, const void* src, std::size_t bytes);
   void mark(int what);  // time_ops: an event on the stream, its interval since the last one counted as `what`
   // Computes a LoRA branch's delta t = bf16(x · Aᵀ), delta = bf16(t · Bᵀ) into scratch. The caller fuses delta into the
   // base GEMM's fp32 accumulator before its bf16 rounding (as the CUDA side branch does). Returns the delta pointer.
@@ -161,6 +178,16 @@ class Dit {
   std::vector<TextBlock> text_blocks_;
 
   DeviceBuffer x_, y_, qkv_, attn_, ffn_, rope_, tokens_, proj_, up_gate_, embeds_, pack_, pack_attn_, cu_;
+  UploadStage time_stage_, te_time_stage_, cu_stage_;
+  // Timestep-invariant shape data: the varlen offsets and rope tables depend only on the latent grid and the rows'
+  // lengths and skip sets, so each distinct shape is built and uploaded once and reused by later steps.
+  struct ShapeData {
+    std::uint32_t height = 0, width = 0;
+    std::vector<std::uint32_t> length;
+    std::vector<SkipSet> skip;
+    DeviceBuffer cu, rope;
+  };
+  std::vector<ShapeData> shape_data_;
   DeviceBuffer mod_, head_, t_in_, hidden_, time_;
   DeviceBuffer te_time_, te_bias_;  // replacement embedder's fp32 time vector and the 8 kDim modulation biases
   std::unordered_map<std::uint32_t, std::vector<float>> te_cache_;  // fp32 time vectors, keyed by timestep bits

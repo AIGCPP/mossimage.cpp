@@ -6,11 +6,15 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX  // std::numeric_limits<...>::max() below must not become a macro call
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
@@ -422,15 +426,19 @@ File::File(const std::filesystem::path& file) : path_(utf8(file)) {
       std::uint64_t numel = 1;
       for (const Json& d : shape->items) {
         if (d.kind != Json::Kind::kNumber || d.integer < 0) fail("bad shape of " + name);
+        const std::uint64_t dim = static_cast<std::uint64_t>(d.integer);
+        if (dim != 0 && numel > std::numeric_limits<std::uint64_t>::max() / dim)
+          fail("shape of " + name + " overflows uint64");
+        numel *= dim;
         t.shape.push_back(d.integer);
-        numel *= static_cast<std::uint64_t>(d.integer);
       }
       const std::int64_t begin = offsets->items[0].integer, end = offsets->items[1].integer;
       if (begin < 0 || end < begin) fail("bad data_offsets of " + name);
       t.offset = data_start + static_cast<std::uint64_t>(begin);
       t.bytes = static_cast<std::uint64_t>(end - begin);
       const std::uint64_t item = dtype_bytes(t.dtype);
-      if (item != 0 && numel * item != t.bytes) fail("size of " + name + " does not match its dtype and shape");
+      if (item != 0 && (numel > std::numeric_limits<std::uint64_t>::max() / item || numel * item != t.bytes))
+        fail("size of " + name + " does not match its dtype and shape");
       by_name_[t.name] = tensors_.size();
       tensors_.push_back(std::move(t));
     }

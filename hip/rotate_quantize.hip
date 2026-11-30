@@ -18,6 +18,7 @@
 #include <string>
 
 #include "device_math.h"
+#include "rotate_quantize.h"
 
 namespace mi::hip {
 namespace {

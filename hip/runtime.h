@@ -81,8 +81,6 @@ class DeviceBuffer {
   // HostBuffer, copy_async and events.
   void upload(const void* src, std::size_t bytes, std::size_t offset = 0);
   void download(void* dst, std::size_t bytes, std::size_t offset = 0) const;
-  // Stream-ordered fill with a byte value.
-  void fill(int byte, hipStream_t stream);
 
  private:
   void* p_ = nullptr;

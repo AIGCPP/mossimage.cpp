@@ -341,12 +341,6 @@ std::string json_escape(const std::string& s) {
   return out + '"';
 }
 
-// The sampler names the engine accepts (pipeline::parse_sampler lives in a CUDA source not linked here).
-bool valid_sampler(const std::string& v) {
-  return v == "euler" || v == "ab2" || v == "euler_ancestral" || v == "heun" || v == "dpmpp_2m" ||
-         v == "dpmpp_2m_sde" || v == "er_sde" || v == "res_multistep" || v == "dataspace";
-}
-
 // pipeline::vram_option_bytes: GiB to bytes, with its bounds and messages.
 std::uint64_t vram_bytes(const std::string& flag, double gib) {
   if (!std::isfinite(gib) || gib <= 0) usage(flag + " must be a finite positive number.");
@@ -367,102 +361,102 @@ void apply_flag(Args& a, const std::string& f, const std::string& v) {
   else if (f == "--list-devices") a.list = true;
   else if (f == "--vae-tiled") a.vae_tiled = true;
   else if (f == "--json-report") a.json_report = util::path_from_utf8(v);
-    else if (f == "--model") a.model = util::path_from_utf8(v);
-    else if (f == "--dit") a.dit = util::path_from_utf8(v);
-    else if (f == "--te") a.te = util::path_from_utf8(v);
-    else if (f == "--vae") a.vae = util::path_from_utf8(v);
-    else if (f == "--lora") a.loras.push_back({util::path_from_utf8(v), 1.0f});
-    else if (f == "--lora-scale") {
-      if (a.loras.empty()) usage("--lora-scale must follow a --lora.");
-      a.loras.back().strength = static_cast<float>(number(f, v));
+  else if (f == "--model") a.model = util::path_from_utf8(v);
+  else if (f == "--dit") a.dit = util::path_from_utf8(v);
+  else if (f == "--te") a.te = util::path_from_utf8(v);
+  else if (f == "--vae") a.vae = util::path_from_utf8(v);
+  else if (f == "--lora") a.loras.push_back({util::path_from_utf8(v), 1.0f});
+  else if (f == "--lora-scale") {
+    if (a.loras.empty()) usage("--lora-scale must follow a --lora.");
+    a.loras.back().strength = static_cast<float>(number(f, v));
+  }
+  else if (f == "--lora-placement") a.lora_placement = v;
+  else if (f == "--prompt") a.prompt = v, a.have_prompt = true;
+  else if (f == "--negative") a.negative = v;
+  else if (f == "-o" || f == "--output") a.out_png = util::path_from_utf8(v);
+  else if (f == "--latent-out") a.out_latent = util::path_from_utf8(v);
+  else if (f == "--size") {
+    const std::size_t x = v.find('x');
+    if (x == std::string::npos) usage("--size takes <W>x<H>");
+    a.width = int32("--size", v.substr(0, x));
+    a.height = int32("--size", v.substr(x + 1));
+    a.size_given = true;
+  }
+  else if (f == "--width") a.width = int32(f, v), a.size_given = true;
+  else if (f == "--height") a.height = int32(f, v), a.size_given = true;
+  else if (f == "--steps") a.steps = int32(f, v);
+  else if (f == "--cfg") a.cfg = number(f, v);
+  else if (f == "--shift") a.shift = number(f, v);
+  else if (f == "--seed") a.seed = integer(f, v);
+  else if (f == "--skip-layers") a.skip = layers(v);
+  else if (f == "--slg-layers") a.slg = layers(v);
+  else if (f == "--slg-scale") a.slg_scale = number(f, v);
+  else if (f == "--slg-start") a.slg_start = number(f, v);
+  else if (f == "--slg-stop") a.slg_stop = number(f, v);
+  else if (f == "--max-seq") a.max_seq = int32(f, v);
+  else if (f == "--device") a.device = int32(f, v);
+  else if (f == "--vram-budget") a.vram_budget = vram_bytes(f, number(f, v));
+  else if (f == "--vram-reserve") a.vram_reserve = int32(f, v);
+  else if (f == "--host-ram-budget") a.host_ram_budget = number(f, v);
+  else if (f == "--sampler") {
+    try {
+      hip::sampler::parse(v);
+    } catch (const std::exception&) {
+      usage("--sampler takes euler, ab2, euler_ancestral, heun, dpmpp_2m, dpmpp_2m_sde, er_sde or res_multistep");
     }
-    else if (f == "--lora-placement") a.lora_placement = v;
-    else if (f == "--prompt") a.prompt = v, a.have_prompt = true;
-    else if (f == "--negative") a.negative = v;
-    else if (f == "-o" || f == "--output") a.out_png = util::path_from_utf8(v);
-    else if (f == "--latent-out") a.out_latent = util::path_from_utf8(v);
-    else if (f == "--size") {
-      const std::size_t x = v.find('x');
-      if (x == std::string::npos) usage("--size takes <W>x<H>");
-      a.width = int32("--size", v.substr(0, x));
-      a.height = int32("--size", v.substr(x + 1));
-      a.size_given = true;
-    }
-    else if (f == "--width") a.width = int32(f, v), a.size_given = true;
-    else if (f == "--height") a.height = int32(f, v), a.size_given = true;
-    else if (f == "--steps") a.steps = int32(f, v);
-    else if (f == "--cfg") a.cfg = number(f, v);
-    else if (f == "--shift") a.shift = number(f, v);
-    else if (f == "--seed") a.seed = integer(f, v);
-    else if (f == "--skip-layers") a.skip = layers(v);
-    else if (f == "--slg-layers") a.slg = layers(v);
-    else if (f == "--slg-scale") a.slg_scale = number(f, v);
-    else if (f == "--slg-start") a.slg_start = number(f, v);
-    else if (f == "--slg-stop") a.slg_stop = number(f, v);
-    else if (f == "--max-seq") a.max_seq = int32(f, v);
-    else if (f == "--device") a.device = int32(f, v);
-    else if (f == "--vram-budget") a.vram_budget = vram_bytes(f, number(f, v));
-    else if (f == "--vram-reserve") a.vram_reserve = int32(f, v);
-    else if (f == "--host-ram-budget") a.host_ram_budget = number(f, v);
-    else if (f == "--sampler") {
-      try {
-        hip::sampler::parse(v);
-      } catch (const std::exception&) {
-        usage("--sampler takes euler, ab2, euler_ancestral, heun, dpmpp_2m, dpmpp_2m_sde, er_sde or res_multistep");
-      }
-      a.sampler = v;
-    }
-    else if (f == "--scheduler") {
-      try { pipeline::parse_scheduler(v); } catch (const std::exception&) { usage("--scheduler takes moss, simple, normal, karras, exponential, beta or sgm_uniform"); }
-      a.scheduler = v;
-    }
-    else if (f == "--flow-multiplier") a.flow_multiplier = number(f, v);
-    else if (f == "--noise-layout") {
-      try { pipeline::parse_noise_layout(v); } catch (const std::exception&) { usage("--noise-layout takes official or batch_stream"); }
-      a.noise_layout = v;
-    }
-    else if (f == "--noise-source") {
-      if (v != "philox" && v != "philox_device" && v != "brownian_tree") usage("--noise-source takes philox, philox_device or brownian_tree");
-      a.noise_source = v;
-    }
-    else if (f == "--eta") a.eta = number(f, v);
-    else if (f == "--s-noise") a.s_noise = number(f, v);
-    else if (f == "--cfg-truncation") a.cfg_truncation = number(f, v);
-    else if (f == "--step-cache") a.step_cache = v;
-    else if (f == "--step-cache-threshold") a.step_cache_threshold = number(f, v);
-    else if (f == "--mode") a.mode = v;
-    else if (f == "--attention") a.attention = v;
-    else if (f == "--dit-blocks") a.dit_blocks = v;
-    else if (f == "--cache-dir") a.cache_dir = v;
-    else if (f == "--te-host-pin") a.te_host_pin = v;
-    else if (f == "--preview") a.preview = util::path_from_utf8(v);
-    else if (f == "--preview-every") a.preview_every = int32(f, v);
-    else if (f == "--init-image") a.init_image = v;
-    else if (f == "--strength") a.strength = static_cast<float>(number(f, v));
-    else if (f == "--mask") a.mask = v;
-    else if (f == "--resize") a.resize = v;
-    else if (f == "--hires") a.hires = v;
-    else if (f == "--hires-strength") a.hires_strength = static_cast<float>(number(f, v));
-    else if (f == "--hires-steps") a.hires_steps = int32(f, v);
-    else if (f == "--distill") a.distill = v;
-    else if (f == "--time-embedding") a.time_embedding = util::path_from_utf8(v);
-    else if (f == "--dataspace") a.dataspace = v;
-    else if (f == "--then-prompt") a.then_prompts.push_back(v);
-    else if (f == "--control") a.control_files.push_back(v);
-    else if (f == "--control-scale") a.control_scale = number(f, v);
-    else if (f == "--control-image") a.control_images.push_back(v);
-    else if (f == "--control-strength") a.control_strength = number(f, v);
-    else if (f == "--control-start") a.control_start = number(f, v);
-    else if (f == "--control-end") a.control_end = number(f, v);
-    else if (f == "--reference") a.references.push_back(v);
-    else if (f == "--reference-max-edge") a.reference_max_edge = int32(f, v);
-    else if (f == "--tier") {
-      // reference: bf16 weights; high: the INT8 ConvRot DiT (int8 x int8 -> int32 -> bf16), auto-detected per block from the
-      // model's safetensors dtypes. The other tiers are CUDA-only.
-      if (v != "reference" && v != "high") usage("moss-infer-hip runs --tier reference or high");
-      a.tier = v;
-    }
-    else usage("unknown or unsupported flag " + f);
+    a.sampler = v;
+  }
+  else if (f == "--scheduler") {
+    try { pipeline::parse_scheduler(v); } catch (const std::exception&) { usage("--scheduler takes moss, simple, normal, karras, exponential, beta or sgm_uniform"); }
+    a.scheduler = v;
+  }
+  else if (f == "--flow-multiplier") a.flow_multiplier = number(f, v);
+  else if (f == "--noise-layout") {
+    try { pipeline::parse_noise_layout(v); } catch (const std::exception&) { usage("--noise-layout takes official or batch_stream"); }
+    a.noise_layout = v;
+  }
+  else if (f == "--noise-source") {
+    if (v != "philox" && v != "philox_device" && v != "brownian_tree") usage("--noise-source takes philox, philox_device or brownian_tree");
+    a.noise_source = v;
+  }
+  else if (f == "--eta") a.eta = number(f, v);
+  else if (f == "--s-noise") a.s_noise = number(f, v);
+  else if (f == "--cfg-truncation") a.cfg_truncation = number(f, v);
+  else if (f == "--step-cache") a.step_cache = v;
+  else if (f == "--step-cache-threshold") a.step_cache_threshold = number(f, v);
+  else if (f == "--mode") a.mode = v;
+  else if (f == "--attention") a.attention = v;
+  else if (f == "--dit-blocks") a.dit_blocks = v;
+  else if (f == "--cache-dir") a.cache_dir = v;
+  else if (f == "--te-host-pin") a.te_host_pin = v;
+  else if (f == "--preview") a.preview = util::path_from_utf8(v);
+  else if (f == "--preview-every") a.preview_every = int32(f, v);
+  else if (f == "--init-image") a.init_image = v;
+  else if (f == "--strength") a.strength = static_cast<float>(number(f, v));
+  else if (f == "--mask") a.mask = v;
+  else if (f == "--resize") a.resize = v;
+  else if (f == "--hires") a.hires = v;
+  else if (f == "--hires-strength") a.hires_strength = static_cast<float>(number(f, v));
+  else if (f == "--hires-steps") a.hires_steps = int32(f, v);
+  else if (f == "--distill") a.distill = v;
+  else if (f == "--time-embedding") a.time_embedding = util::path_from_utf8(v);
+  else if (f == "--dataspace") a.dataspace = v;
+  else if (f == "--then-prompt") a.then_prompts.push_back(v);
+  else if (f == "--control") a.control_files.push_back(v);
+  else if (f == "--control-scale") a.control_scale = number(f, v);
+  else if (f == "--control-image") a.control_images.push_back(v);
+  else if (f == "--control-strength") a.control_strength = number(f, v);
+  else if (f == "--control-start") a.control_start = number(f, v);
+  else if (f == "--control-end") a.control_end = number(f, v);
+  else if (f == "--reference") a.references.push_back(v);
+  else if (f == "--reference-max-edge") a.reference_max_edge = int32(f, v);
+  else if (f == "--tier") {
+    // reference: bf16 weights; high: the INT8 ConvRot DiT (int8 x int8 -> int32 -> bf16), auto-detected per block from the
+    // model's safetensors dtypes. The other tiers are CUDA-only.
+    if (v != "reference" && v != "high") usage("moss-infer-hip runs --tier reference or high");
+    a.tier = v;
+  }
+  else usage("unknown or unsupported flag " + f);
 }
 
 Args parse(const std::vector<std::string>& argv) {
@@ -769,6 +763,8 @@ int run(Args a, std::string* report_doc = nullptr) {
 
   if (a.direct_io || a.buffered_io) set_direct_io_env(a.direct_io);
   hip::GenerateResult r;
+  // Steps scheduled for the pass that produced the final image: the hires pass when it ran, else the first pass.
+  int steps_of_final_pass = a.steps;
   try {
     r = hip::generate(device, g);
     if (!a.hires.empty() && !r.cancelled && !r.rgb.empty()) {
@@ -802,6 +798,7 @@ int run(Args a, std::string* report_doc = nullptr) {
       hip::GenerateResult r2 = hip::generate(device, g2);
       const bool cancelled = r2.cancelled;
       r = std::move(r2);
+      steps_of_final_pass = steps2;
       if (!cancelled) {
         a.width = a.hires_width;
         a.height = a.hires_height;
@@ -839,9 +836,9 @@ int run(Args a, std::string* report_doc = nullptr) {
         m.loras.push_back({util::path_utf8(l.file.filename()), "", l.strength});
       m.prompt = a.prompt;
       m.negative_prompt = a.negative;
-      m.sampler = "euler";
+      m.sampler = a.sampler;
       m.scheduler = pipeline::scheduler_name(pipeline::parse_scheduler(a.scheduler));
-      m.steps = a.steps;
+      m.steps = steps_of_final_pass;
       m.cfg = a.cfg;
       m.shift = a.shift;
       m.seed = seed;
@@ -897,12 +894,12 @@ int run(Args a, std::string* report_doc = nullptr) {
            ", \"uncond_skip_layers\": " + list(a.skip) + ", \"slg_layers\": " + list(a.slg) +
            ", \"slg_scale\": " + num(a.slg_scale) + ", \"slg_start\": " + num(a.slg_start) +
            ", \"slg_stop\": " + num(a.slg_stop) + ", \"max_sequence_length\": " + std::to_string(a.max_seq) +
-           ", \"sampler\": \"euler\", \"scheduler\": " + str(a.scheduler) +
+           ", \"sampler\": " + str(a.sampler) + ", \"scheduler\": " + str(a.scheduler) +
            ", \"flow_multiplier\": " + num(a.flow_multiplier) + ", \"noise_layout\": " + str(a.noise_layout) +
            ", \"noise_source\": " + str(a.noise_source) + ", \"eta\": " + num(a.eta) +
            ", \"s_noise\": " + num(a.s_noise) + ", \"cfg_truncation\": " + num(a.cfg_truncation) +
            ", \"step_cache\": " + str(a.step_cache) + "},\n";
-    doc += " \"seed_used\": " + std::to_string(seed) + ", \"steps_scheduled\": " + std::to_string(a.steps) +
+    doc += " \"seed_used\": " + std::to_string(seed) + ", \"steps_scheduled\": " + std::to_string(steps_of_final_pass) +
            ", \"steps_run\": " + std::to_string(r.steps_run) + ", \"cancelled\": " +
            std::string(r.cancelled ? "true" : "false") +
            ", \"cond_tokens\": " + std::to_string(cond_report.total_tokens) +
@@ -949,14 +946,17 @@ int run(Args a, std::string* report_doc = nullptr) {
            "], \"lora_warnings\": [], \"lora_notes\": [], \"dit_blocks\": {\"path\": \"fused\", \"note\": \"\"},\n";
     doc += " \"plan\": {\"mode\": " + str(a.mode) + ", \"dit\": {\"residency\": " +
            str(r.dit_resident_blocks == hip::kDiTLayers ? "resident" : "streamed") +
-           ", \"precision\": " + str(g.int8_dit ? "int8" : "bf16") + ", \"attention\": " + str(attention) +
+           ", \"precision\": " + str(g.int8_dit ? "int8" : "bf16") +
+           ", \"attention\": " + str("requested tier " + a.tier + ": " + attention) +
            ", \"resident_blocks\": " + std::to_string(r.dit_resident_blocks) +
            ", \"source\": " + str(g.int8_dit ? "file" : "host_pinned") +
            "}, \"vae\": {\"run\": " + (a.out_png.empty() ? "false" : "true") + ", \"tiled\": " +
            std::string(decode_tiled ? "true" : "false") +
            "}, \"explanation\": " + str(std::string("Mode ") + a.mode + ": " +
            std::to_string(r.dit_resident_blocks) + " of " + std::to_string(hip::kDiTLayers) +
-           " DiT blocks resident; VAE " + vae_decode_label(r) + ".") + "},\n";
+           " DiT blocks resident; VAE " + vae_decode_label(r) + ". Attention " + attention +
+           " is the expectation for the requested tier " + a.tier +
+           "; the loaded DiT's dtype determines which kernels ran.") + "},\n";
     doc += " \"embedding_cache\": {\"hits\": " + std::to_string(r.te_cache_hits) + ", \"te_skipped\": " +
            std::string(r.te_skipped ? "true" : "false") + "},\n";
     doc += " \"decode\": {\"ran\": " + std::string(decode_ran ? "true" : "false") + ", \"tiled\": " +

@@ -342,7 +342,10 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
          " the DiT takes at least (its embedders, modulations and text refiner, and two block slots)");
   }
   const int resident = resident_blocks_for(options.device_budget);
-  HostBuffer staging;      // only a resident bf16 block needs this (about 226 MiB)
+  // Only a resident bf16 block needs this (about 226 MiB), but it is written before the upload below, so allocate it up
+  // front when there is at least one resident block. With resident == 0 it stays empty and is never touched.
+  HostBuffer staging;
+  if (resident > 0) staging = HostBuffer(kBlock.bytes);
   HostBuffer i8_staging;   // reused by resident INT8 blocks (about 108 MiB), one at a time
   std::vector<bf16> row_major;
   is_int8_.assign(kDiTLayers, false);
@@ -464,7 +467,6 @@ Dit::Dit(Device& device, const std::filesystem::path& transformer_dir, const Dit
     }
     const bf16* base = nullptr;
     if (on_device) {
-      if (staging.bytes() < kBlock.bytes) staging = HostBuffer(kBlock.bytes);
       owned_.emplace_back(kBlock.bytes);
       owned_.back().upload(staging.data(), kBlock.bytes);
       weight_bytes_ += kBlock.bytes;
@@ -503,6 +505,24 @@ Dit::~Dit() {
     stream_.synchronize();
   } catch (const std::exception&) {
   }
+}
+
+void Dit::begin_run(bool drain) {
+  // A previous generation that returned early may still have block copies in flight on the copy stream and kernels on
+  // the sample stream. Drain both before reusing the pinned ring slots. A completed run already drained them, so its
+  // next generation can skip the redundant synchronizations.
+  if (drain) {
+    copy_stream_.synchronize();
+    stream_.synchronize();
+  }
+  cache_valid_ = false;
+  cache_text_.clear();
+  cache_skip_.clear();
+  cache_length_.clear();
+  next_ring_ = 0;
+  scratch_sync_pending_ = true;
+  events_used_ = 0;
+  op_ms_.clear();
 }
 
 std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t rows, std::uint64_t hw, bool int8, bool lora,
@@ -568,6 +588,21 @@ DeviceBuffer& Dit::scratch(DeviceBuffer& b, std::size_t bytes) {
     b = DeviceBuffer(bytes);
   }
   return b;
+}
+
+void Dit::stage_upload(DeviceBuffer& dst, UploadStage& stage, const void* src, std::size_t bytes) {
+  if (bytes == 0) return;
+  // The host must not overwrite pinned memory while a copy from it is still in flight. This waits only up to the
+  // previous copy's event on stream_, not the whole device; the copy itself is ordered ahead of the kernels reading
+  // dst on that same stream, so the bytes land exactly where the synchronous upload used to put them.
+  if (stage.done)
+    stage.done->synchronize();
+  else
+    stage.done = std::make_unique<Event>();
+  if (stage.buf.bytes() < bytes) stage.buf = HostBuffer(bytes);
+  std::memcpy(stage.buf.data(), src, bytes);
+  copy_async(dst.data(), stage.buf.data(), bytes, stream_.get());
+  stage.done->record(stream_.get());
 }
 
 void Dit::mark(int what) {
@@ -646,7 +681,7 @@ void Dit::stage_time(float timestep) {
       it = te_cache_.emplace(key, time_vector_fp32(*options_.time_embedding, timestep)).first;
     }
     const std::vector<float>& time = it->second;
-    te_time_.upload(time.data(), time.size() * sizeof(float));
+    stage_upload(te_time_, te_time_stage_, time.data(), time.size() * sizeof(float));
     DeviceBuffer& mod = scratch(mod_, static_cast<std::size_t>(6) * kDim * kBf16);
     DeviceBuffer& head = scratch(head_, static_cast<std::size_t>(2) * kDim * kBf16);
     const hipStream_t st = stream_.get();
@@ -666,7 +701,7 @@ void Dit::stage_time(float timestep) {
     emb[static_cast<std::size_t>(i)] = to_bf16(static_cast<float>(std::cos(phase)));
     emb[static_cast<std::size_t>(kHalf + i)] = to_bf16(static_cast<float>(std::sin(phase)));
   }
-  scratch(t_in_, kDiTFreqDim * kBf16).upload(emb.data(), emb.size() * kBf16);
+  stage_upload(scratch(t_in_, kDiTFreqDim * kBf16), time_stage_, emb.data(), emb.size() * kBf16);
   scratch(hidden_, kDim * kBf16);
   scratch(time_, kDim * kBf16);
   scratch(mod_, 6 * kDim * kBf16);
@@ -717,7 +752,6 @@ const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuf
       (total + hip_block::kPackRowsMultiple - 1) / hip_block::kPackRowsMultiple * hip_block::kPackRowsMultiple;
   scratch(pack_, pack_rows * kFfn * kBf16);
   scratch(pack_attn_, (total + hip_block::kAttentionStepN * rows.size()) * kQkv * kBf16);
-  DeviceBuffer& rope = scratch(rope_, total * kHead * kBf16);
   DeviceBuffer& tokens = scratch(tokens_, hw * kDiTLatentChannels * kBf16);
   DeviceBuffer& proj = scratch(proj_, rows.size() * hw * kDiTLatentChannels * kBf16);
   // The INT8 block's scratch (rotated+quantized activations and their GEMM outputs), sized when any block is INT8.
@@ -778,16 +812,48 @@ const DeviceBuffer& Dit::forward_impl(const float* host_latents, const DeviceBuf
       r0 = r1;
     }
   }
-  DeviceBuffer& cu = scratch(cu_, cu_host.size() * sizeof(std::int32_t));
-  cu.upload(cu_host.data(), cu_host.size() * sizeof(std::int32_t));
+  // cu_host and the rope tables are timestep-invariant: they depend only on the latent grid and the rows' lengths
+  // and skip sets (the skips shape the varlen runs). Build them once per distinct shape and reuse the device buffers
+  // on later steps, instead of re-uploading and re-launching the rope kernel every step.
+  const auto same_shape = [&](const ShapeData& s) {
+    if (s.height != height || s.width != width || s.length.size() != rows.size()) return false;
+    for (std::size_t r = 0; r < rows.size(); ++r)
+      if (s.length[r] != rows[r].length || s.skip[r] != rows[r].skip) return false;
+    return true;
+  };
+  ShapeData* shape = nullptr;
+  for (ShapeData& s : shape_data_) {
+    if (same_shape(s)) {
+      shape = &s;
+      break;
+    }
+  }
+  const bool fresh = shape == nullptr;
+  if (fresh) {
+    shape_data_.emplace_back();
+    shape = &shape_data_.back();
+    shape->height = height;
+    shape->width = width;
+    for (const Row& r : rows) {
+      shape->length.push_back(r.length);
+      shape->skip.push_back(r.skip);
+    }
+    shape->cu = DeviceBuffer(cu_host.size() * sizeof(std::int32_t));
+    stage_upload(shape->cu, cu_stage_, cu_host.data(), cu_host.size() * sizeof(std::int32_t));
+    shape->rope = DeviceBuffer(total * kHead * kBf16);
+  }
+  DeviceBuffer& cu = shape->cu;
+  DeviceBuffer& rope = shape->rope;
   stage_time(timestep);
 
   // Every host upload is done: from here on the host only queues work (time_ops measures the device from here).
   mark(-1);
   time_modulation();
-  for (std::size_t r = 0; r < rows.size(); ++r) {
-    hip_block::rope_table(at(rope, off[r] * kHead * kBf16), static_cast<int>(height), static_cast<int>(width),
-                          static_cast<int>(rows[r].length), st);
+  if (fresh) {
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      hip_block::rope_table(at(rope, off[r] * kHead * kBf16), static_cast<int>(height), static_cast<int>(width),
+                            static_cast<int>(rows[r].length), st);
+    }
   }
   hip_block::gemm_bias(at(x, 0), kDim, tokens.as<bf16>(), kDiTLatentChannels, g_.video_w, kDiTLatentChannels, g_.video_b,
                        static_cast<int>(hw), kDim, kDiTLatentChannels, st);

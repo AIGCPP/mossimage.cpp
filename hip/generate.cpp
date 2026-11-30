@@ -9,9 +9,12 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stdexcept>
+#include <utility>
 #ifdef _WIN32
 #define NOMINMAX
 #include <windows.h>
@@ -76,7 +79,298 @@ int band_tile_px() {
 
 }  // namespace
 
-GenerateResult generate(Device& device, const GenerateRequest& r) {
+bool LoadConfig::operator==(const LoadConfig& o) const {
+  if (model_dir != o.model_dir || dit_file != o.dit_file || te_file != o.te_file || vae_file != o.vae_file ||
+      time_embedding_file != o.time_embedding_file || vram_budget != o.vram_budget || memory_mode != o.memory_mode ||
+      int8_dit != o.int8_dit || loras.size() != o.loras.size())
+    return false;
+  for (std::size_t i = 0; i < loras.size(); ++i) {
+    if (loras[i].file != o.loras[i].file || loras[i].strength != o.loras[i].strength) return false;
+  }
+  return true;
+}
+
+struct Engine::State {
+  Device& device;
+  LoadConfig config;
+  LoadHint hint;
+  bool loaded = false;
+  std::optional<Lora> lora;
+  std::optional<VaeDecoder> vae;
+  std::optional<TextEncoder> te;
+  TextEncoderOptions te_options;
+  bool release_te_after_run = true;
+  std::optional<TimeEmbedding> time_embedding;
+  std::optional<Dit> dit;
+  // Load timings are charged to the first run that uses the weights, so the report keeps its historical shape.
+  double te_load_s = 0, dit_load_s = 0;
+  // The shape the resident weights were planned for. A later run outside it reloads, so an explicit VRAM budget and
+  // streamed-block decisions stay honest instead of relying on lazy scratch growth alone.
+  std::uint64_t planned_hw = 0;
+  std::size_t planned_tokens = 0;
+  // A run that returned early (cancel/exception) may still have work in flight on the DiT's streams.
+  bool run_pending_drain = false;
+  explicit State(Device& d) : device(d) {}
+};
+
+Engine::Engine(Device& device) : state_(std::make_unique<State>(device)) {
+  // MI_HIP_KEEP_TE_RESIDENT keeps the encoder across runs for very short generations where its ~5 s rebuild costs
+  // more than the few seconds the sampling loop saves. MI_HIP_FREE_TE_AFTER_ENCODE is the old opt-in alias.
+  if (std::getenv("MI_HIP_KEEP_TE_RESIDENT") != nullptr) state_->release_te_after_run = false;
+  else if (std::getenv("MI_HIP_FREE_TE_AFTER_ENCODE") != nullptr) state_->release_te_after_run = true;
+}
+Engine::~Engine() = default;
+bool Engine::loaded() const noexcept { return state_->loaded; }
+const LoadConfig& Engine::config() const noexcept { return state_->config; }
+Device& Engine::device() noexcept { return state_->device; }
+void Engine::set_release_te_after_run(bool on) noexcept { state_->release_te_after_run = on; }
+
+// One component's file: a single-file override, or the named component under the bundle directory.
+std::filesystem::path component_path(const LoadConfig& cfg, const std::filesystem::path& file, const char* sub) {
+  return file.empty() ? cfg.model_dir / sub : file;
+}
+
+LoadConfig config_from_request(const GenerateRequest& r) {
+  LoadConfig c;
+  c.model_dir = r.model_dir;
+  c.dit_file = r.dit_file;
+  c.te_file = r.te_file;
+  c.vae_file = r.vae_file;
+  c.time_embedding_file = r.time_embedding_file;
+  c.loras = r.loras;
+  c.vram_budget = r.vram_budget;
+  c.memory_mode = r.memory_mode;
+  c.int8_dit = r.int8_dit;
+  return c;
+}
+
+LoadHint hint_from_request(const GenerateRequest& r) {
+  LoadHint h;
+  h.width = r.width;
+  h.height = r.height;
+  h.cond_tokens = r.cond_ids.size();
+  h.uncond_tokens = r.uncond_ids.size();
+  h.cfg = r.cfg != 1.0f;
+  h.step_cache_threshold = r.step_cache_threshold;
+  return h;
+}
+
+// The DiT's activation footprint for a given shape. Kept outside run() so load() can size the resident budget with
+// the same arithmetic. FBCache charges five bf16 snapshots per row when it is enabled.
+std::uint64_t activation_bytes_for(std::uint32_t width, std::uint32_t height,
+                                   const std::vector<std::uint64_t>& lengths, bool int8, bool lora, int lora_rank,
+                                   float step_cache_threshold) {
+  constexpr std::uint64_t kBf16 = 2;
+  const std::uint64_t hw = std::uint64_t{height / 16} * (width / 16);
+  std::uint64_t tokens = 0, text_rows = 0, longest = 0;
+  for (const std::uint64_t length : lengths) {
+    tokens += hw + length;
+    text_rows += length;
+    longest = std::max(longest, length);
+  }
+  const std::uint64_t fb = step_cache_threshold > 0
+                               ? 5 * hw * std::uint64_t{kDiTDim} * kBf16 * lengths.size() + 2 * sizeof(float)
+                               : 0;
+  return Dit::activation_bytes(tokens, lengths.size(), hw, int8, lora, lora_rank) + fb +
+         longest * (kDiTTextDim + 2 * std::uint64_t{kDiTFfnDim}) * kBf16 + text_rows * kDiTDim * kBf16;
+}
+
+// The DiT's weight budget from the memory free at load time. Mirrors generate()'s original planner exactly, including
+// the reserve, the rounding allowance, the explicit VRAM cap and the pinned-host check. `free` is the device memory
+// left after the LoRA, the VAE and the text encoder have been constructed.
+struct DitPlan {
+  std::uint64_t activations, weights;
+};
+DitPlan plan_dit(Device& device, const LoadConfig& cfg, const LoadHint& hint, std::uint64_t lora_bytes,
+                 int lora_rank, std::uint64_t vae_bytes, std::uint64_t free) {
+  constexpr std::uint64_t kBf16 = 2, kMiB = std::uint64_t{1} << 20, kReserve = 512 * kMiB;
+  constexpr std::uint64_t kWeightRounding = (kDiTLayers + 5) * 2 * kMiB, kAllocatorSlack = 16ull << 30;
+  constexpr std::uint64_t kHostSpare = std::uint64_t{1} << 30;
+  const std::uint64_t budget_limit =
+      cfg.vram_budget != 0 ? (cfg.vram_budget > lora_bytes ? cfg.vram_budget - lora_bytes : 0) : 0;
+  const std::uint64_t lh = hint.height / 16, lw = hint.width / 16;
+  const std::uint64_t hw = lh * lw;
+  std::vector<std::uint64_t> lengths{hint.cond_tokens};
+  if (hint.cfg) lengths.push_back(hint.uncond_tokens);
+  const std::uint64_t activations = activation_bytes_for(hint.width, hint.height, lengths, cfg.int8_dit,
+                                                         lora_rank > 0, lora_rank, hint.step_cache_threshold);
+  const std::uint64_t need = activations + kReserve;
+  char msg[512];
+  if (need > free && cfg.vram_budget == 0) free = need + kAllocatorSlack;
+  if (need > free) {
+    std::snprintf(msg, sizeof msg,
+                  "the DiT at %ux%u needs %.2f GiB of device memory beside its weights (activations %.2f GiB, reserve "
+                  "%.2f GiB); %s has %.2f GiB free",
+                  hint.width, hint.height, gib(need), gib(activations), gib(kReserve), device.info().name.c_str(), gib(free));
+    throw std::runtime_error(msg);
+  }
+  std::uint64_t room = free - need;
+  if (budget_limit != 0) {
+    if (budget_limit <= vae_bytes + need) {
+      std::snprintf(msg, sizeof msg,
+                    "a VRAM budget of %.2f GiB leaves nothing for the DiT's weights: the VAE's weights take %.2f GiB "
+                    "and the DiT at %ux%u needs %.2f GiB beside them",
+                    gib(cfg.vram_budget), gib(vae_bytes), hint.width, hint.height, gib(need));
+      throw std::runtime_error(msg);
+    }
+    room = std::min(room, budget_limit - vae_bytes - need);
+  }
+  std::uint64_t weights = room > kWeightRounding ? room - kWeightRounding : 0;
+  if (weights < Dit::minimum_weight_bytes()) {
+    std::snprintf(msg, sizeof msg,
+                  "the memory left for the DiT's weights (%.2f GiB) is below the %.2f GiB they need at %ux%u",
+                  gib(weights), gib(Dit::minimum_weight_bytes()), hint.width, hint.height);
+    throw std::runtime_error(msg);
+  }
+  if (cfg.memory_mode == MemoryMode::kMinMemory) weights = Dit::minimum_weight_bytes();
+  const int resident = Dit::resident_blocks_for(weights);
+  // Decide the real dtype from the file, not the requested tier; cache the probe per (path, device).
+  const bool actual_int8 = [&] {
+    static std::mutex mutex;
+    static std::map<std::pair<std::filesystem::path, int>, bool> cache;
+    const std::pair<std::filesystem::path, int> key{component_path(cfg, cfg.dit_file, "transformer"),
+                                                    device.info().index};
+    std::lock_guard<std::mutex> lock(mutex);
+    if (const auto it = cache.find(key); it != cache.end()) return it->second;
+    try {
+      const st::Index probe(key.first);
+      const std::string qkv = "layers.0.proj.qkv.weight";
+      const bool value = probe.has(qkv) ? probe.at(qkv).dtype == "I8" : probe.at("layers.0.proj.q.weight").dtype == "I8";
+      return cache.emplace(key, value).first->second;
+    } catch (...) {
+      return cfg.int8_dit;
+    }
+  }();
+  const std::uint64_t pinned =
+      actual_int8 ? kFileRingBytes + Dit::block_bytes()
+                  : std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();
+  (void)hw;
+  if (const std::uint64_t available = host_available_bytes(); pinned + kHostSpare > available) {
+    std::snprintf(msg, sizeof msg,
+                  "the DiT keeps %d of %d blocks on the device; loading it pins %.2f GiB of host memory and leaves 1 "
+                  "GiB, this machine has %.2f GiB available",
+                  resident, kDiTLayers, gib(pinned), gib(available));
+    throw std::runtime_error(msg);
+  }
+  return DitPlan{activations, weights};
+}
+
+LoadInfo Engine::load(const LoadConfig& cfg, const LoadHint& hint) {
+  State& s = *state_;
+  LoadInfo info;
+  if (s.loaded && s.config == cfg) {
+    info.reused = true;
+    const std::uint64_t vae = s.vae ? s.vae->weight_bytes() : 0;
+    const std::uint64_t lora = s.lora ? static_cast<std::uint64_t>(s.lora->device_bytes()) : 0;
+    info.device_bytes = (s.dit ? s.dit->weight_bytes() : 0) + vae + lora;
+    info.host_bytes = s.dit ? s.dit->host_weight_bytes() : 0;
+    info.resident_blocks = s.dit ? s.dit->resident_blocks() : 0;
+    info.note = "weights already resident";
+    return info;
+  }
+  const double t_start = now_s();
+  // The old DiT destructor syncs streams created on the worker's device, so make it current before tearing it down.
+  s.device.make_current();
+  // Clear every slot up front. A failed load then leaves no partial state that a retry could mistake for loaded
+  // weights (a stale LoRA or step embedder would otherwise change pixels).
+  s.dit.reset();
+  s.te.reset();
+  s.vae.reset();
+  s.lora.reset();
+  s.time_embedding.reset();
+  s.loaded = false;
+  s.te_load_s = s.dit_load_s = 0;
+  s.run_pending_drain = false;
+  s.planned_hw = std::uint64_t{hint.height / 16} * (hint.width / 16);
+  s.planned_tokens = std::max(hint.cond_tokens, hint.uncond_tokens);
+  s.config = cfg;
+  s.hint = hint;
+
+  // The same construction order as the one-shot pipeline: LoRA, VAE, text encoder, step embedder, DiT.
+  if (!cfg.loras.empty()) {
+    std::vector<Lora::Spec> specs;
+    specs.reserve(cfg.loras.size());
+    for (const GenerateRequest::LoraSpec& l : cfg.loras) specs.push_back({l.file, l.strength});
+    s.lora.emplace(specs, kDiTLayers);
+  }
+  const std::uint64_t lora_bytes = s.lora ? static_cast<std::uint64_t>(s.lora->device_bytes()) : 0;
+  if (cfg.vram_budget != 0 && lora_bytes >= cfg.vram_budget)
+    fail("the LoRA's device weights (" + std::to_string(lora_bytes) + " bytes) leave nothing under the VRAM budget");
+
+  s.vae.emplace(s.device, component_path(cfg, cfg.vae_file, "vae/diffusion_pytorch_model.safetensors"));
+  s.vae->set_profile(std::getenv("MI_HIP_VAE_PROFILE") != nullptr);
+  // With no explicit VRAM budget the DiT planner already assumes hipMalloc can use system shared memory when
+  // hipMemGetInfo reports little free. The decode must apply the same rule: the resident DiT still holds its weights
+  // while the VAE runs, so the reported free bytes can be 0 even though the allocations succeed.
+  s.vae->set_ignore_free_memory(cfg.vram_budget == 0);
+  const std::uint64_t vae_bytes = s.vae->weight_bytes();
+
+  {
+    double t0 = now_s();
+    const char* ed = std::getenv("MI_HIP_TE_EXACT_DEQUANT");
+    s.te_options.exact_dequant = ed != nullptr && std::strcmp(ed, "0") != 0;
+    const char* pg = std::getenv("MI_HIP_TE_PACKED_GEMM");
+    s.te_options.tiled_gemm = pg == nullptr || std::strcmp(pg, "0") == 0;
+    const char* dd = std::getenv("MI_HIP_TE_DEVICE_DEQUANT");
+    s.te_options.device_dequant = dd == nullptr || std::strcmp(dd, "0") != 0;
+    s.te.emplace(s.device, component_path(cfg, cfg.te_file, "text_encoder"), s.te_options);
+    s.te_load_s = now_s() - t0;
+    info.te_seconds = s.te_load_s;
+  }
+
+  if (!cfg.time_embedding_file.empty()) s.time_embedding.emplace(load_time_embedding(cfg.time_embedding_file));
+
+  double t0 = now_s();
+  const DitPlan p = plan_dit(s.device, cfg, hint, lora_bytes, s.lora ? s.lora->max_rank() : 0, vae_bytes,
+                             s.device.free_memory());
+  DitOptions options;
+  options.device_budget = p.weights;
+  options.lora = s.lora ? &*s.lora : nullptr;
+  options.step_cache_threshold = hint.step_cache_threshold;
+  options.time_embedding = s.time_embedding ? &*s.time_embedding : nullptr;
+  s.dit.emplace(s.device, component_path(cfg, cfg.dit_file, "transformer"), options);
+  s.dit_load_s = now_s() - t0;
+  info.dit_seconds = s.dit_load_s;
+  info.resident_blocks = s.dit->resident_blocks();
+  info.device_bytes = s.dit->weight_bytes() + vae_bytes + lora_bytes;
+  info.host_bytes = s.dit->host_weight_bytes();
+  info.seconds = now_s() - t_start;
+  s.loaded = true;
+  return info;
+}
+
+ReleaseInfo Engine::release(bool keep_host_copy) {
+  State& s = *state_;
+  ReleaseInfo info;
+  const double t_start = now_s();
+  s.device.make_current();
+  // A failed load can leave partial weights engaged even though loaded is false; release still frees them so the
+  // response's vram_released_bytes is honest.
+  const bool had = s.loaded || s.dit || s.te || s.vae || s.lora || s.time_embedding;
+  const std::uint64_t before = s.device.free_memory();
+  // The DiT destructor drains both of its streams before freeing the pinned ring that its copies read.
+  s.dit.reset();
+  s.te.reset();
+  s.vae.reset();
+  s.lora.reset();
+  s.time_embedding.reset();
+  s.device.synchronize();
+  const std::uint64_t after = s.device.free_memory();
+  info.had_weights = had;
+  info.vram_released_bytes = after > before ? after - before : 0;
+  info.seconds = now_s() - t_start;
+  s.loaded = false;
+  // HIP has no in-memory DiT copy path: the files are read straight into the upload staging. The page cache still
+  // holds them, so a later load is warm, but no explicit host copy is kept and nothing is reported as one.
+  (void)keep_host_copy;
+  info.note = "HIP keeps no DiT host copy; the weight files remain in the OS page cache";
+  return info;
+}
+
+GenerateResult Engine::run(const GenerateRequest& r) {
+  State& state = *state_;
+  Device& device = state.device;
+  device.make_current();
   const double t_start = now_s();
   const std::uint64_t total_mem = device.info().total_memory;
   GenerateResult out;
@@ -96,6 +390,31 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     if (r.progress) r.progress(stage, done, total);
   };
 
+  // Load on demand: a server can preload, but a one-shot caller or a run after release still works unchanged. load()
+  // is a no-op when the config is unchanged and the weights are already resident. Only a load performed by this run
+  // is charged to its report; a preload's time belongs to the preload's report.
+  double own_te_load_s = 0, own_dit_load_s = 0;
+  const LoadConfig load_cfg = config_from_request(r);
+  LoadHint hint = hint_from_request(r);
+  const std::uint64_t run_hw = std::uint64_t{r.height / 16} * (r.width / 16);
+  const std::size_t tokens = std::max(r.cond_ids.size(), r.uncond_ids.size());
+  // A shape or prompt larger than the one the resident budget was planned for can leave too little room for its
+  // activations. Reload with the larger plan rather than relying on lazy scratch growth under a hard VRAM budget.
+  const bool out_of_shape = state.loaded && (run_hw > state.planned_hw || tokens > state.planned_tokens);
+  if (!state.loaded || state.config != load_cfg || out_of_shape) {
+    if (out_of_shape) {
+      hint.cond_tokens = std::max(hint.cond_tokens, state.planned_tokens);
+      hint.uncond_tokens = std::max(hint.uncond_tokens, state.planned_tokens);
+      // load()'s identity check covers the weights, not the plan. Clear the loaded flag so the new shape's budget is
+      // actually recomputed instead of being reported as a no-op reuse.
+      state.loaded = false;
+    }
+    load(load_cfg, hint);
+    own_te_load_s = state.te_load_s;
+    own_dit_load_s = state.dit_load_s;
+  }
+  state.run_pending_drain = true;
+
   out.width = r.width;
   out.height = r.height;
   // A component may be a single safetensors file (--dit/--te/--vae) instead of the bundle's directory.
@@ -103,29 +422,17 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     return file.empty() ? r.model_dir / sub : file;
   };
 
-  // The adapter holds device weights for the whole run. Allocate it before any memory budget is computed so that
-  // the budget and the later activation check both account for it.
-  std::optional<Lora> lora;
-  if (!r.loras.empty()) {
-    device.make_current();
-    std::vector<Lora::Spec> specs;
-    specs.reserve(r.loras.size());
-    for (const GenerateRequest::LoraSpec& s : r.loras) specs.push_back({s.file, s.strength});
-    lora.emplace(specs, kDiTLayers);
-  }
-  const std::uint64_t lora_bytes = lora != std::nullopt ? static_cast<std::uint64_t>(lora->device_bytes()) : 0;
-  if (r.vram_budget != 0 && lora_bytes >= r.vram_budget)
-    fail("the LoRA's device weights (" + std::to_string(lora_bytes) + " bytes) leave nothing under the VRAM budget");
+  // The weights are owned by the resident state, not by this run.
+  std::optional<Lora>& lora = state.lora;
+  std::optional<VaeDecoder>& vae = state.vae;
+  const std::uint64_t lora_bytes = lora ? static_cast<std::uint64_t>(lora->device_bytes()) : 0;
   const std::uint64_t budget_limit =
-      r.vram_budget != 0 ? r.vram_budget - lora_bytes : 0;  // the budget that remains for VAE + DiT
+      r.vram_budget != 0 ? (r.vram_budget > lora_bytes ? r.vram_budget - lora_bytes : 0) : 0;
 
-  // The VAE first (about 0.1 GiB of weights, kept through the run). A full decode that fails is retried in tiles
-  // after the text encoder and DiT have been freed.
-  std::optional<VaeDecoder> vae;
+  // A full decode that fails is retried in tiles. With a resident DiT the decode no longer runs after its destruction,
+  // so the exact band decoder is the fallback when the full frame does not fit the memory left at decode time.
   bool force_tiled = r.memory_mode == MemoryMode::kMinMemory;
-  if (r.decode) {
-    vae.emplace(device, component(r.vae_file, "vae/diffusion_pytorch_model.safetensors"));
-    vae->set_profile(std::getenv("MI_HIP_VAE_PROFILE") != nullptr);
+  if (r.decode && vae) {
     // An explicit budget is a hard limit on the decode as well. If the full decode does not fit, use the exact band
     // decoder; refuse before the text encoder and the sampling steps only when even that does not fit.
     if (budget_limit != 0 && vae->weight_bytes() + vae->workspace_bytes(lh, lw) > budget_limit) {
@@ -160,25 +467,10 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     }
   }
 
-  // The DiT's plan for the prompts' lengths: what it holds beside its weights, the steps' activations, the refiner's
-  // scratch kept by the Dit (its input and SiTU-GLU buffers, at the longest prompt) and the refined text rows, plus a
-  // reserve for the code objects and the runtime; and the device memory of its weights, what the device has free beside
-  // that (the automatic budget) or what the VRAM budget leaves beside the VAE's weights and that, the smaller of the two,
-  // less the allocations' rounding. INT8 blocks past it stream from the file through a pinned ring; bf16 ones from pinned
-  // host copies. A budget below
-  // Dit::minimum_weight_bytes() is refused, never raised: the weights then keep within it. Checked from the token counts
-  // before the text encoder runs, so a run that cannot be held is refused without it, and again from the encoder's
-  // output lengths with the memory free when the DiT loads.
-  constexpr std::uint64_t kBf16 = 2, kMiB = std::uint64_t{1} << 20, kReserve = 512 * kMiB;
-  // hipMalloc rounds an allocation up to 2 MiB at worst: the weights' (the globals, the two refiner blocks, each block
-  // on the device, the two slots) and the activations' (about 20 buffers).
-  constexpr std::uint64_t kWeightRounding = (kDiTLayers + 5) * 2 * kMiB, kActivationMargin = 64 * kMiB;
-  // On APUs and dGPUs with a large BAR, hipMalloc can back allocations from system shared memory after hipMemGetInfo
-  // has reported little or no free memory. With the automatic budget we therefore let the allocator decide instead of
-  // refusing on that report; an explicit --vram-budget remains a hard limit.
-  constexpr std::uint64_t kAllocatorSlack = 16ull << 30;
   const std::uint64_t hw = std::uint64_t{lh} * lw;
-  // img2img loads the encoder alongside the decoder; both stay until the latents are ready, before the DiT loads.
+  constexpr std::uint64_t kActivationMargin = 64 * (std::uint64_t{1} << 20);
+  // img2img's encoder is needed only when an init image is actually used; it is constructed per run and released
+  // before the sampling loop. The decoder and the text encoder are owned by the resident state.
   std::optional<VaeEncoder> encoder;
   if (!r.init_image.empty() && (r.denoise_strength < 1.0f || !r.latent_mask.empty())) {
     const std::size_t need = static_cast<std::size_t>(r.width) * r.height * 3;
@@ -193,112 +485,18 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
   } else {
     std::snprintf(budget, sizeof budget, "the automatic budget");
   }
-  // Kept separate from plan() so the check after the DiT is loaded can re-evaluate it with the actual INT8 layout:
-  // --tier is only a request, the loaded tensors decide which scratch Dit::forward() allocates.
+  // The weights' budget was planned at load time. Re-evaluate the activations here with the DiT's real INT8 layout:
+  // --tier is only a request, and --dit can override it.
   const auto activation_bytes = [&](const std::vector<std::uint64_t>& lengths, bool int8) {
-    std::uint64_t tokens = 0, text_rows = 0, longest = 0;
-    for (const std::uint64_t length : lengths) {
-      tokens += hw + length;
-      text_rows += length;
-      longest = std::max(longest, length);
-    }
-    // The opt-in First-Block Cache keeps five bf16 video-token snapshots per row (x0, x1, r0, prev r0, tail residual),
-    // plus a two-float reduction; charge them so an FBCache run cannot be planned out of memory.
-    const std::uint64_t fb = r.step_cache_threshold > 0
-                                 ? 5 * hw * std::uint64_t{kDiTDim} * kBf16 * lengths.size() + 2 * sizeof(float)
-                                 : 0;
-    return Dit::activation_bytes(tokens, lengths.size(), hw, int8, lora.has_value(),
-                                 lora.has_value() ? lora->max_rank() : 0) +
-           fb +
-           longest * (kDiTTextDim + 2 * std::uint64_t{kDiTFfnDim}) * kBf16 + text_rows * kDiTDim * kBf16;
+    return activation_bytes_for(r.width, r.height, lengths, int8, lora.has_value(),
+                                lora.has_value() ? lora->max_rank() : 0, r.step_cache_threshold);
   };
-  struct DitPlan {
-    std::uint64_t activations, weights;
-  };
-  const auto plan = [&](const std::vector<std::uint64_t>& lengths, std::uint64_t free) {
-    const std::uint64_t activations = activation_bytes(lengths, r.int8_dit);
-    const std::uint64_t need = activations + kReserve;
-    char msg[512];
-    if (need > free && r.vram_budget == 0) free = need + kAllocatorSlack;
-    if (need > free) {
-      std::snprintf(msg, sizeof msg,
-                    "the DiT at %ux%u needs %.2f GiB of device memory beside its weights (activations %.2f GiB, reserve "
-                    "%.2f GiB); %s has %.2f GiB free",
-                    r.width, r.height, gib(need), gib(activations), gib(kReserve), device.info().name.c_str(), gib(free));
-      throw std::runtime_error(msg);
-    }
-    std::uint64_t room = free - need;
-    if (budget_limit != 0) {
-      if (budget_limit <= vae_bytes + need) {
-        std::snprintf(msg, sizeof msg,
-                      "%s leaves nothing for the DiT's weights: the VAE's weights take %.2f GiB and the DiT at %ux%u needs "
-                      "%.2f GiB beside its weights (activations %.2f GiB, reserve %.2f GiB)",
-                      budget, gib(vae_bytes), r.width, r.height, gib(need), gib(activations), gib(kReserve));
-        throw std::runtime_error(msg);
-      }
-      room = std::min(room, budget_limit - vae_bytes - need);
-    }
-    std::uint64_t weights = room > kWeightRounding ? room - kWeightRounding : 0;
-    if (weights < Dit::minimum_weight_bytes()) {
-      std::snprintf(msg, sizeof msg,
-                    "%s leaves %.2f GiB of device memory for the DiT's weights beside the %.2f GiB it needs at %ux%u (%s "
-                    "has %.2f GiB free); the weights take at least %.2f GiB, their embedders, modulations and text "
-                    "refiner and two slots for the streamed blocks",
-                    budget, gib(weights), gib(need), r.width, r.height, device.info().name.c_str(), gib(free),
-                    gib(Dit::minimum_weight_bytes()));
-      throw std::runtime_error(msg);
-    }
-    // min_memory deliberately gives the DiT only its globals and two block slots: every block streams from the file.
-    if (r.memory_mode == MemoryMode::kMinMemory) weights = Dit::minimum_weight_bytes();
-    // The DiT's pinned host memory must be there to pin, with 1 GiB to spare for the rest of the process: the streamed
-    // blocks, and the block-sized staging buffer the resident ones are uploaded through.
-    const int resident = Dit::resident_blocks_for(weights);
-    // The file decides the actual dtype: --tier is only a request, and --dit can override it. INT8 blocks stream from
-    // the file through a pinned ring plus one reused staging block; bf16 blocks keep a full pinned copy each.
-    const bool actual_int8 = [&] {
-      try {
-        const st::Index probe(component(r.dit_file, "transformer"));
-        const std::string qkv = "layers.0.proj.qkv.weight";
-        return probe.has(qkv) ? probe.at(qkv).dtype == "I8" : probe.at("layers.0.proj.q.weight").dtype == "I8";
-      } catch (...) {
-        return r.int8_dit;  // the real loader will report a malformed file
-      }
-    }();
-    const std::uint64_t pinned =
-        actual_int8 ? kFileRingBytes + Dit::block_bytes()
-                    : std::uint64_t(kDiTLayers - resident + (resident > 0 ? 1 : 0)) * Dit::block_bytes();
-    constexpr std::uint64_t kHostSpare = std::uint64_t{1} << 30;
-    if (const std::uint64_t available = host_available_bytes(); pinned + kHostSpare > available) {
-      std::snprintf(msg, sizeof msg,
-                    "%s keeps %d of the DiT's %d blocks on the device; loading it pins %.2f GiB of host memory (%s) and "
-                    "leaves 1 GiB, this machine has %.2f GiB available",
-                    budget, resident, kDiTLayers, gib(pinned),
-                    actual_int8 ? "a pinned file ring and a staging block" : "the other blocks and a staging block",
-                    gib(available));
-      throw std::runtime_error(msg);
-    }
-    return DitPlan{activations, weights};
-  };
-  {
-    std::vector<std::uint64_t> lengths{r.cond_ids.size()};
-    if (cfg) lengths.push_back(r.uncond_ids.size());
-    plan(lengths, device.free_memory());
-  }
 
-  // Text encoder: streamed layer by layer, freed before the DiT loads. The reset is explicit rather than relying on
-  // the scope's destructor so the release happens right here, before the DiT's budget is measured; the synchronize
-  // makes hipMemGetInfo see the reclaimed memory on drivers that defer the free until the queue drains.
+  // Text encoder: the weights stay resident; only the encode's own streams and staging are per run.
   std::vector<std::vector<std::uint16_t>> embeds;
   {
     double t0 = now_s();
     report("text encoder load", 0, 1);
-    TextEncoderOptions te_options;
-    const char* ed = std::getenv("MI_HIP_TE_EXACT_DEQUANT");
-    te_options.exact_dequant = ed != nullptr && std::strcmp(ed, "0") != 0;
-    const char* pg = std::getenv("MI_HIP_TE_PACKED_GEMM");
-    te_options.tiled_gemm = pg == nullptr || std::strcmp(pg, "0") == 0;
-    const char* dd = std::getenv("MI_HIP_TE_DEVICE_DEQUANT");
-    te_options.device_dequant = dd == nullptr || std::strcmp(dd, "0") != 0;
     std::vector<std::vector<std::int32_t>> sequences{r.cond_ids};
     if (cfg) sequences.push_back(r.uncond_ids);
     embeds.resize(sequences.size());
@@ -313,26 +511,35 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
         missing.push_back(i);
     }
     out.te_skipped = missing.empty();
+    if (!missing.empty() && !state.te) {
+      // A previous run freed the encoder (one-shot path, or MI_HIP_FREE_TE_AFTER_ENCODE). Rebuild it with the same
+      // options so an Engine reused for another generation stays correct.
+      const double t0 = now_s();
+      state.te.emplace(device, component_path(state.config, state.config.te_file, "text_encoder"), state.te_options);
+      own_te_load_s = now_s() - t0;
+    }
     if (!missing.empty()) {
-      std::optional<TextEncoder> encoder;
-      encoder.emplace(device, component(r.te_file, "text_encoder"), te_options);
-      const double load_s = now_s() - t0;
       report("text encoder load", 1, 1);
       t0 = now_s();
       report("text encoder", 0, 1);
       std::vector<std::vector<std::int32_t>> pending;
       pending.reserve(missing.size());
       for (std::size_t i : missing) pending.push_back(sequences[i]);
-      auto encoded = encoder->encode(pending);
+      auto encoded = state.te->encode(pending);
       for (std::size_t k = 0; k < missing.size(); ++k) {
         embeds[missing[k]] = std::move(encoded[k]);
         if (r.embedding_store) r.embedding_store(sequences[missing[k]], embeds[missing[k]]);
       }
       out.text_encoder_s = now_s() - t0;
-      out.text_encoder_load_s = load_s;
+      out.text_encoder_load_s = own_te_load_s;  // 0 when the weights were already resident
       report("text encoder", 1, 1);
-      encoder.reset();
-      device.synchronize();
+      if (state.release_te_after_run) {
+        // Drop the TE's large pinned host image and device staging before the sampling loop. On APUs that back device
+        // allocations from shared RAM, holding it makes every step measurably slower (~9% at 1536x1024 here). A 50-step
+        // run saves far more than the ~5 s a later prompt spends rebuilding the encoder.
+        state.te.reset();
+        device.synchronize();
+      }
     } else {
       // Every sequence came from the cache: the encoder's weights were never loaded, so both stages take no time.
       // Keep the same pair of progress notifications as a real encode (0 then 1 for each stage).
@@ -359,28 +566,25 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     report("encode", 1, 1);
   }
 
-  // The replacement step embedder is loaded once and kept alive through the DiT's steps.
-  std::optional<TimeEmbedding> time_embedding;
-  if (!r.time_embedding_file.empty()) time_embedding.emplace(load_time_embedding(r.time_embedding_file));
+  // The replacement step embedder and the DiT are owned by the resident state.
+  std::optional<TimeEmbedding>& time_embedding = state.time_embedding;
+  (void)time_embedding;  // the DiT already holds the pointer; kept here for the report below
 
   // DiT: resident, the text refiner once per prompt, then the steps.
   {
-    double t0 = now_s();
     std::vector<std::uint64_t> lengths;
     for (const auto& e : embeds) lengths.push_back(e.size() / kDiTTextDim);
-    const DitPlan p = plan(lengths, device.free_memory());
-    DitOptions options;
-    options.device_budget = p.weights;  // >= Dit::minimum_weight_bytes(), so never 0 (every block resident)
-    options.lora = lora.has_value() ? &*lora : nullptr;
-    options.step_cache_threshold = r.step_cache_threshold;
-    options.time_embedding = time_embedding.has_value() ? &*time_embedding : nullptr;
-    Dit dit(device, component(r.dit_file, "transformer"), options);
+    // A new generation must not inherit the previous run's First-Block Cache snapshots or streaming event state.
+    state.dit->set_step_cache_threshold(r.step_cache_threshold);
+    state.dit->begin_run(state.run_pending_drain);
+    Dit& dit = *state.dit;
+    out.dit_load_s = own_dit_load_s;  // 0 when the weights were already resident
     out.dit_resident_blocks = dit.resident_blocks();
     // What is left must hold the activations; the reserve absorbs the runtime's own allocations and the rounding.
     out.dit_free_bytes = device.free_memory();
     // Re-evaluate with the loaded model's real activation mode: --tier high/reference is only a request, a
     // single-file --dit override can load INT8 tensors even when the tier says reference.
-    const std::uint64_t activations = std::max(p.activations, activation_bytes(lengths, dit.uses_int8()));
+    const std::uint64_t activations = activation_bytes(lengths, dit.uses_int8());
     if (out.dit_free_bytes < activations + kActivationMargin) {
       char msg[512];
       std::snprintf(msg, sizeof msg,
@@ -401,7 +605,6 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       rows.push_back({&texts.back(), length, i == 0 ? SkipSet{} : r.uncond_skip});
     }
     const std::vector<Dit::Row> cond_rows = {rows[0]};  // CFG truncation drops the uncond row in later steps
-    out.dit_load_s = now_s() - t0;
     sample_peak();
     if (r.cancelled && r.cancelled()) {
       out.cancelled = true;
@@ -409,7 +612,7 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       return out;
     }
 
-    t0 = now_s();
+    double t0 = now_s();
     // img2img drops the first `skip` steps and mixes the encoded image into the noise at the pass' first sigma,
     // exactly as the CUDA engine's strength_pass and flow_noise_scaling do.
     std::vector<float> sigmas = r.sigmas, timesteps = r.timesteps;
@@ -632,12 +835,17 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     out.latents = std::move(latents);
   }
   device.synchronize();
+  state.run_pending_drain = false;  // every DiT stream is drained; the next run needs no begin_run() sync
 
   // VAE decode, after handing the final latents to the caller (a failed decode keeps them).
   if (r.on_latents && !out.cancelled) r.on_latents(out.latents);
   if (r.decode && !out.cancelled) {
     const double t0 = now_s();
     report("vae", 0, 1);
+    // Do not pre-empt the full decode from hipMemGetInfo here: on APUs with a large BAR that call can report 0 free
+    // while hipMalloc still backs allocations from shared system memory. The decode's own require_fits / exception
+    // fallback below is the reliable decision point.
+    bool low_mem_tiled = false;
     VaeDecodeStats vst;
     // --vae-tiled requests tiling up front; a full decode that throws is retried the same way. This is an error
     // fallback, not a memory prediction. The exact band decoder is byte-identical to the full decode.
@@ -651,7 +859,14 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
         if (explicit_tile) return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px());
         if (r.memory_mode == MemoryMode::kMinMemory)
           return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, 8);
-        return VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, workspace_budget);
+        try {
+          return VaeDecoder::plan_tiled(vae->base_channels(), lh, lw, workspace_budget);
+        } catch (const std::exception&) {
+          // On APUs hipMemGetInfo can report 0 free even though hipMalloc still succeeds from shared RAM. A budget of
+          // 0 has no band-tiled schedule; fall back to the minimum-memory tiled schedule and let the allocation that
+          // actually fails, if any, report the real limit.
+          return VaeDecoder::plan_tiled_min_memory(vae->base_channels(), lh, lw, band_tile_px());
+        }
       }();
       if (r.verbose) std::fprintf(stderr, "moss-infer-hip: exact band-tiled VAE: %s\n", plan.describe().c_str());
       return vae->decode_tiled_exact(out.latents.data(), lh, lw, out.rgb, plan);
@@ -660,8 +875,11 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
       if (r.verbose)
         std::fprintf(stderr, "moss-infer-hip: VAE decode: exact band tiling (%s)\n",
                      r.vae_tiled ? "--vae-tiled"
-                                 : r.memory_mode == MemoryMode::kMinMemory ? "--mode min_memory" : "explicit VRAM budget");
+                                 : low_mem_tiled ? "low free device memory"
+                                  : r.memory_mode == MemoryMode::kMinMemory ? "--mode min_memory"
+                                                                            : "explicit VRAM budget");
       out.vae_decode_path = r.vae_tiled ? GenerateResult::VaeDecodePath::kTiledRequested
+                            : low_mem_tiled ? GenerateResult::VaeDecodePath::kTiledLowMem
                             : r.memory_mode == MemoryMode::kMinMemory ? GenerateResult::VaeDecodePath::kTiledMinMemory
                                                                       : GenerateResult::VaeDecodePath::kTiledBudget;
       vst = tiled();
@@ -687,6 +905,17 @@ GenerateResult generate(Device& device, const GenerateRequest& r) {
     report("vae", 1, 1);
   }
   out.total_s = now_s() - t_start;
+  return out;
+}
+
+GenerateResult generate(Device& device, const GenerateRequest& r) {
+  Engine engine(device);
+  engine.set_release_te_after_run(true);  // one-shot: no later run can reuse the encoder
+  const LoadInfo li = engine.load(config_from_request(r), hint_from_request(r));
+  GenerateResult out = engine.run(r);
+  // The one-shot form keeps its historical report: the load it just performed belongs to this generation.
+  out.text_encoder_load_s = li.te_seconds;
+  out.dit_load_s = li.dit_seconds;
   return out;
 }
 

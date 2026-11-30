@@ -375,12 +375,6 @@ void bf16_velocity(const std::uint16_t* cond, const std::uint16_t* uncond, float
   if (e != hipSuccess) throw std::runtime_error(std::string("sampler: ") + hipGetErrorString(e));
 }
 
-void cfg_velocity(const float* cond, const float* uncond, float cfg, float* out, std::int64_t n, hipStream_t stream) {
-  run<11, cfg_vel_kernel>(n, stream,
-                          Args<11>{nullptr, const_cast<float*>(cond), const_cast<float*>(uncond), const_cast<float*>(out),
-                                   nullptr, cfg, 0, 0, 0, 0, 0, 0, 0, 0});
-}
-
 void euler_denoised(float* x, const float* den, float sigma, float dt, std::int64_t n, hipStream_t stream) {
   run<12, euler_den_kernel>(n, stream, Args<12>{x, const_cast<float*>(den), nullptr, nullptr, nullptr, sigma, dt, 0, 0, 0,
                                                  0, 0, 0, 0});

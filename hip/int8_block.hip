@@ -20,7 +20,7 @@
 #include "int8_attn.h"
 #include "int8_gemm.h"
 #include "sage_attn_gfx103x.h"
-#include "rotate_quantize.hip"
+#include "rotate_quantize.h"
 
 namespace mi::hip {
 namespace {

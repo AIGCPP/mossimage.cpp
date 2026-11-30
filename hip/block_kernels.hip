@@ -508,6 +508,7 @@ void gemm_situ_glu(bf16_bits* out, std::int64_t ldo, const bf16_bits* x, std::in
 const char* block_op_name(int op) {
   static constexpr const char* kNames[kBlockOps] = {"norm1+modulate",   "qkv gemm",       "qk_norm_rope",      "attention",
                                                     "o gemm+gated_res", "norm2+modulate", "up_gate gemm+situ", "down gemm+gated_res"};
+  if (op < 0 || op >= kBlockOps) return "unknown";
   return kNames[op];
 }
 

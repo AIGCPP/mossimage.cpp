@@ -212,6 +212,12 @@ add_executable(moss-infer-hip tools/moss_infer_hip.cpp)
 target_compile_options(moss-infer-hip PRIVATE ${MI_HIP_WARN})
 target_link_libraries(moss-infer-hip PRIVATE mossinfer_hip mossinfer_hip_host)
 
+# The JSON-lines sidecar: same protocol as the CUDA moss-server, backed by the HIP engine. It shares the CLI's host
+# sources (tokenizer, schedules, PNG writer, json, regular-file and path helpers) through mossinfer_hip_host.
+add_executable(moss-server-hip tools/moss_server_hip.cpp)
+target_compile_options(moss-server-hip PRIVATE ${MI_HIP_WARN})
+target_link_libraries(moss-server-hip PRIVATE mossinfer_hip mossinfer_hip_host)
+
 # Package (AMD builds only; the NVIDIA build is for checking): the program and the license files, Linux x86-64. No HIP
 # runtime ships: ROCm 7 provides libamdhip64.so.7, found in /opt/rocm/lib (the installed program's RUNPATH) or on the
 # loader path.
