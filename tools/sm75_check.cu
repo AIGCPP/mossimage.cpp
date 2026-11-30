@@ -1,7 +1,7 @@
 // sm_7x bring-up harness: runs the compatibility kernels on the current device against a host reference.
 // Built as sm75_check with MOSSINFER_SM75, or sm70_check with MOSSINFER_SM70; a development tool, not installed.
 //
-// Usage: sm75_check / sm70_check [attn128|attn256|convert|gemm|int8|vae|big|all]
+// Usage: sm75_check / sm70_check [attn128|attn256|convert|gemm|int8|vae|small|big|bench|all]
 //   attn128  varlen non-causal attention, head_dim 128 (the DiT's joint attention shape), GQA 2:1
 //   attn256  varlen causal attention, head_dim 256 (the text encoder's full-attention shape), GQA 4:1, and causal
 //            with key lengths unlike the query lengths (bottom-right alignment)
@@ -158,7 +158,10 @@ int run_attention(const char* name, int heads, int kv_heads, int dim, bool causa
   }
   const int total_q = cu.back();
   const int total_k = cu_k.back();
-  const int max_len = *std::max_element(lengths.begin(), lengths.end());
+  // The fp32 scratch is sized from max_seqlen, which must bound the key stream too (causal cases can have
+  // len_k > len_q); using only the query lengths under-allocates k/v, Vᵀ and the score matrix.
+  const int max_len = std::max(*std::max_element(lengths.begin(), lengths.end()),
+                               *std::max_element(kl.begin(), kl.end()));
   const float scale = 1.f / std::sqrt(static_cast<float>(dim));
 
   const auto q = normal(static_cast<std::size_t>(total_q) * heads * dim, seed, 1.f);
@@ -177,8 +180,9 @@ int run_attention(const char* name, int heads, int kv_heads, int dim, bool causa
   dcu.upload(cu);
   dcu_k.upload(cu_k);
   MI_CUDA_CHECK(cudaMemset(dout.get(), 0, qb.size() * 2));
+  const std::size_t ws_bytes = mi::attention::flash_fwd_workspace_bytes(total_q, heads, max_len);
   std::vector<float> lse(static_cast<std::size_t>(total_q) * heads, 0.f);
-  DevBuf dls(lse.size() * sizeof(float));
+  DevBuf dls(ws_bytes);
   MI_CUDA_CHECK(cudaMemset(dls.get(), 0, lse.size() * sizeof(float)));
 
   auto t = [](void* p, DType dt, std::initializer_list<std::int64_t> shape) {
@@ -190,7 +194,6 @@ int run_attention(const char* name, int heads, int kv_heads, int dim, bool causa
   const Tensor to = t(dout.get(), DType::kBF16, {total_q, heads, dim});
   const Tensor tcu = t(dcu.get(), DType::kI32, {batch + 1});
   const Tensor tcu_k = t(dcu_k.get(), DType::kI32, {batch + 1});
-  const std::size_t ws_bytes = mi::attention::flash_fwd_workspace_bytes(total_q, heads);
   MI_CUDA_CHECK(cudaGetLastError());
   std::printf("  launch: tokens %d heads %d kv %d dim %d causal %d maxlen %d ws %zu\n", total_q, heads, kv_heads, dim,
               causal ? 1 : 0, max_len, ws_bytes);
@@ -580,6 +583,9 @@ int main(int argc, char** argv) {
   options.query_free_memory = false;
   const mi::backend::ProbeResult probe = mi::backend::probe(options);
   std::printf("%s", mi::backend::format_report(probe).c_str());
+  if (mi::kernels::sm75::turing()) {
+    std::printf("sm_75 tensor cores: %s\n", mi::kernels::sm75::no_tensor_cores() ? "no" : "yes");
+  }
   int failures = 0;
   try {
     if (what == "convert" || what == "all") failures += run_convert();

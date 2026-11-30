@@ -133,13 +133,15 @@ Problem make_problem(int heads, int kv_heads, int dim, bool causal, const std::v
 
 // Device buffers for one problem: q/k/v/out contiguous bf16, cu_seqlens, workspace.
 struct Buffers {
-  explicit Buffers(const Problem& p)
+  // The sm75 no-TC fp32 path sizes its scratch from max_seqlen; pass the largest override the test will use.
+  explicit Buffers(const Problem& p, int workspace_max_seqlen = -1)
       : q(p.total() * p.heads * p.dim * 2),
         k(p.total() * p.kv_heads * p.dim * 2),
         v(p.total() * p.kv_heads * p.dim * 2),
         out(p.total() * p.heads * p.dim * 2),
         cu(p.cu.size() * sizeof(int)),
-        ws(mi::attention::flash_fwd_workspace_bytes(p.total(), p.heads)) {
+        ws(mi::attention::flash_fwd_workspace_bytes(p.total(), p.heads,
+                                                    workspace_max_seqlen < 0 ? p.max_seqlen() : workspace_max_seqlen)) {
     cu.upload(p.cu.data(), p.cu.size() * sizeof(int));
   }
   Tensor tq(const Problem& p) const { return Tensor::view(q.get(), DType::kBF16, Device::kCUDA, {p.total(), p.heads, p.dim}); }
@@ -438,7 +440,8 @@ TEST(GpuAttention, ForcedTileMustMatchHeadDim) {
 // Empty sequences (first, middle, last) must neither crash nor disturb their neighbours; a max_seqlen
 // larger than the longest sequence only launches extra, immediately-exiting blocks.
 void check_empty_and_oversized(const Problem& p, std::uint64_t seed) {
-  Buffers buf(p);
+  // run() below also uses max_seqlen + 1 and max_seqlen + 300; the workspace must cover the largest of them.
+  Buffers buf(p, p.max_seqlen() + 300);
   buf.fill_random(p, seed);
   const auto rows = all_rows(p);
   const auto want = reference_rows(p, buf, rows);
@@ -463,7 +466,7 @@ TEST(GpuAttention, EmptySequencesAndOversizedMaxSeqlenCausal) {
 TEST(GpuAttention, DebugChecksCatchContractViolations) {
   ResetOverrides reset;
   const Problem p = make_problem(4, 4, 128, false, {40, 90});
-  Buffers buf(p);
+  Buffers buf(p, 500);  // the run() overrides below go up to 500
   buf.fill_random(p, 23);
   EXPECT_NO_THROW(buf.run(p, nullptr, 500));
   mi::set_varlen_debug_checks(true);

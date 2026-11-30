@@ -423,13 +423,16 @@ void GpuAttentionQ8Dit::run_case(const CaseSpec& c) {
   // Local blocks: activations, 2 streamed block buffers, attention workspaces, saved Q/K/V for the speed test.
   using mi::runtime::align_up;
   const std::size_t tok = static_cast<std::size_t>(total);
+  // `both` runs the whole total with max_len; `cond_only` runs off[1] rows with max_seqlen off[1] <= max_len.
+  // Sizing from total/max_len therefore covers every attention_q8 call below (the range options don't change layout).
   std::size_t q8_ws = 0;
   for (Variant v : kVariants) {
     q8_ws = std::max(q8_ws, q8::attention_q8_workspace_bytes({v}, total, total, 2, max_len, md::kHeads, md::kHeads));
   }
   const std::size_t local_bytes = 4 * align_up(tok * kDim * 2) /* x, y, x0, attn_alt */ + align_up(tok * kBigCols * 2) +
                                   align_up(tok * 128 * 2) + align_up(6 * kDim * 2) + align_up(1024) +
-                                  align_up(mi::attention::flash_fwd_workspace_bytes(total, md::kHeads)) + align_up(q8_ws) +
+                                  align_up(mi::attention::flash_fwd_workspace_bytes(total, md::kHeads, max_len)) +
+                                  align_up(q8_ws) +
                                   align_up(tok * kQkv * 2) /* saved qkv */ + align_up(1024) /* stats */ +
                                   align_up(mi::kernels::Gemm::kWorkspaceBytes) +
                                   md::BlockWeights::buffer_bytes(index, streamed) + (std::size_t{64} << 20);
@@ -471,7 +474,7 @@ void GpuAttentionQ8Dit::run_case(const CaseSpec& c) {
   const Tensor rope = local.alloc_persistent_tensor(DType::kBF16, {total, 128});
   const Tensor mod = local.alloc_persistent_tensor(DType::kBF16, {6 * kDim});
   const Tensor cu_pool = local.alloc_persistent_tensor(DType::kI32, {256});
-  const std::size_t lse_bytes = mi::attention::flash_fwd_workspace_bytes(total, md::kHeads);
+  const std::size_t lse_bytes = mi::attention::flash_fwd_workspace_bytes(total, md::kHeads, max_len);
   void* lse = local.alloc_persistent(lse_bytes);
   void* ws = local.alloc_persistent(q8_ws);
   const Tensor saved_qkv = local.alloc_persistent_tensor(DType::kBF16, {total, kQkv});

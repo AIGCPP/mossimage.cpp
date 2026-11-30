@@ -56,6 +56,19 @@
 //                                                          quantization multiplier v_range / amax; (fp16 variants,
 //                                                          debug checks only) per-channel amax
 //   stats   fp32 partial K sums and V amax per 512-key chunk (reduced deterministically, no atomics)
+//
+// On sm_75 the separate q8_fp16 / q8_fp16_f32acc kernel (kernels/sm75/attention_q8_sm75.cu) uses a different, much
+// smaller workspace, carved in this order (each section padded to 256 bytes):
+//   q_i8    int8  [total_q, num_heads, 128]       quantized Q (per row, amax / 127)
+//   k_i8    int8  [total_k, num_kv_heads, 128]    quantized K (per row, not mean-smoothed)
+//   v16     fp16  [total_k, num_kv_heads, 128]    V converted from bf16, no per-channel scaling
+//   q_scale fp32  [total_q, num_heads]            per-row INT8 scale of Q
+//   k_scale fp32  [total_k, num_kv_heads]         per-row INT8 scale of K
+//   v_amax  fp32  [total_k, num_kv_heads]         trailing debug buffer: max|V| per V row; written and read only
+//                                                 when varlen_debug_checks() is on (see q8_workspace_bytes)
+// QK^T uses native DP4A (GTX 16xx has no tensor cores); P·V uses the fp16 m16n8k8 MMA, which accumulates in fp32 on
+// both sm_75 variants. The kInt8Fp16 fp16-accumulation limit above therefore does not apply there: both sm_75 variants
+// need only max|V| <= 65504 (the bf16 -> fp16 conversion range).
 // No allocation and no host synchronization (except the debug checks); graph-capturable; bit-reproducible run to run.
 #pragma once
 

@@ -28,13 +28,15 @@
 //   route says), so a file that keeps some linears bf16 runs them as the Reference tier does.
 //   QK-norm + RoPE: the fused kernel (kernels/fused/qk_norm_rope.h), as the bf16 block; with 8-bit attention the
 //   same bits inside attention_q8's pre-pass from 3072 rows on without reference slots or K/V tap
-//   (attention_q8::QkNormRope: q is then left un-normed).
+//   (attention_q8::QkNormRope: q is then left un-normed). That pre-pass is off on sm_75, whose 8-bit attention has no
+//   fused norm/rope; the separate kernel gives the same bits there.
 //   Runtime LoRA (P6 step 42): an active side-branch site adds Δ = Σ s_i B_i (A_i x) inside its GEMM (kernels/lora).
 //   An INT4 site runs the INT8 LoRA GEMM on its operands unpacked to INT8 (unpack_int4): the int32 dot products and
 //   the epilogue are the INT4 GEMM's, so the base result is bit for bit the plain INT4 one (at INT8 GEMM speed).
 //   On GPUs without INT4 MMA (int4_mma_native(); QuantBlockBuffers::int4_via_int8) every INT4 site runs that way,
 //   with the plain INT8 GEMMs: the same bits as the INT4 GEMMs, at the INT8 rate.
-//   Attention: exact (attention::flash_fwd) or 8-bit (attention_q8, any of its variants; SageAttention2++ by default).
+//   Attention: exact (attention::flash_fwd, or the sm_75 kernel on Turing) or 8-bit (any attention_q8 variant on
+//   sm_80+, SageAttention2++ by default; on Turing only q8_fp16 / q8_fp16_f32acc, the fp8 variants are refused).
 // The INT8 path's numerics are those of comfy-kitchen's int8_linear with ConvRot (see kernels/quant/quant.h): the
 // rotation in the CUDA kernel's fp32 order, the bf16-rounded rotated row, per-token absmax/127 scales, round half to
 // even, exact int32 accumulation and the ((acc * s_x) * s_w) epilogue order. The fused norm kernel's mean of squares is
@@ -80,7 +82,7 @@ struct QuantBlockBuffers {
   void* attn_workspace = nullptr;  // 8-bit modes: attention_q8 workspace of q8_attention_workspace_bytes()
   std::size_t attn_workspace_bytes = 0;
   // Runtime LoRA side branches (models/lora/side_branch.h; nullptr: none): t bf16 [L, >= lora->max_rank()] and the
-  // t32 workspace (lora::t_workspace_bytes(L, max_rank)).
+  // t32 workspace (lora::t_workspace_bytes(L, widest site K, max_rank)).
   const lora::SideBranches* lora = nullptr;
   Tensor lora_t;
   void* lora_workspace = nullptr;
@@ -102,7 +104,17 @@ struct QuantBlockBuffers {
   Tensor nvfp4_delta;
   void* nvfp4_scratch = nullptr;
   std::size_t nvfp4_scratch_bytes = 0;
+  // Turing (sm_75): there is no fused LoRA GEMM, so lora::compute_delta (cuBLASLt) stores Δ in `sm75_delta` - at INT8
+  // sites the DP4A GEMM adds it in its epilogue, at bf16 sites `kernels::residual_add` adds it once in fp32.
+  // `sm75_base` holds the plain GEMM output before gate/SiTU, `sm75_scratch` is compute_delta's scratch.
+  // All are [kSm75LoraChunk, cols].
+  Tensor sm75_base, sm75_delta;
+  void* sm75_scratch = nullptr;
+  std::size_t sm75_scratch_bytes = 0;
 };
+
+// Rows per chunk of the sm75 side-branch epilogue (bounds the scratch buffers' VRAM).
+inline constexpr std::int64_t kSm75LoraChunk = 256;
 
 // Whether INT4 tensor-core MMA (mma.sync .s4, the kernels/quant4 GEMMs) runs natively: compute capability 8.x (Ampere,
 // Ada). Hopper (sm_90) and Blackwell (sm_100, sm_120) have no INT4 tensor-core path and ptxas emulates it (sm_120,

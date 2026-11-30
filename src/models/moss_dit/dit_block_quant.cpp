@@ -9,7 +9,10 @@
 
 #include "kernels/attention/flash_attention.h"
 #include "kernels/attention_q8/attention_q8.h"
+#include "kernels/sm70/sm70.h"
 #include "kernels/sm75/sm75.h"
+#include "kernels/sm75/int8_sm75.h"
+#include "models/lora/side_branch.h"
 #include "kernels/basic/elementwise.h"
 #include "kernels/basic/norm.h"
 #include "kernels/fused/fused_gemm.h"
@@ -72,6 +75,63 @@ Tensor vec(const Tensor& mod, std::int64_t i) {
 
 const __nv_bfloat16* bf(const Tensor& t) { return static_cast<const __nv_bfloat16*>(t.data); }
 __nv_bfloat16* bf_mut(const Tensor& t) { return static_cast<__nv_bfloat16*>(t.data); }
+
+// sm_75 runtime LoRA (no tensor cores): `compute_delta` writes the low-rank Δ into qa.sm75_delta, and the DP4A GEMM
+// adds it in its epilogue. Returns the base view of this row chunk (rows x n, stride cols); the caller applies the
+// site's gated-residual / SiTU epilogue.
+Tensor sm75_lora_base(const QuantBlockBuffers& qa, const QkvGemm& qg, const lora::SiteBranch& s, const Tensor& t,
+                      const kq::Int8Operands& op, bool natural_order, int64_t r0, int64_t rows, cudaStream_t stream) {
+  const std::int64_t n = s.n, cols = qa.sm75_delta.dim(1);
+  Tensor base = Tensor::view(qa.sm75_base.data, DType::kBF16, Device::kCUDA, {rows, n});
+  base.stride[0] = cols;
+  Tensor delta = Tensor::view(qa.sm75_delta.data, DType::kBF16, Device::kCUDA, {rows, n});
+  delta.stride[0] = cols;
+  const Tensor tc = t.slice0(r0, r0 + rows);
+  // Δ does not depend on the base GEMM: compute it first and let the DP4A GEMM add it in its epilogue, removing a
+  // separate elementwise pass without changing the bf16 rounding order.
+  lora::compute_delta(s, tc, delta, natural_order, qa.sm75_scratch, qa.sm75_scratch_bytes, *qg.gemm, qg.workspace,
+                      qg.workspace_bytes, stream);
+  kernels::sm75::int8_gemm_add_delta(op, bf(delta), cols, bf_mut(base), cols, stream);
+  return base;
+}
+
+// sm_75 runtime LoRA on a bf16 site (no tensor cores): the same split as sm75_lora_base, with cuBLASLt's bf16
+// (fp16-emulated) base GEMM instead of the INT8/DP4A one. compute_delta writes the bf16 Δ from the F32 t and F32
+// factors, the plain base GEMM writes into `sm75_base`, and a SIMT fp32 add rounds base + Δ once into it. The returned
+// [rows, n] view (row stride = the buffer's column count) still needs the site's residual / SiTU epilogue. `in` is the
+// site's bf16 input rows and `w` its bf16 weight; natural_order selects Δ's up_gate column order as in compute_delta.
+Tensor sm75_lora_base_bf16(const QuantBlockBuffers& qa, const QkvGemm& qg, const lora::SiteBranch& s, const Tensor& t,
+                           const Tensor& in, const Tensor& w, bool natural_order, int64_t r0, int64_t rows,
+                           cudaStream_t stream) {
+  const std::int64_t n = s.n, cols = qa.sm75_delta.dim(1);
+  Tensor base = Tensor::view(qa.sm75_base.data, DType::kBF16, Device::kCUDA, {rows, n});
+  base.stride[0] = cols;
+  Tensor delta = Tensor::view(qa.sm75_delta.data, DType::kBF16, Device::kCUDA, {rows, n});
+  delta.stride[0] = cols;
+  const Tensor tc = t.slice0(r0, r0 + rows);
+  lora::compute_delta(s, tc, delta, natural_order, qa.sm75_scratch, qa.sm75_scratch_bytes, *qg.gemm, qg.workspace,
+                      qg.workspace_bytes, stream);
+  qg.gemm->linear(base, in.slice0(r0, r0 + rows), w, nullptr, qg.workspace, qg.workspace_bytes, stream);
+  // The INT8 sm_75 side branch adds a bf16 Δ to a bf16 base in fp32 before rounding: keep that order here.
+  kernels::residual_add(base, delta, base, stream);
+  return base;
+}
+
+// Row chunk of a [total, k] bf16 view with a stride.
+Tensor rows_of_view(const Tensor& t, std::int64_t r0, std::int64_t rows, std::int64_t cols) {
+  Tensor v = Tensor::view(static_cast<std::uint16_t*>(t.data) + r0 * t.stride[0], DType::kBF16, Device::kCUDA,
+                          {rows, cols});
+  v.stride[0] = t.stride[0];
+  return v;
+}
+
+kq::Int8Operands int8_chunk(const kq::Int8Operands& op, std::int64_t r0, std::int64_t rows) {
+  kq::Int8Operands c = op;
+  c.x_q += r0 * op.ldx;
+  c.x_scale += r0;
+  c.m = rows;
+  return c;
+}
 
 bool aligned256(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 256 == 0; }
 
@@ -209,9 +269,10 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     throw std::invalid_argument("mi::moss_dit::run_block_quant: a LoRA on the QKV of a block whose q, k and v differ in "
                                 "precision is not supported");
   }
+  const DType lora_t_dtype = (kernels::sm75::turing() && !kernels::sm70::volta()) ? DType::kF32 : DType::kBF16;
   if (qa.lora != nullptr && qa.lora->any_active(block) &&
-      (qa.lora_t.dtype != DType::kBF16 || qa.lora_t.rank != 2 || qa.lora_t.dim(0) < l ||
-       qa.lora_t.dim(1) < qa.lora->max_rank() || qa.lora_workspace_bytes < lora::t_workspace_bytes(l, qa.lora->max_rank()))) {
+      (qa.lora_t.dtype != lora_t_dtype || qa.lora_t.rank != 2 || qa.lora_t.dim(0) < l ||
+       qa.lora_t.dim(1) < qa.lora->max_rank() || qa.lora_workspace_bytes < lora::t_workspace_bytes(l, kF, qa.lora->max_rank()))) {
     throw std::invalid_argument("mi::moss_dit::run_block_quant: LoRA buffers do not match the side branches");
   }
   // INT4 sites that run the INT8 GEMMs on unpacked operands: every INT4 site on a GPU without INT4 MMA
@@ -226,13 +287,37 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     throw std::invalid_argument("mi::moss_dit::run_block_quant: an INT4 linear run through the INT8 GEMMs (LoRA side "
                                 "branch, or int4_via_int8) needs the int4_unpack buffer (kInt4UnpackBytes)");
   }
+  const bool sm75 = kernels::sm75::turing() && !kernels::sm70::volta();
+  // Every sm_75 LoRA site (INT8, INT4-unpacked and bf16) computes Δ with compute_delta and adds it in the base GEMM's
+  // epilogue. Fail early with a clear reason if the caller did not provide those dedicated buffers.
+  if (sm75) {
+    std::int64_t lora_n = 0;
+    if (s_qkv != nullptr) lora_n = std::max(lora_n, s_qkv->n);
+    if (s_o != nullptr) lora_n = std::max(lora_n, s_o->n);
+    if (s_up != nullptr) lora_n = std::max(lora_n, s_up->n);
+    if (s_down != nullptr) lora_n = std::max(lora_n, s_down->n);
+    if (lora_n > 0) {
+      const std::size_t need = lora::delta_scratch_bytes(kSm75LoraChunk, qa.lora->max_rank(), lora_n, true);
+      if (qa.sm75_base.dtype != DType::kBF16 || qa.sm75_delta.dtype != DType::kBF16 ||
+          qa.sm75_base.dim(0) < kSm75LoraChunk || qa.sm75_delta.dim(0) < kSm75LoraChunk ||
+          qa.sm75_base.dim(1) < lora_n || qa.sm75_delta.dim(1) < lora_n || qa.sm75_scratch == nullptr ||
+          qa.sm75_scratch_bytes < need) {
+        throw std::invalid_argument("mi::moss_dit::run_block_quant: a LoRA side branch on sm_75 needs the sm75_base, "
+                                    "sm75_delta and sm75_scratch buffers (" +
+                                    std::to_string(lora_n) + " columns, " + std::to_string(need) + " scratch bytes)");
+      }
+    }
+  }
   // t of a site for its bf16 input `in` (rows of this run): the LoRA GEMM's operand.
-  const auto prepare = [&](const lora::SiteBranch& sb, const Tensor& in) {
-    Tensor t = Tensor::view(qa.lora_t.data, DType::kBF16, Device::kCUDA, {m, sb.rank});
+  const auto prepare_t = [&](const lora::SiteBranch& sb, const Tensor& in) {
+    Tensor t = Tensor::view(qa.lora_t.data, lora_t_dtype, Device::kCUDA, {m, sb.rank});
     t.stride[0] = qa.lora_t.stride[0];
     lora::compute_t(sb, in, t, qa.lora_workspace, qa.lora_workspace_bytes, *qkv_gemm.gemm, qkv_gemm.workspace,
                     qkv_gemm.workspace_bytes, stream);
-    return lora::lora_slices(sb, t);
+    return t;
+  };
+  const auto prepare = [&](const lora::SiteBranch& sb, const Tensor& in) {
+    return lora::lora_slices(sb, prepare_t(sb, in));
   };
   // An NVFP4 ffn_up_gate writes its whole [m, 2F] output (no SiTU epilogue): the ffn_down quantizer applies SiTU-GLU as
   // it reads it when ffn_down is NVFP4 without a side branch; otherwise the bf16 ffn is materialized after it, in the
@@ -323,7 +408,7 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
   // The E1L / E2L term of an NVFP4 site with a side branch, from its bf16 input `in` (rows of this run): t, then
   // Δ = t · Bᵀ stored in bf16 (natural: ffn_up_gate's stored column order).
   const auto nv_delta = [&](const lora::SiteBranch& sb, const Tensor& in, bool natural) {
-    Tensor t = Tensor::view(qa.lora_t.data, DType::kBF16, Device::kCUDA, {m, sb.rank});
+    Tensor t = Tensor::view(qa.lora_t.data, lora_t_dtype, Device::kCUDA, {m, sb.rank});
     t.stride[0] = qa.lora_t.stride[0];
     lora::compute_t(sb, in, t, qa.lora_workspace, qa.lora_workspace_bytes, *qkv_gemm.gemm, qkv_gemm.workspace,
                     qkv_gemm.workspace_bytes, stream);
@@ -349,7 +434,18 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     kernels::rms_norm_modulate_moss(x, w.norm1, vec(a.mod, 1), vec(a.mod, 0), y, stream);
     kq4::convrot_quantize_int4(bf(y), kD, u8(xq_qkv + m * kD), kD / 2, scale, m, static_cast<int>(kD), stream);
     const kq::Int8Operands op = unpacked(xq_qkv + m * kD, xq_qkv, w.qkv4);
-    kl::int8_gemm_lora(op, nullptr, prepare(*s_qkv, y), bf_mut(qkv), 3 * kD, stream);
+    if (sm75) {
+      const Tensor t = prepare_t(*s_qkv, y);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base(qa, qkv_gemm, *s_qkv, t, int8_chunk(op, r0, rows), false, r0, rows, stream);
+        MI_CUDA_CHECK(cudaMemcpy2DAsync(bf_mut(qkv) + r0 * qkv.stride[0], 3 * kD * 2, b.data, b.stride[0] * 2,
+                                         static_cast<std::size_t>(3 * kD) * 2, static_cast<std::size_t>(rows),
+                                         cudaMemcpyDeviceToDevice, stream));
+      }
+    } else {
+      kl::int8_gemm_lora(op, nullptr, prepare(*s_qkv, y), bf_mut(qkv), 3 * kD, stream);
+    }
   } else if (!w.qkv4.empty() && via) {
     kq4::rms_norm_modulate_convrot_quantize_int4(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)),
                                                  u8(xq_qkv + m * kD), kD / 2, scale, m, static_cast<int>(kD), stream);
@@ -362,7 +458,19 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     // The fused norm + rotate + quantize also stores the bf16 norm output (the side branch's input) in y.
     kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), xq_qkv, kD, scale,
                                           m, static_cast<int>(kD), stream, bf_mut(y), kD);
-    kl::int8_gemm_lora(operands(xq_qkv, kD, scale, w.qkv8, m), nullptr, prepare(*s_qkv, y), bf_mut(qkv), 3 * kD, stream);
+    if (sm75) {
+      const Tensor t = prepare_t(*s_qkv, y);
+      const auto op = operands(xq_qkv, kD, scale, w.qkv8, m);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base(qa, qkv_gemm, *s_qkv, t, int8_chunk(op, r0, rows), false, r0, rows, stream);
+        MI_CUDA_CHECK(cudaMemcpy2DAsync(bf_mut(qkv) + r0 * qkv.stride[0], 3 * kD * 2, b.data, b.stride[0] * 2,
+                                        static_cast<std::size_t>(3 * kD) * 2, static_cast<std::size_t>(rows),
+                                        cudaMemcpyDeviceToDevice, stream));
+      }
+    } else {
+      kl::int8_gemm_lora(operands(xq_qkv, kD, scale, w.qkv8, m), nullptr, prepare(*s_qkv, y), bf_mut(qkv), 3 * kD, stream);
+    }
   } else if (!w.qkv8.empty()) {
     kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm1), bf(vec(a.mod, 1)), bf(vec(a.mod, 0)), xq_qkv, kD, scale,
                                           m, static_cast<int>(kD), stream);
@@ -370,7 +478,18 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
   } else {
     kernels::rms_norm_modulate_moss(x, w.norm1, vec(a.mod, 1), vec(a.mod, 0), y, stream);
     if (!w.qkv_split && s_qkv != nullptr) {
-      kl::gemm_lora(qkv, y, w.qkv, prepare(*s_qkv, y), stream);
+      if (sm75) {
+        const Tensor t = prepare_t(*s_qkv, y);
+        for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+          const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+          const Tensor b = sm75_lora_base_bf16(qa, qkv_gemm, *s_qkv, t, y, w.qkv, false, r0, rows, stream);
+          MI_CUDA_CHECK(cudaMemcpy2DAsync(bf_mut(qkv) + r0 * qkv.stride[0], 3 * kD * 2, b.data, b.stride[0] * 2,
+                                           static_cast<std::size_t>(3 * kD) * 2, static_cast<std::size_t>(rows),
+                                           cudaMemcpyDeviceToDevice, stream));
+        }
+      } else {
+        kl::gemm_lora(qkv, y, w.qkv, prepare(*s_qkv, y), stream);
+      }
     } else if (!w.qkv_split) {
       linear(qkv, y, w.qkv);
     } else {
@@ -460,10 +579,18 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
                                   kn::Nvfp4Tile::kAuto, d);
   } else if (!w.o4.empty()) {
     kl::LoraSlices lo;
-    if (s_o != nullptr) lo = prepare(*s_o, attn);  // t from the bf16 input, before it is rotated
+    if (s_o != nullptr && !sm75) lo = prepare(*s_o, attn);  // t from the bf16 input, before it is rotated
     std::int8_t* const xq4 = u_o ? xq_y + m * kD : xq_y;
     kq4::convrot_quantize_int4(bf(attn), kD, u8(xq4), kD / 2, scale, m, static_cast<int>(kD), stream);
-    if (s_o != nullptr) {
+    if (s_o != nullptr && sm75) {
+      const Tensor t = prepare_t(*s_o, attn);
+      const auto op = unpacked(xq4, xq_y, w.o4);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base(qa, qkv_gemm, *s_o, t, int8_chunk(op, r0, rows), false, r0, rows, stream);
+        kernels::gated_residual(rows_of_view(x, r0, rows, kD), b, vec(a.mod, 2), rows_of_view(x, r0, rows, kD), stream);
+      }
+    } else if (s_o != nullptr) {
       kl::int8_gemm_gated_residual_lora(unpacked(xq4, xq_y, w.o4), nullptr, bf(vec(a.mod, 2)), lo, bf_mut(x), kD, stream);
     } else if (via) {
       kq::int8_gemm_gated_residual(unpacked(xq4, xq_y, w.o4), nullptr, bf(vec(a.mod, 2)), bf_mut(x), kD, stream);
@@ -473,16 +600,33 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     }
   } else if (!w.o8.empty()) {
     kl::LoraSlices lo;
-    if (s_o != nullptr) lo = prepare(*s_o, attn);  // t from the bf16 input, before it is rotated
+    if (s_o != nullptr && !sm75) lo = prepare(*s_o, attn);  // t from the bf16 input, before it is rotated
     kq::rotate_quantize(bf(attn), kD, xq_y, kD, scale, m, static_cast<int>(kD), stream);
-    if (s_o != nullptr) {
+    if (s_o != nullptr && sm75) {
+      const Tensor t = prepare_t(*s_o, attn);
+      const auto op = operands(xq_y, kD, scale, w.o8, m);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base(qa, qkv_gemm, *s_o, t, int8_chunk(op, r0, rows), false, r0, rows, stream);
+        kernels::gated_residual(rows_of_view(x, r0, rows, kD), b, vec(a.mod, 2), rows_of_view(x, r0, rows, kD), stream);
+      }
+    } else if (s_o != nullptr) {
       kl::int8_gemm_gated_residual_lora(operands(xq_y, kD, scale, w.o8, m), nullptr, bf(vec(a.mod, 2)), lo, bf_mut(x), kD,
                                         stream);
     } else {
       kq::int8_gemm_gated_residual(operands(xq_y, kD, scale, w.o8, m), nullptr, bf(vec(a.mod, 2)), bf_mut(x), kD, stream);
     }
   } else if (s_o != nullptr) {
-    kl::gemm_gated_residual_lora(x, attn, w.o, vec(a.mod, 2), prepare(*s_o, attn), stream);
+    if (sm75) {
+      const Tensor t = prepare_t(*s_o, attn);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base_bf16(qa, qkv_gemm, *s_o, t, attn, w.o, false, r0, rows, stream);
+        kernels::gated_residual(rows_of_view(x, r0, rows, kD), b, vec(a.mod, 2), rows_of_view(x, r0, rows, kD), stream);
+      }
+    } else {
+      kl::gemm_gated_residual_lora(x, attn, w.o, vec(a.mod, 2), prepare(*s_o, attn), stream);
+    }
   } else if (route.o) {
     kernels::fused::gemm_gated_residual(x, attn, w.o, vec(a.mod, 2), stream);
   } else {
@@ -519,7 +663,16 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     kernels::rms_norm_modulate_moss(x, w.norm2, vec(a.mod, 4), vec(a.mod, 3), y, stream);
     kq4::convrot_quantize_int4(bf(y), kD, u8(xq_qkv + m * kD), kD / 2, scale, m, static_cast<int>(kD), stream);
     const kq::Int8Operands op = unpacked(xq_qkv + m * kD, xq_qkv, w.up_gate4);
-    kl::int8_gemm_situ_glu_lora(op, prepare(*s_up, y), bf_mut(ffn), kF, stream);
+    if (sm75) {
+      const Tensor t = prepare_t(*s_up, y);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base(qa, qkv_gemm, *s_up, t, int8_chunk(op, r0, rows), true, r0, rows, stream);
+        kernels::situ_glu(b, rows_of_view(ffn, r0, rows, kF), stream);
+      }
+    } else {
+      kl::int8_gemm_situ_glu_lora(op, prepare(*s_up, y), bf_mut(ffn), kF, stream);
+    }
   } else if (!w.up_gate4.empty() && via) {
     // The attention output's columns are free: packed input after its INT8 copy, as with a side branch.
     ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
@@ -537,7 +690,17 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
     kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)), xq_qkv, kD, scale,
                                           m, static_cast<int>(kD), stream, bf_mut(y), kD);
-    kl::int8_gemm_situ_glu_lora(operands(xq_qkv, kD, scale, w.up_gate8, m), prepare(*s_up, y), bf_mut(ffn), kF, stream);
+    if (sm75) {
+      const Tensor t = prepare_t(*s_up, y);
+      const auto op = operands(xq_qkv, kD, scale, w.up_gate8, m);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base(qa, qkv_gemm, *s_up, t, int8_chunk(op, r0, rows), true, r0, rows, stream);
+        kernels::situ_glu(b, rows_of_view(ffn, r0, rows, kF), stream);
+      }
+    } else {
+      kl::int8_gemm_situ_glu_lora(operands(xq_qkv, kD, scale, w.up_gate8, m), prepare(*s_up, y), bf_mut(ffn), kF, stream);
+    }
   } else if (!w.up_gate8.empty()) {
     ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
     kq::rms_norm_modulate_rotate_quantize(bf(x), kD, bf(w.norm2), bf(vec(a.mod, 4)), bf(vec(a.mod, 3)), xq_y, kD, scale,
@@ -547,7 +710,18 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     kernels::rms_norm_modulate_moss(x, w.norm2, vec(a.mod, 4), vec(a.mod, 3), y, stream);
     if (s_up != nullptr) {
       ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
-      kl::gemm_situ_glu_lora(ffn, y, w.up_gate, prepare(*s_up, y), stream);
+      if (sm75) {
+        const Tensor t = prepare_t(*s_up, y);
+        for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+          const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+          // B's rows are stored in the SiTU GEMM's permuted column order; natural_order puts Δ in the plain GEMM's
+          // [hidden | gate] order so situ_glu can read base + Δ the same way as the INT8 sm_75 path.
+          const Tensor b = sm75_lora_base_bf16(qa, qkv_gemm, *s_up, t, y, w.up_gate, true, r0, rows, stream);
+          kernels::situ_glu(b, rows_of_view(ffn, r0, rows, kF), stream);
+        }
+      } else {
+        kl::gemm_situ_glu_lora(ffn, y, w.up_gate, prepare(*s_up, y), stream);
+      }
     } else if (!up_gate_op_by_op) {
       ffn = rows_of(a.big, 0, l, kF, run.t0, run.t1);
       kernels::fused::gemm_situ_glu(ffn, y, w.up_gate, stream);
@@ -579,10 +753,18 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
                                   kn::Nvfp4Tile::kAuto, d);
   } else if (!w.down4.empty()) {
     kl::LoraSlices ld;
-    if (s_down != nullptr) ld = prepare(*s_down, ffn);
+    if (s_down != nullptr && !sm75) ld = prepare(*s_down, ffn);
     std::int8_t* const xq4 = u_down ? static_cast<std::int8_t*>(a.y.data) + run.t0 * (kF / 2) : xq;
     kq4::convrot_quantize_int4(bf(ffn), kF, u8(xq4), kF / 2, scale, m, static_cast<int>(kF), stream);
-    if (s_down != nullptr) {
+    if (s_down != nullptr && sm75) {
+      const Tensor t = prepare_t(*s_down, ffn);
+      const auto op = unpacked(xq4, xq, w.down4);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base(qa, qkv_gemm, *s_down, t, int8_chunk(op, r0, rows), false, r0, rows, stream);
+        kernels::gated_residual(rows_of_view(x, r0, rows, kD), b, vec(a.mod, 5), rows_of_view(x, r0, rows, kD), stream);
+      }
+    } else if (s_down != nullptr) {
       kl::int8_gemm_gated_residual_lora(unpacked(xq4, xq, w.down4), nullptr, bf(vec(a.mod, 5)), ld, bf_mut(x), kD, stream);
     } else if (via) {
       kq::int8_gemm_gated_residual(unpacked(xq4, xq, w.down4), nullptr, bf(vec(a.mod, 5)), bf_mut(x), kD, stream);
@@ -592,16 +774,33 @@ void run_block_quant(const BlockTensors& w, const QuantBlockBuffers& qa, const B
     }
   } else if (!w.down8.empty()) {
     kl::LoraSlices ld;
-    if (s_down != nullptr) ld = prepare(*s_down, ffn);
+    if (s_down != nullptr && !sm75) ld = prepare(*s_down, ffn);
     kq::rotate_quantize(bf(ffn), kF, xq, kF, scale, m, static_cast<int>(kF), stream);
-    if (s_down != nullptr) {
+    if (s_down != nullptr && sm75) {
+      const Tensor t = prepare_t(*s_down, ffn);
+      const auto op = operands(xq, kF, scale, w.down8, m);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base(qa, qkv_gemm, *s_down, t, int8_chunk(op, r0, rows), false, r0, rows, stream);
+        kernels::gated_residual(rows_of_view(x, r0, rows, kD), b, vec(a.mod, 5), rows_of_view(x, r0, rows, kD), stream);
+      }
+    } else if (s_down != nullptr) {
       kl::int8_gemm_gated_residual_lora(operands(xq, kF, scale, w.down8, m), nullptr, bf(vec(a.mod, 5)), ld, bf_mut(x), kD,
                                         stream);
     } else {
       kq::int8_gemm_gated_residual(operands(xq, kF, scale, w.down8, m), nullptr, bf(vec(a.mod, 5)), bf_mut(x), kD, stream);
     }
   } else if (s_down != nullptr) {
-    kl::gemm_gated_residual_lora(x, ffn, w.down, vec(a.mod, 5), prepare(*s_down, ffn), stream);
+    if (sm75) {
+      const Tensor t = prepare_t(*s_down, ffn);
+      for (std::int64_t r0 = 0; r0 < m; r0 += kSm75LoraChunk) {
+        const std::int64_t rows = std::min(kSm75LoraChunk, m - r0);
+        const Tensor b = sm75_lora_base_bf16(qa, qkv_gemm, *s_down, t, ffn, w.down, false, r0, rows, stream);
+        kernels::gated_residual(rows_of_view(x, r0, rows, kD), b, vec(a.mod, 5), rows_of_view(x, r0, rows, kD), stream);
+      }
+    } else {
+      kl::gemm_gated_residual_lora(x, ffn, w.down, vec(a.mod, 5), prepare(*s_down, ffn), stream);
+    }
   } else if (route.down) {
     kernels::fused::gemm_gated_residual(x, ffn, w.down, vec(a.mod, 5), stream);
   } else {

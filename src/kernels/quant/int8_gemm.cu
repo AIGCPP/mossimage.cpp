@@ -164,7 +164,9 @@ void int8_gemm(const Int8Operands& op, const __nv_bfloat16* bias, __nv_bfloat16*
     return;
   }
 #endif
-  if (kernels::sm75::turing()) {  // Turing's 8x8x16 INT8 MMA (src/kernels/sm75/int8_gemm_sm75.cu)
+  if (kernels::sm75::turing()) {  // sm_75 INT8 GEMM (src/kernels/sm75/int8_gemm_sm75.cu): CUTLASS m8n8k16 on
+                                  // tensor-core Turing, DP4A emulation on GTX 16xx; the sm_75 TU picks by
+                                  // no_tensor_cores()
     detail::check_sm75_tile(name, tile);
     kernels::sm75::int8_gemm(op, bias, out, ldo, stream);
     return;

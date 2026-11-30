@@ -6,11 +6,11 @@
 // its own OBJECT library), so it may use half-precision MMA and must not assume any sm_80 instruction. The host code
 // that dispatches into it lives in the sm_80 translation units and is arch-independent.
 //
-// Numerics: sm_75 has fp16 tensor cores but no bf16 ones, so every tensor-core operand is converted bf16 -> fp16 at
-// the boundary (lossless for |x| in fp16's normal range). GEMM activations get a per-row power-of-two scale that keeps
-// rows above 65504 in range; weights and attention operands above it would become inf, values below about 6e-5 lose
-// precision (fp16 subnormals). Accumulation stays fp32 where the sm_80 kernel had fp32 accumulation, and outputs are
-// rounded once, from fp32.
+// Numerics: Turing cards with tensor cores have fp16 ones but no bf16 ones, so every tensor-core operand is converted
+// bf16 -> fp16 at the boundary (lossless for |x| in fp16's normal range); GTX 16xx has none and cuBLASLt emulates fp16
+// on CUDA cores. GEMM activations get a per-row power-of-two scale that keeps rows above 65504 in range; weights and
+// attention operands above it would become inf, values below about 6e-5 lose precision (fp16 subnormals). Accumulation
+// stays fp32 where the sm_80 kernel had fp32 accumulation, and outputs are rounded once, from fp32.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -35,6 +35,13 @@ bool fp16_weights();
 // True when the current device runs the sm_75 kernel family (compute capability 7.x): the host dispatchers in the sm_80
 // translation units branch on this.
 inline bool turing() { return fp16_weights(); }
+
+// True on Turing cards with no tensor cores (GTX 16xx / TU116 / TU117): the SMs still decode mma.sync for binary
+// compatibility but run it on ordinary CUDA cores. There are no fp16 tensor-core GEMMs here (cuBLASLt emulates fp16),
+// the 8x8x16 INT8 tile is emulated with dp4a, and exact attention falls back to fp32 GEMMs. On the other Turing parts
+// (TU102/104/106, RTX 20xx/T4) this is false and the sm_75 kernels use their native m8n8k16 / fp16 MMA paths.
+// Cached per device.
+bool no_tensor_cores();
 
 // Converts a bf16 GEMM weight to fp16 in place and marks the view kF16. No-op when fp16_weights() is false or the
 // tensor is already fp16; throws std::logic_error for any other dtype. For resident weights (converted once).
@@ -75,6 +82,7 @@ void vae_conv2d_down(const Tensor& x, const Tensor& w, const Tensor& bias, const
 
 void vae_attention_fp32(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& o, float scale,
                         cudaStream_t stream);
+
 // torch conv weight [K,C,R,S] fp32 -> [K,R,S,C] in dst's dtype (kF32 or kBF16).
 void vae_weight_to_krsc(const Tensor& w_kcrs, const Tensor& w_krsc, cudaStream_t stream);
 
@@ -86,9 +94,19 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
                const Tensor& cu_seqlens_k, int max_seqlen, bool causal, float scale, void* workspace,
                std::size_t workspace_bytes, cudaStream_t stream);
 
+// On Turing cards without tensor cores the emulated fp16 MMA is slow; this alternative runs the two matmuls as fp32
+// cuBLASLt GEMMs and the softmax on CUDA cores. It needs a larger workspace than flash_fwd (the score matrix), sized
+// by flash_fwd_workspace_bytes_sm75, and produces the same numerics within the engine's attention tolerances.
+std::size_t flash_fwd_workspace_bytes_sm75(std::int64_t total_q, int num_heads, int head_dim,
+                                           std::int64_t max_seqlen);
+void flash_fwd_f32(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& out, const Tensor& cu_seqlens_q,
+                   const Tensor& cu_seqlens_k, int max_seqlen, bool causal, float scale, void* workspace,
+                   std::size_t workspace_bytes, cudaStream_t stream);
+
 // 8-bit attention (`q8_fp16`/`q8_fp16_f32acc`), the sm_75 counterpart of attention_q8::attention_q8's fp16 variants:
 // head_dim 128, non-causal, varlen/GQA; q and k are quantized per row (int8) and v becomes fp16 (attention_q8_sm75.cu,
-// Turing's m8n8k16 INT8 MMA for QK^T, the exact kernel's fp16 P·V). Lossy by design, like the sm_80 variants.
+// m8n8k16 INT8 MMA for QK^T on cards with tensor cores, native DP4A on GTX 16xx, the exact kernel's fp16 P·V).
+// Lossy by design, like the sm_80 variants.
 std::size_t q8_workspace_bytes(std::int64_t total_q, std::int64_t total_k, int num_heads, int num_kv_heads);
 void q8_flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& out, const Tensor& cu_seqlens_q,
                   const Tensor& cu_seqlens_k, int max_seqlen, float scale, void* workspace, std::size_t workspace_bytes,

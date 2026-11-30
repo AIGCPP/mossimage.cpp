@@ -237,7 +237,7 @@ class DitInt8Block : public ::testing::Test {
         mi::kernels::moss_rope_table(rope->t.slice0(cu_h[r], cu_h[r + 1]), static_cast<int>(kGridH), static_cast<int>(kGridW),
                                      static_cast<int>(text[r]), s);
       }
-      lse = mi::DeviceBuffer(mi::attention::flash_fwd_workspace_bytes(l, md::kHeads));
+      lse = mi::DeviceBuffer(mi::attention::flash_fwd_workspace_bytes(l, md::kHeads, max_len));
       std::size_t q8_bytes = 0;
       for (const md::AttentionMode m : kQ8Modes) q8_bytes = std::max(q8_bytes, md::q8_attention_workspace_bytes(hw, text, m));
       q8 = mi::DeviceBuffer(q8_bytes);

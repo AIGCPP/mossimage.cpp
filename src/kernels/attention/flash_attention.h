@@ -30,6 +30,9 @@ namespace mi::attention {
 // Scratch bytes flash_fwd needs: the per-row softmax log-sum-exp the kernels always write, fp32
 // [num_heads, total_q].
 std::size_t flash_fwd_workspace_bytes(std::int64_t total_q, int num_heads);
+// With an upper bound on one sequence's length. Identical to the two-argument form except on Turing cards without
+// tensor cores, whose exact attention keeps its score matrix in this workspace.
+std::size_t flash_fwd_workspace_bytes(std::int64_t total_q, int num_heads, int max_seqlen);
 
 // out = softmax(q·kᵀ·scale [+ causal mask])·v per sequence and head. Heads come from the tensor shapes
 // (num_heads = q.dim(1), num_kv_heads = k.dim(1)).
@@ -42,8 +45,11 @@ std::size_t flash_fwd_workspace_bytes(std::int64_t total_q, int num_heads);
 // causal: query i attends to keys j <= i within its sequence (torch SDPA is_causal, top-left aligned).
 // This is self-attention: each sequence's q and k lengths must then be equal (FlashAttention aligns the
 // mask bottom-right when they differ).
-// workspace: device memory of at least flash_fwd_workspace_bytes(total_q, num_heads), 4-byte aligned.
-// No host synchronization; graph-capturable.
+// workspace: device memory of at least flash_fwd_workspace_bytes(total_q, num_heads), 4-byte aligned. On Turing cards
+// without tensor cores use flash_fwd_workspace_bytes(total_q, num_heads, max_seqlen): the fp32 path also keeps its
+// score matrix and k/v scratch there, and the smaller two-argument size is rejected.
+// No host synchronization and graph-capturable on the sm_80+ FA2 path. The sm75 fp32 path is the exception: it
+// cudaStreamSynchronize(stream)s and reads cu_seqlens back to the host (WDDM/Turing fix), so it is neither.
 void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& out, const Tensor& cu_seqlens_q,
                const Tensor& cu_seqlens_k, int max_seqlen, bool causal, float scale, void* workspace,
                std::size_t workspace_bytes, cudaStream_t stream);

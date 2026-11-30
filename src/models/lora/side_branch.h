@@ -6,7 +6,9 @@
 //   t   = bf16(t32 * coef)             per rank column j: coef_j = f32(strength * alpha / rank) of its adapter
 // (compute_t), then the LoRA GEMMs of kernels/lora/lora_gemm.h add t · B_sᵀ per output slice (B_s = the slice's
 // adapters' B side by side) as a second mainloop into the base GEMM's fp32 accumulators, before its epilogue op
-// (lora_slices() gives their operand; Δ is never stored):
+// (lora_slices() gives their operand; Δ is never stored on sm_80+). On sm_75 there is no fused LoRA GEMM:
+// lora::compute_delta stores Δ in moss_dit::QuantBlockBuffers::sm75_delta (dit_block_quant.h), which the INT8 DP4A
+// epilogue or a bf16 residual add folds into the plain GEMM's output:
 //   qkv:          qkv = Wqkv·x + Δ                   (then QK-norm + RoPE: Δ is added before the norm)
 //   o, ffn_down:  x  += gate ⊙ (W·in + Δ)            (gated residual)
 //   ffn_up_gate:  ffn = SiTU-GLU(Wup·y + Δ)          (B's rows are stored in the SiTU GEMM's permuted column order:
@@ -116,10 +118,11 @@ class SideBranches {
   std::uint64_t generation_ = 0;
 };
 
-// t (bf16 [m, site.rank] rows with one row stride, 16-byte aligned, stride a multiple of 8) for the site's input x
-// (bf16 [m, site.k] rows). workspace: t_workspace_bytes(m, site.rank) bytes, 256-byte aligned (t32). gemm / gemm_ws:
-// the model's cuBLASLt handle and workspace. Launches only on `stream`; graph-capturable.
-std::size_t t_workspace_bytes(std::int64_t m, std::int64_t rank);
+// t ([m, site.rank] rows, one row stride, 16-byte aligned, stride a multiple of 8) for the site's bf16 input x
+// ([m, site.k] rows). t is fp32 on Turing (both LoRA GEMMs use cuBLASLt's fp32 path) and bf16 elsewhere; its workspace
+// holds the fp32 x/t buffers on Turing. gemm / gemm_ws: the model's cuBLASLt handle and workspace. Launches only on
+// `stream`; graph-capturable.
+std::size_t t_workspace_bytes(std::int64_t m, std::int64_t k, std::int64_t rank);
 void compute_t(const SiteBranch& site, const Tensor& x, const Tensor& t, void* workspace, std::size_t workspace_bytes,
                kernels::Gemm& gemm, void* gemm_ws, std::size_t gemm_ws_bytes, cudaStream_t stream);
 
@@ -127,13 +130,14 @@ void compute_t(const SiteBranch& site, const Tensor& x, const Tensor& t, void* w
 kernels::lora::LoraSlices lora_slices(const SiteBranch& site, const Tensor& t);
 
 // The LoRA term of the NVFP4 GEMMs (kernels/nvfp4 E1L / E2L, which add a stored Δ in their epilogue): Δ = t · B_sᵀ for
-// every slice of the site, one cuBLASLt GEMM per slice (bf16 in, fp32 accumulation, rounded to bf16 once), into delta
-// (CUDA bf16 [m, site.n] rows, 16-byte aligned, row stride a multiple of 8); the columns no slice covers are zeroed.
-// A slice with two t ranges gathers them into scratch first. natural_order (the ffn_up_gate site): Δ's columns in the
-// stored [hidden | gate] order of the weight instead of the SiTU GEMMs' permuted order B is kept in (B's rows are
-// reordered in scratch: row up_gate_gemm_row(c, F) <- row c). scratch: delta_scratch_bytes(m, site.rank, site.n),
-// 256-byte aligned. Launches only on `stream` (copies, memsets and GEMMs; no allocation, no synchronization).
-std::size_t delta_scratch_bytes(std::int64_t m, std::int64_t rank, std::int64_t n);
+// every slice of the site, one cuBLASLt GEMM per slice (fp32 operands on Turing, bf16 elsewhere; rounded to bf16
+// once), into delta (CUDA bf16 [m, site.n] rows, 16-byte aligned, row stride a multiple of 8); the columns no slice
+// covers are zeroed. A slice with two t ranges gathers them into scratch first. natural_order (the ffn_up_gate site):
+// Δ's columns in the stored [hidden | gate] order of the weight instead of the SiTU GEMMs' permuted order B is kept in
+// (B's rows are reordered in scratch: row up_gate_gemm_row(c, F) <- row c). scratch: delta_scratch_bytes(m,
+// site.rank, site.n, f32_out), 256-byte aligned, where f32_out adds the fp32 output tile Turing needs. Launches only
+// on `stream` (copies, memsets and GEMMs; no allocation, no synchronization).
+std::size_t delta_scratch_bytes(std::int64_t m, std::int64_t rank, std::int64_t n, bool f32_out = false);
 void compute_delta(const SiteBranch& site, const Tensor& t, const Tensor& delta, bool natural_order, void* scratch,
                    std::size_t scratch_bytes, kernels::Gemm& gemm, void* gemm_ws, std::size_t gemm_ws_bytes,
                    cudaStream_t stream);

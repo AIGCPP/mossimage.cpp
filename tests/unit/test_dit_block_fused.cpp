@@ -193,20 +193,22 @@ struct Acts {
   std::size_t lse_bytes = 0;
   std::int64_t total = 0;
 
-  static std::size_t bytes(std::int64_t total) {
+  // max_seqlen must bound every attention run of these activations (on sm75 without tensor cores the fp32 path
+  // keeps a score matrix sized from it); the arena sizing and the allocation below use the same value.
+  static std::size_t bytes(std::int64_t total, int max_seqlen) {
     using mi::runtime::align_up;
     return 2 * align_up(static_cast<std::size_t>(total * kDim * 2)) + align_up(static_cast<std::size_t>(total * kOpBigCols * 2)) +
            align_up(static_cast<std::size_t>(total * 128 * 2)) + align_up(6 * kDim * 2) + align_up(1024) +
-           align_up(mi::attention::flash_fwd_workspace_bytes(total, md::kHeads));
+           align_up(mi::attention::flash_fwd_workspace_bytes(total, md::kHeads, max_seqlen));
   }
-  Acts(mi::runtime::DeviceArena& arena, std::int64_t tokens) : total(tokens) {
+  Acts(mi::runtime::DeviceArena& arena, std::int64_t tokens, int max_seqlen) : total(tokens) {
     x = arena.alloc_tensor(DType::kBF16, {total, kDim});
     y = arena.alloc_tensor(DType::kBF16, {total, kDim});
     big = arena.alloc_tensor(DType::kBF16, {total, kOpBigCols});
     rope = arena.alloc_tensor(DType::kBF16, {total, 128});
     mod = arena.alloc_tensor(DType::kBF16, {6 * kDim});
     cu_pool = arena.alloc_tensor(DType::kI32, {256});
-    lse_bytes = mi::attention::flash_fwd_workspace_bytes(total, md::kHeads);
+    lse_bytes = mi::attention::flash_fwd_workspace_bytes(total, md::kHeads, max_seqlen);
     lse = arena.alloc_stack(lse_bytes);
   }
   md::FusedBlockBuffers fused() const {
@@ -514,7 +516,8 @@ class DitBlockFused : public ::testing::Test {
   // Phase 2: every block resident in a new arena with activation room for the largest benchmark shape.
   static void load_blocks() {
     const std::size_t weights = md::BlockWeights::resident_bytes(*index_, md::Residency{});
-    const std::size_t bytes = weights + mi::runtime::align_up(mi::kernels::Gemm::kWorkspaceBytes) + Acts::bytes(kTokens1456) +
+    const std::size_t bytes = weights + mi::runtime::align_up(mi::kernels::Gemm::kWorkspaceBytes) +
+                              Acts::bytes(kTokens1456, kMaxSeq1456) +
                               mi::runtime::align_up(static_cast<std::size_t>(kTokens1024Max * kDim * 2));
     std::printf("[dit_block_fused] phase 2 (resident blocks) arena %.3f GiB (free %.3f GiB)\n",
                 static_cast<double>(bytes) / kGiB, static_cast<double>(mi::runtime::DeviceArena::free_device_bytes()) / kGiB);
@@ -546,7 +549,9 @@ class DitBlockFused : public ::testing::Test {
     Step s;
     s.scope = std::make_unique<mi::runtime::StackScope>(*arena_);
     const std::int64_t hw = e.h * e.w;
-    s.acts = std::make_unique<Acts>(*arena_, 2 * hw + e.lengths[0] + e.lengths[1]);
+    // make_runs builds runs of hw + length[r] rows; that is the largest max_seqlen flash_fwd can see.
+    const int ws_max = static_cast<int>(hw + *std::max_element(e.lengths.begin(), e.lengths.end()));
+    s.acts = std::make_unique<Acts>(*arena_, 2 * hw + e.lengths[0] + e.lengths[1], ws_max);
     s.runs = make_runs(hw, e.lengths, e.skips, s.acts->cu_pool);
     for (std::size_t r = 0; r < 2; ++r) {
       mi::kernels::moss_rope_table(s.acts->rope.slice0(s.runs.off[r], s.runs.off[r + 1]), static_cast<int>(e.h),
@@ -571,6 +576,8 @@ class DitBlockFused : public ::testing::Test {
 
   static constexpr std::int64_t kTokens1024Max = 2 * 4096 + 2 * 4096;  // room for a 1024^2 step's x (any prompt)
   static constexpr std::int64_t kTokens1456 = 2 * 91 * 91 + 4096 + 16;
+  // Longest attention run at 1456^2 with a 4096-token prompt: latent rows + prompt (the other row is shorter).
+  static constexpr int kMaxSeq1456 = 91 * 91 + 4096;
 
   static std::unique_ptr<mi::weights::ModelIndex> index_;
   static std::unique_ptr<mi::runtime::StreamSet> streams_;
@@ -774,7 +781,7 @@ TEST_F(DitBlockFused, Speed1456With4096Tokens) {
   const std::vector<std::int64_t> lengths = {4096, 16};
   md::SkipSet skip22;
   skip22.set(22);
-  Acts a(*arena_, kTokens1456);
+  Acts a(*arena_, kTokens1456, kMaxSeq1456);
   const StepRuns runs = make_runs(hw, lengths, {md::SkipSet{}, skip22}, a.cu_pool);
   ASSERT_EQ(runs.total, kTokens1456);
   for (std::size_t r = 0; r < 2; ++r) {
@@ -847,7 +854,7 @@ TEST_F(DitBlockFused, AttentionTileSweep) {
   mi::runtime::StackScope scope(*arena_);
   const std::int64_t grid = 91, hw = grid * grid;
   const std::vector<std::int64_t> lengths = {4096, 16};
-  Acts a(*arena_, kTokens1456);
+  Acts a(*arena_, kTokens1456, kMaxSeq1456);
   const StepRuns runs = make_runs(hw, lengths, {md::SkipSet{}, md::SkipSet{}}, a.cu_pool);
   for (std::size_t r = 0; r < 2; ++r) {
     mi::kernels::moss_rope_table(a.rope.slice0(runs.off[r], runs.off[r + 1]), static_cast<int>(grid), static_cast<int>(grid),

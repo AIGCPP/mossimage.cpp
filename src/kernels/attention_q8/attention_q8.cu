@@ -175,7 +175,9 @@ bool turing_q8_kernel() { return kernels::sm75::turing() && !kernels::sm70::volt
 }  // namespace
 
 bool supported(Variant v) {
-  if (turing_q8_kernel()) return v == Variant::kInt8Fp16 || v == Variant::kInt8Fp16F32Acc;
+  if (turing_q8_kernel()) {
+    return v == Variant::kInt8Fp16 || v == Variant::kInt8Fp16F32Acc;
+  }
   int device = 0;
   MI_CUDA_CHECK(cudaGetDevice(&device));
   return support(device, v) == Support::kOk;
@@ -241,6 +243,10 @@ void attention_q8(const Options& o, const Tensor& q, const Tensor& k, const Tens
   require(max_seqlen > 0, "max_seqlen must be positive");
   require(std::isfinite(scale) && scale > 0, "scale must be finite and positive");
   if (turing) {  // the same operand contract as the sm_80 kernels; its own workspace layout
+    if (varlen_debug_checks()) {
+      validate_cu_seqlens(cu_seqlens_q, max_seqlen, total_q, stream, "attention_q8(cu_seqlens_q)");
+      validate_cu_seqlens(cu_seqlens_k, max_seqlen, total_k, stream, "attention_q8(cu_seqlens_k)");
+    }
     const std::size_t need = kernels::sm75::q8_workspace_bytes(total_q, total_k, static_cast<int>(heads),
                                                                static_cast<int>(kv_heads));
     require(total_q == 0 || (workspace != nullptr && reinterpret_cast<std::uintptr_t>(workspace) % kAlign == 0 &&

@@ -17,6 +17,7 @@
 #include "kernels/basic/elementwise.h"
 #include "kernels/basic/norm.h"
 #include "kernels/basic/rope.h"
+#include "kernels/sm70/sm70.h"
 #include "kernels/sm75/sm75.h"
 #include "models/lora/lora_merge_device.h"
 #include "models/moss_dit/dit_kernels.h"
@@ -152,7 +153,9 @@ struct MossDit::Activations {
     rope = p.tensor(DType::kBF16, {rope_rows, kernels::kMossRopeDim});
     cu_seqlens = p.tensor(DType::kI32, {cu_pool_ints(rows)});
     if (slots > 0) cu_seqlens_k = p.tensor(DType::kI32, {cu_pool_ints(rows)});
-    lse_bytes = attention::flash_fwd_workspace_bytes(tokens, kHeads);
+    // A run with reference slots reads len_k = own tokens + slots, so the fp32 attention scratch needs a sequence
+    // bound that includes the slots (max_len <= tokens, hence tokens + slots is a safe upper bound).
+    lse_bytes = attention::flash_fwd_workspace_bytes(tokens, kHeads, static_cast<int>(tokens + slots));
     lse = p.bytes(lse_bytes);
     if (step) {
       mod = p.tensor(DType::kBF16, {6 * kDim});
@@ -1033,8 +1036,9 @@ QuantBlockBuffers quant_buffers(StackPlan& plan, const ComputeConfig& config, st
   if (q8_bytes > 0) qa.attn_workspace = plan.bytes(q8_bytes);
   if (config.lora_rank > 0) {
     qa.lora = side_branches;
-    qa.lora_t = plan.tensor(DType::kBF16, {total, config.lora_rank});
-    qa.lora_workspace_bytes = lora::t_workspace_bytes(total, config.lora_rank);
+    qa.lora_t = plan.tensor((kernels::sm75::turing() && !kernels::sm70::volta()) ? DType::kF32 : DType::kBF16,
+                            {total, config.lora_rank});
+    qa.lora_workspace_bytes = lora::t_workspace_bytes(total, kFfnDim, config.lora_rank);
     qa.lora_workspace = plan.bytes(qa.lora_workspace_bytes);
   }
   qa.int4_via_int8 = config.int4_via_int8;
@@ -1050,6 +1054,13 @@ QuantBlockBuffers quant_buffers(StackPlan& plan, const ComputeConfig& config, st
       qa.nvfp4_scratch_bytes = lora::delta_scratch_bytes(total, config.lora_rank, config.nvfp4_delta_cols);
       qa.nvfp4_scratch = plan.bytes(qa.nvfp4_scratch_bytes);
     }
+  }
+  if (config.lora_rank > 0 && kernels::sm75::turing() && !kernels::sm70::volta()) {
+    const std::int64_t cols = 2 * kFfnDim;  // the widest site (ffn_up_gate)
+    qa.sm75_base = plan.tensor(DType::kBF16, {kSm75LoraChunk, cols});
+    qa.sm75_delta = plan.tensor(DType::kBF16, {kSm75LoraChunk, cols});
+    qa.sm75_scratch_bytes = lora::delta_scratch_bytes(kSm75LoraChunk, config.lora_rank, cols, /*f32_out=*/true);
+    qa.sm75_scratch = plan.bytes(qa.sm75_scratch_bytes);
   }
   return qa;
 }

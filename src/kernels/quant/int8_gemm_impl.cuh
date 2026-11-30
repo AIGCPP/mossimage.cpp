@@ -92,6 +92,20 @@ struct DequantFn {  // int8_gemm: y = dequant(acc) + bias, rounded to bf16 by th
   }
 };
 
+// The sm_75 LoRA side branch's fused epilogue: round the dequantised base to bf16 first (the GEMM's output dtype),
+// then add the bf16 delta in fp32 and round once. This is the same order as the DP4A epilogue and as a separate
+// add-back pass; it is also available on tensor-core Turing cards, whose CUTLASS kernel is 75-real only like the
+// LoRA site's other sm_75 kernels.
+template <class T>
+struct AddDeltaFn {
+  CUTLASS_DEVICE T operator()(T const& acc, T const& xs, T const& ws, T const& delta) const {
+    T out;
+    CUTLASS_PRAGMA_UNROLL
+    for (int i = 0; i < T::kElements; ++i) out[i] = add(rbf(mul(mul(acc[i], xs[i]), ws[i])), delta[i]);
+    return out;
+  }
+};
+
 template <class T>
 struct GatedResidualFn {  // residual + bf16(bf16(y) * gate), kernels::gated_residual's order on the bf16 linear
   CUTLASS_DEVICE T operator()(T const& acc, T const& xs, T const& ws, T const& bias, T const& gate,
@@ -289,8 +303,9 @@ struct Int8Gemm : cutlass::gemm::device::GemmUniversalBase<Kernel> {
 
 // The kernel: DefaultGemmWithVisitor (default_gemm_universal_with_visitor.h) with a B-operand permutation, without
 // the stream-K selection, in BandedSwizzle's tile order (GemmBase keeps CUTLASS's swizzle: only its Mma is used).
-// ArchTag/InstrShape default to the sm_80 16x8x32 INT8 MMA; the sm_75 kernel family (src/kernels/sm75/int8_gemm_sm75.cu)
-// instantiates the same template with arch::Sm75 and the 8x8x16 MMA.
+// ArchTag/InstrShape default to the sm_80 16x8x32 INT8 MMA. Tensor-core sm_75 instantiates the same template with
+// arch::Sm75 and GemmShape<8,8,16>; GTX 16xx (no tensor cores) uses the hand-written __dp4a kernels in
+// src/kernels/sm75/int8_gemm_sm75.cu instead.
 template <class Tile, class Callbacks, class PermuteB = cutlass::layout::NoPermute,
           class ArchTag = cutlass::arch::Sm80, class InstrShape = cutlass::gemm::GemmShape<16, 8, 32>>
 struct Int8Kernel {
@@ -326,6 +341,8 @@ struct Nodes {
 
   using Plain = EVT<Store<bf16>, EVT<Compute<DequantFn>, Accum, XScale, RowVec<float>, RowVec<bf16>>>;
   using Residual = cutlass::epilogue::threadblock::VisitorAuxLoad<ThreadMap, bf16, StrideD>;
+  // LoRA delta: the row stride comes from Residual's StrideD (ldd), not the column-broadcast RowVec.
+  using AddDelta = EVT<Store<bf16>, EVT<Compute<AddDeltaFn>, Accum, XScale, RowVec<float>, Residual>>;
   using GatedResidual = EVT<Store<bf16>, EVT<Compute<GatedResidualFn>, Accum, XScale, RowVec<float>, RowVec<bf16>,
                                              RowVec<bf16>, Residual>>;
   using SituGlu = EVT<Store<std::uint8_t>, EVT<SituGluNode, Accum, XScale, UpGateScaleBroadcast<ThreadMap>>>;
@@ -344,8 +361,9 @@ void check_output(const char* op, const char* name, const void* p, std::int64_t 
 void check_vector(const char* op, const char* name, const void* p, bool optional);
 
 Int8Tile resolve_tile(Int8Tile tile, const Problem& p);
-// sm_75 runs one tile (src/kernels/sm75/int8_gemm_sm75.cu, 64x128x64): a forced tile names an sm_80 instantiation and
-// is refused rather than ignored.
+// sm_75 runs its own tiles (CUTLASS m8n8k16 64x128x64 on tensor-core Turing, hand-written DP4A 64x32x128 on GTX
+// 16xx, both in src/kernels/sm75/int8_gemm_sm75.cu): a forced tile names an sm_80 CUTLASS instantiation and is
+// refused rather than ignored.
 void check_sm75_tile(const char* op, Int8Tile tile);
 
 void check_status(cutlass::Status status, const char* op, const char* stage);
