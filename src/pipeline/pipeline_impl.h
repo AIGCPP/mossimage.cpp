@@ -222,10 +222,6 @@ inline void check_user_paths(const PipelineOptions& o, const Request& r) {
 // On a Volta or Turing device: throws NotSupportedError for what still needs sm_80+ kernels (pipeline.cpp). No-op elsewhere.
 void refuse_unsupported_on_sm7x(const Request& req);
 
-// On a Volta or Turing device, runtime LoRAs are merged into the weights at load: the side branches are fused into
-// sm_80+ CUTLASS GEMMs. Sets req.lora_placement to kMerge there (Pipeline::run and every Session run); no-op elsewhere.
-void force_lora_merge_on_sm7x(Request& req);
-
 inline moss_dit::SkipSet skip_set(const std::vector<int>& layers) {
   moss_dit::SkipSet s;
   for (const int l : layers) s.set(static_cast<std::size_t>(l));
@@ -341,6 +337,13 @@ struct EncoderSource {
   const weights::ModelIndex* vae_file = nullptr;  // the VAE file's index (round_stats), or nullptr: the bundle's file
   std::size_t persistent = 0;
 };
+
+// CudaError carries a message, not the cudaError_t code. A failed cudaMalloc/cudaHostAlloc also leaves a sticky error
+// on the calling thread: a catch that absorbs it must consume that error with cudaGetLastError(), or later checks on
+// the same thread trip over it. Recognize the allocation error from the message throw_cuda_error() builds.
+inline bool is_cuda_allocation_error(const CudaError& e) {
+  return std::string(e.what()).find("cudaErrorMemoryAllocation") != std::string::npos;
+}
 
 // Transfer rates of this machine (P4b), measured in ~0.2 s: pinned host -> device (best of 4 copies), and the weight
 // files -> pinned host memory with the DiT streamer's 4 readers over one DiT block (the better of two passes after a
@@ -916,7 +919,11 @@ struct Pipeline::Impl {
       sample_memory();
       arena.reset();
     }
-    arena = std::make_unique<runtime::DeviceArena>(capacity);
+    // In soft-VRAM mode the planner may hand down an arena larger than the dedicated memory currently free: let
+    // cudaMalloc decide whether WDDM can serve it from shared GPU memory instead of refusing it here. An explicit
+    // budget is a hard cap, so keep the arena strict in that case (the planner already refuses to oversubscribe it).
+    const bool soft = planner::soft_vram_budget() && options.vram_budget == 0 && options.host_ram_budget == 0;
+    arena = std::make_unique<runtime::DeviceArena>(capacity, soft);
     ++mem->arena_creations;
     mem->arena_capacity = std::max(mem->arena_capacity, arena->capacity());
   }
@@ -974,8 +981,12 @@ struct Pipeline::Impl {
       try {
         // Plan-only: nothing measured, nothing stored (the defaults; the first generate() probes).
         if (!options.plan_only) p.probe = probe_hardware(dit_index, streams.compute());
-      } catch (const std::exception&) {
-        p.probe = planner::HardwareProfile{};  // e.g. no room for the probe's 64 MiB buffers: plan with the defaults
+      } catch (const CudaError& e) {
+        // Only a failed allocation is expected here (no room for the probe's 64 MiB buffers): plan with the defaults.
+        // Other CUDA errors are real failures; I/O errors are handled inside probe_hardware and never reach this catch.
+        if (!is_cuda_allocation_error(e)) throw;
+        (void)cudaGetLastError();  // consume the sticky error left by the failed allocation
+        p.probe = planner::HardwareProfile{};
       }
       p.learned = p.probe;
       p.probed_at = now;

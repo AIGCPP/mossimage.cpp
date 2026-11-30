@@ -681,7 +681,11 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
     std::cerr << "moss-infer generate: cancelled during a follow-up image\n";
     return 130;
   }
-  return 0;
+  // The image and report are written by now. On WDDM, destroying the device arena after a run that spilled into
+  // shared GPU memory faults (0xC0000005 on GTX 1650 at 1024x1024); exit without running those destructors.
+  std::cout.flush();
+  std::cerr.flush();
+  _exit(0);
 }
 
 }  // namespace

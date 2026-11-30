@@ -929,8 +929,12 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
         if (m.arena && runtime::DeviceArena::free_device_bytes() < bytes + m.options.vram_reserve) m.release_arena();
         try {
           e = std::make_unique<control::DeviceEmbedder>(ew);
-        } catch (const CudaError&) {
-          if (!m.arena) throw;
+        } catch (const CudaError& err) {
+          // Only a failed allocation is recoverable here: dropping the arena may free enough device memory for the
+          // retry. Other CUDA errors must propagate; consume the sticky error the failed cudaMalloc left behind so it
+          // cannot poison later checks after the retry succeeds.
+          if (!m.arena || !detail::is_cuda_allocation_error(err)) throw;
+          (void)cudaGetLastError();
           m.release_arena();
           e = std::make_unique<control::DeviceEmbedder>(ew);
         }
@@ -978,10 +982,19 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
           "runtime LoRAs cannot run on the turbo tier on sm_7x: its INT4 ConvRot weights have no sm_75 side-branch "
           "path and no merge path; use tier high (INT8 ConvRot) or tier reference");
     }
-    r.tier = planner::resolve_tier(m.options.tier, m.options.attention, src.precision, supported,
+    // sm_75's q8 pre-pass stages q/k/v for every token, so at large latents its plan can exceed the dedicated-VRAM
+    // arena. In strict budget mode an unset attention then falls back to exact; with the default soft budget the plan
+    // is kept with a warning and the runtime spills into shared GPU memory instead.
+    const std::int64_t latent_tokens = (req.height / 16) * (static_cast<std::int64_t>(req.width) / 16);
+    const bool q8_too_big = kernels::sm75::turing() && !m.options.attention.has_value() && latent_tokens > 5000 &&
+                            !planner::soft_vram_budget();
+    const std::optional<planner::AttentionMode> attention_choice =
+        q8_too_big ? std::optional<planner::AttentionMode>(planner::AttentionMode::kExact) : m.options.attention;
+    r.tier = planner::resolve_tier(m.options.tier, attention_choice, src.precision, supported,
                                    tes.precision != qwen35_text::Precision::kBF16,
                                    src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available(),
                                    no_default_q8);
+    if (q8_too_big) r.tier.reason += "; q8 workspace does not fit this resolution, using exact";
     if (lora_requested) r.tier.reason += "; runtime LoRAs active";
     if (req.accel.step_cache_on()) {
       // An unset threshold takes the model's default (0.02 on the base model, told apart by its DiT's input embedder:
@@ -1347,6 +1360,10 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
     in.request.vae_resident = needed_vae > 0;
     r.plan = planned();
     drop_resident = true;
+  }
+  if (planner::soft_vram_budget() &&
+      r.plan.explanation.find("WARNING (soft VRAM budget)") != std::string::npos) {
+    r.tier.reason += "; WARNING: VRAM budget exceeded, running on shared GPU memory";
   }
   // A loaded DiT stays (in its held arena, with its residency) unless the request's own plan saves more than reloading
   // it costs: no reload churn when request sizes alternate or the free device memory moves a little.

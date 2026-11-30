@@ -1,12 +1,16 @@
 #include "planner/planner.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -144,7 +148,30 @@ class Planner {
     for (const Candidate& c : all) {
       if (c.device() <= cap_ && c.host_without_cache + kCacheFloor <= host_limit_ && pin_room(c)) feasible.push_back(&c);
     }
-    if (feasible.empty()) throw_budget_error(all);
+    if (feasible.empty()) {
+      // The soft budget is a last resort that lets WDDM oversubscribe dedicated VRAM into shared GPU memory. It must
+      // not silently override the caller's explicit limits, and it cannot fix a host-RAM shortfall (shared GPU memory
+      // is system RAM, so spilling only makes that worse). Only fall back when no explicit budget was given and the
+      // lean candidate still fits the hard host limit; otherwise report the real BudgetError.
+      const bool explicit_budget = in_.budgets.vram_budget != 0 || in_.budgets.host_budget != 0;
+      const Candidate* lean = &all.front();
+      for (const Candidate& c : all) {
+        if (std::make_pair(c.device(), c.host_without_cache) <
+            std::make_pair(lean->device(), lean->host_without_cache)) {
+          lean = &c;
+        }
+      }
+      const bool host_ok = lean->host_without_cache + kCacheFloor <= host_limit_;
+      if (!soft_vram_budget() || explicit_budget || !host_ok) throw_budget_error(all);
+      // Diagnostic only: keep the leanest configuration and let CUDA fall back to shared GPU memory.
+      ExecutionPlan p = make_plan(*lean, all);
+      p.explanation +=
+          "\nWARNING (soft VRAM budget): no configuration fits the dedicated-VRAM budget; running the leanest plan "
+          "anyway. Its " + gib(lean->device()) + " arena is " + gib(sat_sub(lean->device(), cap_)) + " over the " + gib(cap_) +
+          " cap. CUDA will spill into shared GPU memory (system RAM): expect heavy stalls and possible instability. "
+          "Set MI_SOFT_VRAM_BUDGET=0 for the strict budget.";
+      return p;
+    }
     const Candidate* best = *std::min_element(feasible.begin(), feasible.end(),
                                               [&](const Candidate* a, const Candidate* b) { return rank(*a) < rank(*b); });
     return make_plan(*best, all);
@@ -784,6 +811,58 @@ void dit_shapes(const weights::ModelIndex& index, ModelShapes& s) {
 
 }  // namespace
 
+// By default, return the leanest plan with a warning instead of throwing when nothing fits the dedicated-VRAM budget
+// (and no explicit budget is set); the runtime may then spill into shared GPU memory. MI_SOFT_VRAM_BUDGET=0 restores
+// the strict budget.
+namespace {
+// -1: no override (follow the environment), 0: strict, 1: soft. Atomic: set_soft_vram_budget() (tests) may be called
+// while another thread reads soft_vram_budget() during planning.
+std::atomic<int> g_soft_vram_override{-1};
+
+bool ascii_iequal(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+  }
+  return true;
+}
+
+// Trim surrounding whitespace, then require a full-token match; anything else falls back to the default with a warning
+// rather than being read as "enabled" from its first character (e.g. "off", "false" or "2"). An empty/blank value is
+// the one exception: it is strict, matching the pre-round-1 e[0]=='\0' behavior. Defaulting a blank to soft could
+// silently oversubscribe a 4 GiB card into shared GPU memory.
+std::optional<bool> parse_soft_vram_value(std::string_view v) {
+  constexpr std::string_view kWhitespace = " \t\n\r\f\v";
+  const std::size_t first = v.find_first_not_of(kWhitespace);
+  if (first == std::string_view::npos) return false;  // empty/blank: strict, never default to soft
+  const std::size_t last = v.find_last_not_of(kWhitespace);
+  v = v.substr(first, last - first + 1);
+  if (ascii_iequal(v, "0") || ascii_iequal(v, "off") || ascii_iequal(v, "false")) return false;
+  if (ascii_iequal(v, "1") || ascii_iequal(v, "on") || ascii_iequal(v, "true")) return true;
+  return std::nullopt;
+}
+}  // namespace
+
+bool soft_vram_budget() {
+  const int override = g_soft_vram_override.load(std::memory_order_relaxed);
+  if (override >= 0) return override != 0;
+  static const bool enabled = [] {
+    const char* e = std::getenv("MI_SOFT_VRAM_BUDGET");
+    if (e == nullptr) return true;  // unset: soft, so WDDM can spill into shared GPU memory
+    const std::optional<bool> v = parse_soft_vram_value(e);
+    if (!v) {
+      std::fprintf(stderr,
+                   "WARNING: ignoring invalid MI_SOFT_VRAM_BUDGET=\"%s\" (expected 0/1/true/false/on/off); using the "
+                   "default (soft VRAM budget).\n",
+                   e);
+      return true;
+    }
+    return *v;
+  }();
+  return enabled;
+}
+void set_soft_vram_budget(bool enabled) { g_soft_vram_override.store(enabled ? 1 : 0, std::memory_order_relaxed); }
+
 const char* mode_name(Mode mode) {
   switch (mode) {
     case Mode::kMinMemory: return "min_memory";
@@ -928,7 +1007,8 @@ TierDecision resolve_tier(Tier requested, std::optional<AttentionMode> attention
     return d;
   }
   // High and Turbo: the tier's default attention (kTierAttention) unless the caller gave one; never a silent fallback
-  // (exact_when_no_q8 makes the absence explicit in the reason instead: sm_7x has no default 8-bit attention kernel).
+  // (exact_when_no_q8 makes the absence explicit in the reason instead: sm_70/Volta has no 8-bit attention kernel;
+  //  Turing/sm_75 has q8_fp16).
   const char* const tier = requested == Tier::kTurbo ? "turbo" : "high";
   if (attention) {
     d.attention = *attention;
