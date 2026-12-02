@@ -466,6 +466,8 @@ Tensor VisionEncoder::encode(const std::vector<Prepared>& images, runtime::Devic
     linear("merger.linear_fc2", fc1, out);
     MI_CUDA_CHECK(cudaStreamSynchronize(stream));
   } catch (...) {
+    // Wait for queued work on `stream` before rolling back the arena and destroying host buffers.
+    (void)cudaStreamSynchronize(stream);
     arena.rollback(mark);
     throw;
   }
