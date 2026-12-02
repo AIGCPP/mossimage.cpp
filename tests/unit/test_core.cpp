@@ -24,6 +24,27 @@ TEST(Tensor, ViewsAndSlices) {
   EXPECT_EQ(t.describe(), "f32[2, 3, 4] cpu");
 }
 
+TEST(CudaCheck, ErrorPreservesCodeAndClassifiesStickyErrors) {
+  const mi::CudaError plain("plain");
+  EXPECT_EQ(plain.code(), cudaErrorUnknown);
+  const mi::CudaError oom(cudaErrorMemoryAllocation, "oom");
+  EXPECT_EQ(oom.code(), cudaErrorMemoryAllocation);
+  try {
+    mi::throw_cuda_error(cudaErrorIllegalAddress, "op()", "f.cu", 42);
+    FAIL() << "expected CudaError";
+  } catch (const mi::CudaError& e) {
+    EXPECT_EQ(e.code(), cudaErrorIllegalAddress);
+    EXPECT_TRUE(mi::is_sticky_cuda_error(e.code()));
+    EXPECT_NE(std::string(e.what()).find("f.cu:42"), std::string::npos);
+  }
+  EXPECT_FALSE(mi::is_sticky_cuda_error(cudaSuccess));
+  EXPECT_FALSE(mi::is_sticky_cuda_error(cudaErrorMemoryAllocation));
+  EXPECT_FALSE(mi::is_sticky_cuda_error(cudaErrorInvalidValue));
+  EXPECT_TRUE(mi::is_sticky_cuda_error(cudaErrorLaunchFailure));
+  EXPECT_TRUE(mi::is_sticky_cuda_error(cudaErrorDevicesUnavailable));
+  EXPECT_TRUE(mi::is_sticky_cuda_error(cudaErrorContextIsDestroyed));
+}
+
 TEST(GpuDeviceBuffer, RoundTrip) {
   std::vector<int> in{1, 2, 3, 4}, out(4);
   mi::DeviceBuffer buf(sizeof(int) * 4);

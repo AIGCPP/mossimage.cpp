@@ -12,8 +12,19 @@
 namespace mi {
 
 struct CudaError : std::runtime_error {
-  using std::runtime_error::runtime_error;
+  explicit CudaError(const std::string& msg) : std::runtime_error(msg) {}
+  explicit CudaError(const char* msg) : std::runtime_error(msg) {}
+  CudaError(cudaError_t code, const std::string& msg) : std::runtime_error(msg), code_(code) {}
+
+  cudaError_t code() const noexcept { return code_; }
+
+ private:
+  cudaError_t code_ = cudaErrorUnknown;
 };
+
+// True for sticky / context-destroying CUDA runtime errors from which the current process context cannot recover
+// (illegal memory access, launch failure, device reset/loss).
+bool is_sticky_cuda_error(cudaError_t err) noexcept;
 
 [[noreturn]] void throw_cuda_error(cudaError_t err, const char* expr, const char* file, int line);
 
