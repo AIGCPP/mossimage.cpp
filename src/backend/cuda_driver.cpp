@@ -147,6 +147,12 @@ const Nvml& nvml() {
   return n;
 }
 
+std::string error_text(const Driver& d, CUresult r) {
+  const char* name = nullptr;
+  if (d.error_name != nullptr && d.error_name(r, &name) == CUDA_SUCCESS && name != nullptr) return name;
+  return "CUresult " + std::to_string(static_cast<int>(r));
+}
+
 }  // namespace
 
 std::optional<MemoryInfo> nvml_memory_info(const char* pci_bus_id) {
@@ -197,13 +203,18 @@ std::optional<std::vector<DriverDevice>> driver_devices() {
     DriverDevice r;
     std::size_t total = 0;
     int integrated = 0;
-    if (d.device_get(&dev, i) != CUDA_SUCCESS || d.device_name(name, static_cast<int>(sizeof(name)), dev) != CUDA_SUCCESS ||
-        d.device_attribute(&r.cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) != CUDA_SUCCESS ||
-        d.device_attribute(&r.cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) != CUDA_SUCCESS ||
-        d.device_attribute(&r.multiprocessors, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev) != CUDA_SUCCESS ||
-        d.device_attribute(&integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, dev) != CUDA_SUCCESS ||
-        d.device_total_mem(&total, dev) != CUDA_SUCCESS) {
-      return std::nullopt;
+    CUresult st = d.device_get(&dev, i);
+    if (st == CUDA_SUCCESS) st = d.device_name(name, static_cast<int>(sizeof(name)), dev);
+    if (st == CUDA_SUCCESS) st = d.device_attribute(&r.cc_major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev);
+    if (st == CUDA_SUCCESS) st = d.device_attribute(&r.cc_minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev);
+    if (st == CUDA_SUCCESS) st = d.device_attribute(&r.multiprocessors, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, dev);
+    if (st == CUDA_SUCCESS) st = d.device_attribute(&integrated, CU_DEVICE_ATTRIBUTE_INTEGRATED, dev);
+    if (st == CUDA_SUCCESS) st = d.device_total_mem(&total, dev);
+    if (st != CUDA_SUCCESS) {
+      // Leave the failing device in place as unavailable instead of discarding every healthy GPU on the host.
+      r.error = error_text(d, st);
+      out.push_back(std::move(r));
+      continue;
     }
     r.name = name;
     r.integrated = integrated != 0;
@@ -250,12 +261,6 @@ std::optional<void*> current_context() {
 }
 
 namespace {
-
-std::string error_text(const Driver& d, CUresult r) {
-  const char* name = nullptr;
-  if (d.error_name != nullptr && d.error_name(r, &name) == CUDA_SUCCESS && name != nullptr) return name;
-  return "CUresult " + std::to_string(static_cast<int>(r));
-}
 
 CUdeviceptr device_address(const void* p) { return static_cast<CUdeviceptr>(reinterpret_cast<std::uintptr_t>(p)); }
 

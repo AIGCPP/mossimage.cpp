@@ -27,6 +27,7 @@ struct DriverDevice {
   bool integrated = false;
   std::uint64_t total_bytes = 0;
   std::string pci_bus_id;  // "0000:01:00.0"; empty if unavailable
+  std::string error;       // non-empty when this device's properties could not be queried
 };
 
 // Every device the driver sees (driver API: cuDeviceGetCount and attribute queries, no context). The probe uses it

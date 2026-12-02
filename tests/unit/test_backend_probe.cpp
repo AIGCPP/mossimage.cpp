@@ -211,6 +211,18 @@ TEST(BackendProbe, OldDriverStillRecommendsItsFlavour) {
   EXPECT_NE(r.reason.find("recommended flavour cu12"), std::string::npos) << r.reason;
 
   EXPECT_EQ(old_driver({turing}).recommended, Flavour::kNone);  // still needs a device the flavours can run on
+
+  // One broken GPU (e.g. Xid / MIG isolation) stays marked unavailable without dropping the healthy devices.
+  mi::backend::DriverDevice broken;
+  broken.error = "CUDA_ERROR_UNKNOWN";
+  const ProbeResult partial = old_driver({broken, ada});
+  ASSERT_EQ(partial.devices.size(), 2u);
+  EXPECT_EQ(partial.devices[0].index, 0);
+  EXPECT_FALSE(partial.devices[0].supported);
+  EXPECT_NE(partial.devices[0].reason.find("CUDA_ERROR_UNKNOWN"), std::string::npos) << partial.devices[0].reason;
+  EXPECT_EQ(partial.devices[1].index, 1);
+  EXPECT_EQ(partial.devices[1].name, "synthetic sm_89");
+  EXPECT_EQ(partial.recommended, Flavour::kCuda12);
 }
 
 TEST(BackendProbe, BuildIdentity) {
