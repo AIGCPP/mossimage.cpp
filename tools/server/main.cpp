@@ -1468,6 +1468,8 @@ class Server {
   };
   static constexpr std::chrono::seconds kScratchUnnamedLifetime{60};
   static constexpr std::uint64_t kMaxScratchBytes = std::uint64_t{1} << 34;  // per region, and all of them together
+  static constexpr std::size_t kMaxScratchRegions = 64;
+  static constexpr std::size_t kMaxSessionQueueDepth = 256;
 
   // The open run as the worker sees it: the region, and the engine's staging views and their offsets in the region.
   struct RunState {
@@ -1539,6 +1541,10 @@ class Server {
     t->run = std::move(run);
     {
       const std::lock_guard<std::mutex> lock(s.mu);
+      if (s.queue.size() >= kMaxSessionQueueDepth) {
+        throw RequestError("busy", "too many queued session calls (" + std::to_string(kMaxSessionQueueDepth) +
+                                       "); wait for pending calls or cancel them");
+      }
       s.queue.push_back(std::move(t));
     }
     s.cv.notify_all();
@@ -1760,9 +1766,14 @@ class Server {
     return enqueue(id, SessionTask::Kind::kCall, [&s, n = static_cast<std::size_t>(*bytes)] {
       {
         const std::lock_guard<std::mutex> lock(s.mu);
-        std::uint64_t held = 0;
+        expire_scratch(s);
+        if (s.scratch.size() >= kMaxScratchRegions) {
+          throw RequestError("out_of_memory", "the session already holds " + std::to_string(kMaxScratchRegions) +
+                                                  " scratch regions; shm_free some first");
+        }
+        std::uint64_t held = s.run_region != nullptr ? s.run_region->payload_bytes() : 0;
         for (const auto& [name, r] : s.scratch) held += r.region->payload_bytes();
-        if (held + n > kMaxScratchBytes) {
+        if (held > kMaxScratchBytes || n > kMaxScratchBytes - held) {
           throw RequestError("out_of_memory", "the session's scratch regions would hold more than " +
                                                   std::to_string(kMaxScratchBytes >> 30) + " GiB (" +
                                                   std::to_string(held >> 20) + " MiB held); shm_free some first");
