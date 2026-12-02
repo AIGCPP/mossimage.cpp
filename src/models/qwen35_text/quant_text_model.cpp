@@ -4,9 +4,11 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <utility>
 
+#include "weights/file_reader.h"
 #include "weights/quant/quant_codec.h"
 
 namespace mi::qwen35_text {
@@ -17,8 +19,8 @@ namespace {
 constexpr int kConvRotGroup = 256;  // the activation rotate kernels' group
 constexpr const char* kEmbed = "language_model.embed_tokens";
 
-std::vector<float> read_f32(const quant::QuantModel& m, const weights::IndexedTensor& t) {
-  const std::vector<std::byte> raw = quant::read_tensor(m, t);
+std::vector<float> read_f32(const weights::FileReader& reader, const weights::IndexedTensor& t) {
+  const std::vector<std::byte> raw = quant::read_tensor(reader, t);
   std::vector<float> v(raw.size() / sizeof(float));
   std::memcpy(v.data(), raw.data(), v.size() * sizeof(float));
   return v;
@@ -56,6 +58,13 @@ QuantTextModel::QuantTextModel(const std::filesystem::path& path)
     g.tensors.push_back(std::move(t));
   };
 
+  std::vector<std::unique_ptr<weights::FileReader>> readers(model_.files.size());
+  auto reader_for = [&](std::uint32_t file) -> const weights::FileReader& {
+    std::unique_ptr<weights::FileReader>& slot = readers.at(file);
+    if (!slot) slot = std::make_unique<weights::FileReader>(model_.file_path(file));
+    return *slot;
+  };
+
   bool any_int8 = false, any_grouped = false;
   for (const quant::QuantLinear& l : model_.linears) {
     if (l.name == kEmbed) {
@@ -73,7 +82,7 @@ QuantTextModel::QuantTextModel(const std::filesystem::path& path)
       put(renamed(l.weight, l.name + ".weight"));
     } else if (l.encoding == quant::Encoding::kRaw && convrot256) {
       info.kind = LinearInfo::Kind::kInt8;
-      const std::vector<float> s = read_f32(model_, *l.scale);
+      const std::vector<float> s = read_f32(reader_for(l.scale->file), *l.scale);
       if (!quant::valid_scales(s.data(), l.n)) fail("'" + l.name + "': weight_scale holds a value that is not finite and > 0");
       put(renamed(l.weight, l.name + ".weight"));
       weights::IndexedTensor st = renamed(*l.scale, l.name + ".weight_scale");
@@ -85,7 +94,7 @@ QuantTextModel::QuantTextModel(const std::filesystem::path& path)
       info.bits = l.encoding == quant::Encoding::kW6A8 ? 6 : 4;
       info.group = l.quant_group;
       info.codebook = l.codebook.has_value();
-      const std::vector<float> s = read_f32(model_, *l.s_channel);
+      const std::vector<float> s = read_f32(reader_for(l.s_channel->file), *l.s_channel);
       if (!quant::valid_scales(s.data(), l.n)) fail("'" + l.name + "': weight_s_channel holds a value that is not finite and > 0");
       put(renamed(l.weight, l.name + ".weight"));
       put(renamed(*l.s_rel, l.name + ".weight_s_rel"));
@@ -93,7 +102,7 @@ QuantTextModel::QuantTextModel(const std::filesystem::path& path)
       sc.shape = {l.n};
       put(std::move(sc));
       if (l.codebook) {
-        for (float v : read_f32(model_, *l.codebook)) {
+        for (float v : read_f32(reader_for(l.codebook->file), *l.codebook)) {
           if (!std::isfinite(v)) fail("'" + l.name + "': non-finite codebook entry");
         }
         put(renamed(*l.codebook, l.name + ".weight_codebook"));
@@ -111,7 +120,7 @@ QuantTextModel::QuantTextModel(const std::filesystem::path& path)
   for (const weights::IndexedTensor& t : model_.tensors) {
     if (t.dtype == weights::DType::kF32 && t.name.starts_with("language_model.layers.") &&
         weights::classify_tensor(weights::Component::kTextEncoder, t.name).group.starts_with("layers.")) {
-      bf16_.emplace(t.name, quant::read_tensor_bf16(model_, t));
+      bf16_.emplace(t.name, quant::read_tensor_bf16(reader_for(t.file), t));
       bf16_shapes_.emplace(t.name, t.shape);
       continue;
     }

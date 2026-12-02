@@ -266,8 +266,10 @@ void gather_embedding_rows_bf16(const QuantModel& model, const QuantLinear& tabl
 // linear_attn.norm.weight in F32; rounded, they equal the diffusers bf16 tensors bit for bit. Throws QuantError
 // for another dtype or a value that is (or rounds to) a NaN or infinity.
 std::vector<std::uint16_t> read_tensor_bf16(const QuantModel& model, const weights::IndexedTensor& t);
+std::vector<std::uint16_t> read_tensor_bf16(const weights::FileReader& reader, const weights::IndexedTensor& t);
 
 // Raw bytes of a tensor (whole or a slice as described by it).
 std::vector<std::byte> read_tensor(const QuantModel& model, const weights::IndexedTensor& t);
+std::vector<std::byte> read_tensor(const weights::FileReader& reader, const weights::IndexedTensor& t);
 
 }  // namespace mi::quant

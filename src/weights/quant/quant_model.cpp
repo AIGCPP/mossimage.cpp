@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -451,12 +452,34 @@ std::vector<fs::path> component_files(const fs::path& dir) {
   return files;
 }
 
-std::string read_config_text(const fs::path& path, const weights::TensorInfo& t) {
+// Lazily opens one FileReader per shard of a QuantModel. Single-threaded callers use get(); multi-threaded
+// callers pre-open the shards they need and read lock-free through get_opened() (FileReader::read_at is thread-safe).
+class ModelReaders {
+ public:
+  explicit ModelReaders(const QuantModel& model) : model_(model), readers_(model.files.size()) {}
+
+  const weights::FileReader& get(std::uint32_t file) {
+    std::unique_ptr<weights::FileReader>& slot = readers_.at(file);
+    if (!slot) slot = std::make_unique<weights::FileReader>(model_.file_path(file));
+    return *slot;
+  }
+
+  const weights::FileReader& get_opened(std::uint32_t file) const { return *readers_.at(file); }
+
+ private:
+  const QuantModel& model_;
+  std::vector<std::unique_ptr<weights::FileReader>> readers_;
+};
+
+std::string read_config_text(std::map<fs::path, weights::FileReader>& readers, const fs::path& path,
+                             const weights::TensorInfo& t) {
   if (t.dtype != DType::kU8 || t.shape.size() != 1 || t.nbytes == 0 || t.nbytes > kMaxConfigBytes) {
     throw weights::FormatError(path, t.name, "comfy_quant must be a U8 vector of 1.." + std::to_string(kMaxConfigBytes) + " bytes");
   }
+  auto it = readers.find(path);
+  if (it == readers.end()) it = readers.emplace(path, weights::FileReader(path)).first;
   std::string s(static_cast<std::size_t>(t.nbytes), '\0');
-  weights::FileReader(path).read_at(t.offset, s.data(), s.size());
+  it->second.read_at(t.offset, s.data(), s.size());
   return s;
 }
 
@@ -626,6 +649,7 @@ QuantModel open_quant_model_impl(const fs::path& path, std::optional<ModelKind> 
 
   // Configs of kept modules, keyed by canonical name.
   std::map<std::string, std::pair<Config, std::string>> configs;  // module -> (config, where it came from)
+  std::map<fs::path, weights::FileReader> config_readers;
   for (const PendingConfig& pc : pending) {
     const Canon c = canonical(model.kind, pc.module, true);
     if (!c.exclude.empty()) {
@@ -636,7 +660,7 @@ QuantModel open_quant_model_impl(const fs::path& path, std::optional<ModelKind> 
     if (pc.value) {
       v = *pc.value;
     } else {
-      const std::string text = read_config_text(pc.file, pc.tensor);
+      const std::string text = read_config_text(config_readers, pc.file, pc.tensor);
       try {
         v = json::parse(text, {.max_values = kMaxConfigValues});
       } catch (const json::ParseError& e) {
@@ -816,6 +840,7 @@ QuantIndex to_model_index(const QuantModel& model, const IndexOptions& options) 
     }
     g.tensors.push_back(std::move(t));
   };
+  ModelReaders readers(model);
   for (const QuantLinear& l : model.linears) {
     // Native INT4: the packed nibbles and per-row scales as stored (the same bytes decode_rows reads).
     // comfy-kitchen (every backend) runs convrot_w4a4 only with quant_group_size 64 (its default when absent), a
@@ -830,11 +855,11 @@ QuantIndex to_model_index(const QuantModel& model, const IndexOptions& options) 
     put(std::move(w));
     if (spec.format == QuantFormat::kNvfp4) {
       const std::int64_t sfk = l.k / kNvfp4Block;
-      const std::vector<std::byte> sf = read_tensor(model, *l.scale);
+      const std::vector<std::byte> sf = read_tensor(readers.get(l.scale->file), *l.scale);
       if (const char* why = nvfp4_scales_problem(reinterpret_cast<const std::uint8_t*>(sf.data()), l.n, sfk)) {
         fail("'" + l.name + "': nvfp4 weight_scale holds " + why);
       }
-      const std::vector<std::byte> s2 = read_tensor(model, *l.scale_2);
+      const std::vector<std::byte> s2 = read_tensor(readers.get(l.scale_2->file), *l.scale_2);
       float v;
       std::memcpy(&v, s2.data(), sizeof v);
       if (!valid_scales(&v, 1)) fail("'" + l.name + "': nvfp4 weight_scale_2 is not finite and > 0");
@@ -845,7 +870,7 @@ QuantIndex to_model_index(const QuantModel& model, const IndexOptions& options) 
       put(std::move(s));
     } else if (spec.quantized()) {
       IndexedTensor s = *l.scale;
-      const std::vector<std::byte> bytes = read_tensor(model, s);
+      const std::vector<std::byte> bytes = read_tensor(readers.get(s.file), s);
       std::vector<float> v(static_cast<std::size_t>(l.n));
       std::memcpy(v.data(), bytes.data(), v.size() * sizeof(float));
       if (!valid_scales(v.data(), l.n)) fail("'" + l.name + "': weight_scale holds a value that is not finite and > 0");
@@ -893,29 +918,33 @@ QuantIndex to_model_index(const QuantModel& model, const IndexOptions& options) 
 
 // ---- CPU decode --------------------------------------------------------------------------------------------
 
-std::vector<std::byte> read_tensor(const QuantModel& model, const IndexedTensor& t) {
+std::vector<std::byte> read_tensor(const weights::FileReader& reader, const IndexedTensor& t) {
   std::vector<std::byte> out(static_cast<std::size_t>(t.nbytes));
-  weights::FileReader(model.file_path(t.file)).read_at(t.offset, out.data(), out.size());
+  reader.read_at(t.offset, out.data(), out.size());
   return out;
+}
+
+std::vector<std::byte> read_tensor(const QuantModel& model, const IndexedTensor& t) {
+  return read_tensor(weights::FileReader(model.file_path(t.file)), t);
 }
 
 namespace {
 
 // Bytes of rows [r0, r0 + rows) of a row-major tensor.
-std::vector<std::byte> read_rows(const QuantModel& model, const IndexedTensor& t, std::int64_t r0, std::int64_t rows) {
-  return read_tensor(model, slice_rows(t, r0, rows));
+std::vector<std::byte> read_rows(const weights::FileReader& reader, const IndexedTensor& t, std::int64_t r0,
+                                 std::int64_t rows) {
+  return read_tensor(reader, slice_rows(t, r0, rows));
 }
 
-}  // namespace
-
-void decode_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row0, std::int64_t rows, std::int8_t* q,
-                 float* scale) {
+template <class GetReader>
+void decode_rows_with(GetReader&& reader_for, const QuantLinear& l, std::int64_t row0, std::int64_t rows,
+                      std::int8_t* q, float* scale) {
   if (!l.spec.quantized()) fail("linear '" + l.name + "' is not quantized");
   if (l.encoding == Encoding::kNvfp4Raw) fail("linear '" + l.name + "' is nvfp4, which has no INT8 grid (dequantize it instead)");
   if (row0 < 0 || rows < 0 || row0 + rows > l.n) fail("rows out of range for '" + l.name + "'");
   if (rows == 0) return;
   const auto n_elems = static_cast<std::size_t>(rows * l.k);
-  const std::vector<std::byte> w = read_rows(model, l.weight, row0, rows);
+  const std::vector<std::byte> w = read_rows(reader_for(l.weight.file), l.weight, row0, rows);
   const auto* wp = reinterpret_cast<const std::uint8_t*>(w.data());
   switch (l.encoding) {
     case Encoding::kRaw:
@@ -930,10 +959,10 @@ void decode_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row
       break;  // refused above (a GGUF linear's spec is bf16)
     case Encoding::kW4A8:
     case Encoding::kW6A8: {
-      const std::vector<std::byte> sr = read_rows(model, *l.s_rel, row0, rows);
+      const std::vector<std::byte> sr = read_rows(reader_for(l.s_rel->file), *l.s_rel, row0, rows);
       std::vector<float> cb;
       if (l.codebook) {
-        const std::vector<std::byte> raw = read_tensor(model, *l.codebook);
+        const std::vector<std::byte> raw = read_tensor(reader_for(l.codebook->file), *l.codebook);
         cb.resize(16);
         std::memcpy(cb.data(), raw.data(), 16 * sizeof(float));
         for (float v : cb) {
@@ -948,27 +977,43 @@ void decode_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row
     }
   }
   if (l.encoding == Encoding::kScalarScale) {
-    const std::vector<std::byte> s = read_tensor(model, *l.scale);
+    const std::vector<std::byte> s = read_tensor(reader_for(l.scale->file), *l.scale);
     float v;
     std::memcpy(&v, s.data(), sizeof v);
     std::fill(scale, scale + rows, v);
   } else {
     const IndexedTensor& st = (l.encoding == Encoding::kW4A8 || l.encoding == Encoding::kW6A8) ? *l.s_channel : *l.scale;
-    const std::vector<std::byte> s = read_rows(model, st, row0, rows);
+    const std::vector<std::byte> s = read_rows(reader_for(st.file), st, row0, rows);
     std::memcpy(scale, s.data(), static_cast<std::size_t>(rows) * sizeof(float));
   }
   if (!valid_scales(scale, rows)) fail("'" + l.name + "': a stored per-row scale is not finite and > 0");
 }
 
+}  // namespace
+
+void decode_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row0, std::int64_t rows, std::int8_t* q,
+                 float* scale) {
+  ModelReaders readers(model);
+  decode_rows_with([&](std::uint32_t f) -> const weights::FileReader& { return readers.get(f); }, l, row0, rows, q, scale);
+}
+
 void decode_linear(const QuantModel& model, const QuantLinear& l, std::int8_t* q, float* scale, int threads) {
   if (!l.spec.quantized()) fail("linear '" + l.name + "' is not quantized");
+  if (l.encoding == Encoding::kNvfp4Raw) fail("linear '" + l.name + "' is nvfp4, which has no INT8 grid (dequantize it instead)");
+  ModelReaders readers(model);
+  readers.get(l.weight.file);
+  if (l.s_rel) readers.get(l.s_rel->file);
+  if (l.codebook) readers.get(l.codebook->file);
+  if (l.scale) readers.get(l.scale->file);
+  if (l.s_channel) readers.get(l.s_channel->file);
   // Fixed chunks of rows keep each read a few MB and the work balanced across threads.
   const std::int64_t chunk = std::max<std::int64_t>(1, (std::int64_t{4} << 20) / std::max<std::int64_t>(1, l.k));
   const std::int64_t chunks = (l.n + chunk - 1) / chunk;
   parallel_for(chunks, threads, [&](std::int64_t b, std::int64_t e) {
     for (std::int64_t c = b; c < e; ++c) {
       const std::int64_t r0 = c * chunk, rows = std::min(chunk, l.n - r0);
-      decode_rows(model, l, r0, rows, q + r0 * l.k, scale + r0);
+      decode_rows_with([&](std::uint32_t f) -> const weights::FileReader& { return readers.get_opened(f); }, l, r0, rows,
+                       q + r0 * l.k, scale + r0);
     }
   });
 }
@@ -976,7 +1021,8 @@ void decode_linear(const QuantModel& model, const QuantLinear& l, std::int8_t* q
 void dequantize_linear_rows(const QuantModel& model, const QuantLinear& l, std::int64_t row0, std::int64_t rows, float* out) {
   if (!l.spec.quantized()) {
     if (row0 < 0 || rows < 0 || row0 + rows > l.n) fail("rows out of range for '" + l.name + "'");
-    const std::vector<std::byte> w = read_rows(model, l.weight, row0, rows);
+    ModelReaders readers(model);
+    const std::vector<std::byte> w = read_rows(readers.get(l.weight.file), l.weight, row0, rows);
     if (l.encoding == Encoding::kGguf) {
       weights::dequantize_gguf_rows(model.gguf_types.at(l.weight.name), w.data(), rows, l.k, out);
       return;
@@ -1004,11 +1050,12 @@ void dequantize_nvfp4_linear_rows(const QuantModel& model, const QuantLinear& l,
   if (row0 < 0 || rows < 0 || row0 + rows > l.n) fail("rows out of range for '" + l.name + "'");
   if (rows == 0) return;
   const std::int64_t sfk = l.k / kNvfp4Block;
-  const std::vector<std::byte> w = read_rows(model, l.weight, row0, rows);
+  ModelReaders readers(model);
+  const std::vector<std::byte> w = read_rows(readers.get(l.weight.file), l.weight, row0, rows);
   // The 128-row scale tiles covering the rows (each tile row is one contiguous run of the swizzled tensor).
   const std::int64_t t0 = row0 / 128, t1 = (row0 + rows + 127) / 128;
-  const std::vector<std::byte> sf = read_rows(model, *l.scale, t0 * 128, (t1 - t0) * 128);
-  const std::vector<std::byte> s2b = read_tensor(model, *l.scale_2);
+  const std::vector<std::byte> sf = read_rows(readers.get(l.scale->file), *l.scale, t0 * 128, (t1 - t0) * 128);
+  const std::vector<std::byte> s2b = read_tensor(readers.get(l.scale_2->file), *l.scale_2);
   float s2;
   std::memcpy(&s2, s2b.data(), sizeof s2);
   const auto* sfp = reinterpret_cast<const std::uint8_t*>(sf.data());
@@ -1026,25 +1073,27 @@ void gather_embedding_rows_bf16(const QuantModel& model, const QuantLinear& tabl
   const auto k = static_cast<std::size_t>(table.k);
   std::vector<std::int8_t> q(k);
   std::vector<float> row(k);
+  ModelReaders readers(model);
+  auto reader_for = [&](std::uint32_t f) -> const weights::FileReader& { return readers.get(f); };
   for (std::size_t i = 0; i < ids.size(); ++i) {
     const std::int64_t id = ids[i];
     if (id < 0 || id >= table.n) fail("'" + table.name + "': token id " + std::to_string(id) + " outside [0, " + std::to_string(table.n) + ")");
     std::uint16_t* dst = out + i * k;
     if (!table.spec.quantized()) {
-      const std::vector<std::byte> w = read_rows(model, table.weight, id, 1);
+      const std::vector<std::byte> w = read_rows(reader_for(table.weight.file), table.weight, id, 1);
       std::memcpy(dst, w.data(), k * sizeof(std::uint16_t));
       continue;
     }
     float s = 0;
-    decode_rows(model, table, id, 1, q.data(), &s);
+    decode_rows_with(reader_for, table, id, 1, q.data(), &s);
     dequantize_rows(q.data(), &s, 1, table.k, table.spec.format == QuantFormat::kInt8ConvRot ? table.spec.group : 0, row.data());
     for (std::size_t c = 0; c < k; ++c) dst[c] = float_to_bf16(row[c]);
   }
 }
 
-std::vector<std::uint16_t> read_tensor_bf16(const QuantModel& model, const IndexedTensor& t) {
+std::vector<std::uint16_t> read_tensor_bf16(const weights::FileReader& reader, const IndexedTensor& t) {
   if (t.dtype != DType::kBF16 && t.dtype != DType::kF32) fail("'" + t.name + "': expected BF16 or F32, got " + weights::dtype_name(t.dtype));
-  const std::vector<std::byte> raw = read_tensor(model, t);
+  const std::vector<std::byte> raw = read_tensor(reader, t);
   const std::size_t es = weights::dtype_size(t.dtype);
   std::vector<std::uint16_t> out(raw.size() / es);
   for (std::size_t i = 0; i < out.size(); ++i) {
@@ -1058,6 +1107,10 @@ std::vector<std::uint16_t> read_tensor_bf16(const QuantModel& model, const Index
     if (!std::isfinite(bf16_to_float(out[i]))) fail("'" + t.name + "' holds a value that is or rounds to a NaN or infinity in bf16");
   }
   return out;
+}
+
+std::vector<std::uint16_t> read_tensor_bf16(const QuantModel& model, const IndexedTensor& t) {
+  return read_tensor_bf16(weights::FileReader(model.file_path(t.file)), t);
 }
 
 }  // namespace mi::quant
