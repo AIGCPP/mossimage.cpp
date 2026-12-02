@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -120,15 +121,62 @@ bool cgroup_value(const std::filesystem::path& p, std::size_t& out, bool& unlimi
   return true;
 }
 
-// `key`'s value in a memory.stat file (0 when absent).
-std::size_t stat_value(const std::filesystem::path& p, const char* key) {
+std::size_t saturating_add(std::size_t a, std::size_t b) {
+  const std::size_t max = std::numeric_limits<std::size_t>::max();
+  return b > max - a ? max : a + b;
+}
+
+// Reclaimable file page cache from one read of memory.stat: active + inactive file LRU (shmem and unevictable pages
+// live on other lists and stay counted as used), minus dirty/writeback pages that need I/O before reclaim.
+std::size_t reclaimable_file_v2(const std::filesystem::path& p) {
   std::istringstream in(read_text(p));
   std::string k;
   unsigned long long v = 0;
+  std::size_t inactive = 0, active = 0, dirty = 0, writeback = 0;
   while (in >> k >> v) {
-    if (k == key) return static_cast<std::size_t>(v);
+    const auto n = static_cast<std::size_t>(v);
+    if (k == "inactive_file") inactive = n;
+    else if (k == "active_file") active = n;
+    else if (k == "file_dirty") dirty = n;
+    else if (k == "file_writeback") writeback = n;
   }
-  return 0;
+  const std::size_t file_lru = saturating_add(inactive, active);
+  const std::size_t pending = saturating_add(dirty, writeback);
+  return file_lru > pending ? file_lru - pending : 0;
+}
+
+std::size_t reclaimable_file_v1(const std::filesystem::path& p) {
+  std::istringstream in(read_text(p));
+  std::string k;
+  unsigned long long v = 0;
+  bool has_total = false;
+  std::size_t t_inactive = 0, t_active = 0, t_dirty = 0, t_writeback = 0;
+  std::size_t inactive = 0, active = 0, dirty = 0, writeback = 0;
+  while (in >> k >> v) {
+    const auto n = static_cast<std::size_t>(v);
+    if (k == "total_inactive_file") {
+      t_inactive = n;
+      has_total = true;
+    } else if (k == "total_active_file") {
+      t_active = n;
+      has_total = true;
+    } else if (k == "total_dirty") {
+      t_dirty = n;
+    } else if (k == "total_writeback") {
+      t_writeback = n;
+    } else if (k == "inactive_file") {
+      inactive = n;
+    } else if (k == "active_file") {
+      active = n;
+    } else if (k == "dirty") {
+      dirty = n;
+    } else if (k == "writeback") {
+      writeback = n;
+    }
+  }
+  const std::size_t file_lru = has_total ? saturating_add(t_inactive, t_active) : saturating_add(inactive, active);
+  const std::size_t pending = has_total ? saturating_add(t_dirty, t_writeback) : saturating_add(dirty, writeback);
+  return file_lru > pending ? file_lru - pending : 0;
 }
 
 // /proc/self/mountinfo escapes spaces, tabs, newlines and backslashes in paths as \ooo octal.
@@ -252,7 +300,7 @@ CgroupMemory cgroup_memory(std::string_view self_cgroup, std::string_view mounti
       if (!has_max && !has_high) return;
       if (!cgroup_value(dir / "memory.current", current, unused)) return;
       const std::size_t limit = has_max && has_high ? std::min(max, high) : has_max ? max : high;
-      consider(limit, current, stat_value(dir / "memory.stat", "inactive_file"));
+      consider(limit, current, reclaimable_file_v2(dir / "memory.stat"));
     });
   }
   if (!out.limited && have_v1) {
@@ -263,9 +311,7 @@ CgroupMemory cgroup_memory(std::string_view self_cgroup, std::string_view mounti
       // v1 reports "no limit" as a huge page-rounded number (2^63 - 4096 on x86-64): anything at or above 2^62 is none.
       if (!cgroup_value(dir / "memory.limit_in_bytes", limit, unlimited) || unlimited || limit >= (std::size_t{1} << 62)) return;
       if (!cgroup_value(dir / "memory.usage_in_bytes", usage, unused)) return;
-      std::size_t inactive = stat_value(dir / "memory.stat", "total_inactive_file");
-      if (inactive == 0) inactive = stat_value(dir / "memory.stat", "inactive_file");
-      consider(limit, usage, inactive);
+      consider(limit, usage, reclaimable_file_v1(dir / "memory.stat"));
     });
   }
   return out;

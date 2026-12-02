@@ -42,11 +42,13 @@ std::size_t host_available_bytes();
 // `mountinfo` /proc/self/mountinfo's. The cgroup directory is resolved through the mount that holds it (its root and
 // mount point: a container, or a namespace with the host's /sys/fs/cgroup bind-mounted, sees its own cgroup at the
 // mount point); a path that does not exist falls back to the mount point. cgroup v2 first: at the cgroup and every
-// ancestor up to the mount point, limit = min(memory.max, memory.high) and used = memory.current - inactive_file
-// (memory.stat; reclaimable page cache is not "used": kubelet's working-set rule); the tightest headroom (limit - used)
-// wins. No v2 limit (a hybrid host): cgroup v1's memory controller, with memory.limit_in_bytes (2^62 and above: none),
-// memory.usage_in_bytes and total_inactive_file. A limited cgroup's headroom is at least 1, so 0 never reads as
-// "unknown"; missing or malformed files count as no limit.
+// ancestor up to the mount point, limit = min(memory.max, memory.high) and used = memory.current - reclaimable_file
+// (memory.stat: inactive_file + active_file minus file_dirty + file_writeback, which excludes shmem and unevictable
+// pages so active model-file page cache does not look used while pinned/dirty memory stays counted); the tightest
+// headroom (limit - used) wins. No v2 limit (a hybrid host): cgroup v1's memory controller, with
+// memory.limit_in_bytes (2^62 and above: none), memory.usage_in_bytes and total_inactive_file + total_active_file
+// minus total_dirty + total_writeback (or the non-total keys when absent). A limited cgroup's headroom is at least 1,
+// so 0 never reads as "unknown"; missing or malformed files count as no limit.
 struct CgroupMemory {
   bool limited = false;
   std::size_t limit = 0;
