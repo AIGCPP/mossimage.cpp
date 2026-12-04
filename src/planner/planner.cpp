@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -762,7 +763,25 @@ void te_shapes(const weights::ModelIndex& index, ModelShapes& s) {
 // The DiT fields of ModelShapes from the transformer groups of `index`.
 void dit_shapes(const weights::ModelIndex& index, ModelShapes& s) {
   for (const weights::WeightGroup* g : index.groups_of(weights::Component::kTransformer)) {
-    const std::size_t bytes = static_cast<std::size_t>(g->total_bytes);
+    std::size_t bytes = static_cast<std::size_t>(g->total_bytes);
+    if (g->name == "globals" || g->name == "text_embedder") {
+      // Non-block INT8 linears are dequantized to bf16 at DiT load and their per-row scales are dropped.
+      std::unordered_set<std::string_view> quant_modules;
+      for (const weights::IndexedTensor& t : g->tensors) {
+        if (t.dtype == weights::DType::kI8 && t.name.ends_with(".weight")) {
+          quant_modules.emplace(t.name.data(), t.name.size() - 7);
+          bytes += static_cast<std::size_t>(t.nbytes);
+        }
+      }
+      if (!quant_modules.empty()) {
+        for (const weights::IndexedTensor& t : g->tensors) {
+          if (t.name.ends_with(".weight_scale") &&
+              quant_modules.count(std::string_view(t.name.data(), t.name.size() - 13)) != 0) {
+            bytes -= static_cast<std::size_t>(t.nbytes);
+          }
+        }
+      }
+    }
     s.dit_bytes += bytes;
     s.dit_params += static_cast<std::size_t>(g->total_params);
     // An NVFP4 linear (U8 weight [N, K/2] and U8 block scales; no other DiT tensor is U8): N * K parameters.

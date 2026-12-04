@@ -1071,6 +1071,47 @@ TEST(Planner, ShapesFromIndex) {
   EXPECT_THROW(shapes_from_index(bundle, nullptr, Precision::kBf16, &te, &vae), std::invalid_argument);   // no DiT
 }
 
+TEST(Planner, ShapesFromIndexAccountsForDequantizedExtraLinears) {
+  using namespace mi::weights;
+  ModelIndex idx;
+  auto make_group = [&](Component c, std::string name, std::vector<IndexedTensor> tensors) {
+    WeightGroup g;
+    g.component = c;
+    g.name = std::move(name);
+    for (const IndexedTensor& t : tensors) {
+      g.total_bytes += t.nbytes;
+      g.total_params += t.numel();
+    }
+    g.tensors = std::move(tensors);
+    idx.groups.push_back(std::move(g));
+  };
+  make_group(Component::kTextEncoder, "embed_tokens", {{"embed_tokens.weight", DType::kBF16, {10, 4}, 0, 0, 80}});
+  make_group(Component::kTextEncoder, "layers.0", {{"layers.0.w", DType::kBF16, {10, 4}, 0, 0, 80}});
+  make_group(Component::kTextEncoder, "final_norm", {{"norm.weight", DType::kBF16, {4}, 0, 0, 8}});
+  // globals & text_embedder: INT8 weights double to bf16 at DiT load and their per-row scales are dropped.
+  make_group(Component::kTransformer, "globals",
+             {{"video_embedder.weight", DType::kI8, {3072, 128}, 0, 0, 3072 * 128},
+              {"video_embedder.weight_scale", DType::kF32, {3072}, 0, 0, 3072 * 4},
+              {"video_embedder.bias", DType::kBF16, {3072}, 0, 0, 3072 * 2}});
+  make_group(Component::kTransformer, "text_embedder",
+             {{"text_embedder.proj.weight", DType::kI8, {3072, 4096}, 0, 0, 3072 * 4096},
+              {"text_embedder.proj.weight_scale", DType::kF32, {3072}, 0, 0, 3072 * 4},
+              {"text_embedder.blocks.0.norm1.weight", DType::kBF16, {3072}, 0, 0, 3072 * 2}});
+  // DiT blocks stay INT8 on the device (weight + scale kept as-is).
+  make_group(Component::kTransformer, "block.0",
+             {{"layers.0.norm1.weight", DType::kBF16, {3072}, 0, 0, 3072 * 2},
+              {"layers.0.proj.q.weight", DType::kI8, {3072, 3072}, 0, 0, 3072 * 3072},
+              {"layers.0.proj.q.weight_scale", DType::kF32, {3072}, 0, 0, 3072 * 4}});
+  make_group(Component::kVae, "decoder", {{"vae.w", DType::kBF16, {4, 4}, 0, 0, 32}});
+
+  const ModelShapes s = shapes_from_index(idx);
+  const std::size_t want_globals = 3072u * 128u * 2u + 3072u * 2u;
+  const std::size_t want_te = 3072u * 4096u * 2u + 3072u * 2u;
+  const std::size_t want_block = 3072u * 2u + 3072u * 3072u + 3072u * 4u;
+  EXPECT_EQ(s.dit_bytes, want_globals + want_te + want_block);
+  EXPECT_EQ(s.dit_block_bytes, want_block);
+}
+
 // P6: an INT8 DiT (the Comfy-Org SFT file's sizes): half the block bytes, so an 8 GiB budget keeps far more blocks
 // resident, and the cost model counts its GEMMs (and 8-bit attention) at their measured speedups.
 ModelShapes int8_shapes() {

@@ -31,6 +31,7 @@
 #include "kernels/fused/fused_gemm.h"
 #include "kernels/quant/quant.h"
 #include "util/npy.h"
+#include "weights/quant/quant_codec.h"
 
 namespace {
 
@@ -596,6 +597,68 @@ TEST(GpuQuantKernels, RotateRejectsBadArguments) {
                                                         3072, s.get(), 4, 3072, nullptr),
                std::invalid_argument);
   MI_CUDA_CHECK(cudaDeviceSynchronize());
+}
+
+TEST(GpuQuantKernels, DequantizeInt8Bf16MatchesHostReference) {
+  struct Case {
+    std::int64_t rows;
+    std::int64_t k;
+    int group;
+  };
+  const Case cases[] = {
+      {17, 128, 0},     // plain INT8, video_embedder K=128
+      {33, 256, 0},     // plain INT8, time_embedding.0 K=256
+      {13, 128, 4},     // smallest ConvRot group
+      {19, 128, 16},    // small ConvRot group
+      {29, 128, 64},    // ConvRot group dividing K=128
+      {1, 256, 256},    // single row
+      {37, 256, 256},   // time_embedding.0 shape
+      {65, 3072, 256},  // standard DiT extra linear K=3072
+      {11, 4096, 256},  // text_embedder.proj K=4096
+      {15, 2048, 1024}, // largest ConvRot group
+  };
+  for (std::size_t ci = 0; ci < std::size(cases); ++ci) {
+    const Case& c = cases[ci];
+    const auto elems = static_cast<std::size_t>(c.rows * c.k);
+    std::vector<std::int8_t> hq(elems);
+    for (std::size_t i = 0; i < elems; ++i) {
+      hq[i] = static_cast<std::int8_t>(mix(i + (ci + 1) * 0x9E3779B97F4A7C15ull) & 0xFF);
+    }
+    std::vector<float> hs(static_cast<std::size_t>(c.rows));
+    for (std::int64_t r = 0; r < c.rows; ++r) {
+      const double u = static_cast<double>(mix(static_cast<std::uint64_t>(r) + ci * 997 + 13) >> 11) / 9007199254740992.0;
+      hs[static_cast<std::size_t>(r)] = static_cast<float>(1e-4 * std::pow(2.0, u * 10.0));
+    }
+    std::vector<float> ref_f32(elems);
+    mi::quant::dequantize_rows(hq.data(), hs.data(), c.rows, c.k, c.group, ref_f32.data());
+    std::vector<std::uint16_t> ref_bf16(elems);
+    for (std::size_t i = 0; i < elems; ++i) ref_bf16[i] = mi::quant::float_to_bf16(ref_f32[i]);
+
+    Buf<std::int8_t> dq(hq);
+    Buf<float> ds(hs);
+    Buf<std::uint16_t> dout(elems);
+    quant::dequantize_int8_bf16(dq.get(), ds.get(), as_bf16(dout), c.rows, c.k, c.group, nullptr);
+    MI_CUDA_CHECK(cudaDeviceSynchronize());
+    EXPECT_EQ(count_diff(dout.download(), ref_bf16), 0u) << "rows=" << c.rows << " k=" << c.k << " group=" << c.group;
+  }
+
+  // Argument validation and empty no-op.
+  Buf<std::int8_t> dq(256);
+  Buf<float> ds(1);
+  Buf<std::uint16_t> dout(256);
+  EXPECT_NO_THROW(quant::dequantize_int8_bf16(dq.get(), ds.get(), as_bf16(dout), 0, 256, 256, nullptr));
+  EXPECT_NO_THROW(quant::dequantize_int8_bf16(dq.get(), ds.get(), as_bf16(dout), 4, 0, 0, nullptr));
+  for (int bad : {-4, 1, 2, 8, 32, 128, 512, 2048}) {
+    EXPECT_THROW(quant::dequantize_int8_bf16(dq.get(), ds.get(), as_bf16(dout), 1, 256, bad, nullptr),
+                 std::invalid_argument) << "group=" << bad;
+  }
+  EXPECT_THROW(quant::dequantize_int8_bf16(dq.get(), ds.get(), as_bf16(dout), 1, 128, 256, nullptr),
+               std::invalid_argument);
+  EXPECT_THROW(quant::dequantize_int8_bf16(nullptr, ds.get(), as_bf16(dout), 1, 256, 256, nullptr),
+               std::invalid_argument);
+  EXPECT_THROW(quant::dequantize_int8_bf16(dq.get(), nullptr, as_bf16(dout), 1, 256, 256, nullptr),
+               std::invalid_argument);
+  EXPECT_THROW(quant::dequantize_int8_bf16(dq.get(), ds.get(), nullptr, 1, 256, 256, nullptr), std::invalid_argument);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

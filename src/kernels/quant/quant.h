@@ -64,6 +64,14 @@ void rms_norm_modulate_rotate_quantize(const __nv_bfloat16* x, std::int64_t ldx,
                                        std::int64_t ldq, float* scale, std::int64_t m, int k, cudaStream_t stream,
                                        __nv_bfloat16* y = nullptr, std::int64_t ldy = 0);
 
+// Dequantizes row-wise INT8 weights q [rows, k] with per-row scales [rows] into bf16 out [rows, k].
+// group == 0: plain per-row INT8 (out = bf16(q * scale)).
+// group > 0: inverse ConvRot for any power-of-4 group in [4, 1024] dividing k (H_group / sqrt(group) = H_group^T),
+// accumulated in i = 0..group-1 order in fp32 then rounded to nearest-even bf16 (bit-identical to
+// quant::dequantize_rows + quant::float_to_bf16). q, scale and out are contiguous device pointers.
+void dequantize_int8_bf16(const std::int8_t* q, const float* scale, __nv_bfloat16* out, std::int64_t rows,
+                          std::int64_t k, int group, cudaStream_t stream);
+
 // Largest K the INT8 GEMMs take: the int32 accumulator cannot overflow (see above).
 inline constexpr std::int64_t kMaxInt8GemmK = 131071;
 

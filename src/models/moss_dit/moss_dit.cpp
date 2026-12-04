@@ -10,6 +10,9 @@
 #include <utility>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "core/cuda_check.h"
 #include "core/varlen.h"
@@ -17,6 +20,7 @@
 #include "kernels/basic/elementwise.h"
 #include "kernels/basic/norm.h"
 #include "kernels/basic/rope.h"
+#include "kernels/quant/quant.h"
 #include "kernels/sm75/sm75.h"
 #include "models/lora/lora_merge_device.h"
 #include "models/moss_dit/dit_kernels.h"
@@ -105,6 +109,56 @@ class StackPlan {
 // at most rows + 1 entries.
 std::int64_t cu_pool_ints(std::int64_t rows) { return rows * (rows + 1) / 2 * (rows + 1); }
 static_assert(kMaxRows * (kMaxRows + 1) / 2 * (kMaxRows + 1) * 4 <= kMaxParamBytes, "cu pool exceeds write_params");
+
+// Persistent device layout of an extra group ("globals" or "text_embedder"), where any INT8 linear
+// (<module>.weight + <module>.weight_scale) is dequantized to bf16 at load and its scale is not kept resident.
+// Tensors keep `g.tensors` order so with_front() adjacency (e.g. ffn_up / ffn_gate) holds even when one or both
+// halves are quantized.
+struct ExtraGroupLayout {
+  struct Plain {
+    const weights::IndexedTensor* tensor = nullptr;
+    std::size_t offset = 0;
+  };
+  struct Dequant {
+    std::string module;
+    const weights::IndexedTensor* weight = nullptr;
+    const weights::IndexedTensor* scale = nullptr;  // validated in upload_extra
+    std::size_t offset = 0;
+  };
+  std::vector<Plain> plain;
+  std::vector<Dequant> dequant;
+  std::size_t total_bytes = 0;
+};
+
+ExtraGroupLayout plan_extra_group(const WeightGroup& g) {
+  std::unordered_map<std::string_view, const weights::IndexedTensor*> scales;
+  std::unordered_set<std::string_view> quant_modules;
+  for (const weights::IndexedTensor& t : g.tensors) {
+    if (t.dtype == weights::DType::kI8 && t.name.ends_with(".weight")) {
+      quant_modules.emplace(t.name.data(), t.name.size() - 7);
+    } else if (t.name.ends_with(".weight_scale")) {
+      scales.emplace(std::string_view(t.name.data(), t.name.size() - 13), &t);
+    }
+  }
+  ExtraGroupLayout layout;
+  layout.plain.reserve(g.tensors.size());
+  for (const weights::IndexedTensor& t : g.tensors) {
+    if (t.name.ends_with(".weight_scale") &&
+        quant_modules.count(std::string_view(t.name.data(), t.name.size() - 13)) != 0) {
+      continue;
+    }
+    if (t.dtype == weights::DType::kI8 && t.name.ends_with(".weight")) {
+      const std::string_view mod(t.name.data(), t.name.size() - 7);
+      const auto sit = scales.find(mod);
+      layout.dequant.push_back({std::string(mod), &t, sit != scales.end() ? sit->second : nullptr, layout.total_bytes});
+      layout.total_bytes += align_up(static_cast<std::size_t>(t.nbytes) * 2);
+      continue;
+    }
+    layout.plain.push_back({&t, layout.total_bytes});
+    layout.total_bytes += align_up(static_cast<std::size_t>(t.nbytes));
+  }
+  return layout;
+}
 
 void check_device(const Tensor& t, DType dt, const char* what) {
   if (t.device != Device::kCUDA || t.dtype != dt || t.data == nullptr || !t.is_contiguous()) {
@@ -368,8 +422,8 @@ std::size_t MossDit::persistent_bytes(const weights::ModelIndex& index) { return
 
 std::size_t MossDit::persistent_bytes(const weights::ModelIndex& index, const Residency& residency) {
   std::size_t total = kernels::Gemm::kWorkspaceBytes;
-  total += weights::group_device_bytes(*find_group(index, "globals"));
-  total += weights::group_device_bytes(*find_group(index, "text_embedder"));
+  total += plan_extra_group(*find_group(index, "globals")).total_bytes;
+  total += plan_extra_group(*find_group(index, "text_embedder")).total_bytes;
   return total + BlockWeights::resident_bytes(index, residency);
 }
 
@@ -657,7 +711,8 @@ std::size_t MossDit::pristine_bytes(const lora::LoraStack& stack, const quant::Q
     if (t == nullptr || !stack.keeps_pristine(module)) continue;
     const auto n = static_cast<std::size_t>(t->n), k = static_cast<std::size_t>(t->k);
     const quant::QuantSpec* spec = quant != nullptr ? quant->find_spec(module) : nullptr;
-    total += spec != nullptr && spec->quantized() ? n * k + 4 * n : 2 * n * k + (t->has_bias ? 2 * n : 0);
+    // Non-block linears (globals / text_embedder) are always resident in bf16 (quantized ones are dequantized at load).
+    total += t->block >= 0 && spec != nullptr && spec->quantized() ? n * k + 4 * n : 2 * n * k + (t->has_bias ? 2 * n : 0);
   }
   return total;
 }
@@ -764,6 +819,119 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     merge(m);
     return m;
   };
+  // Upload "globals" or "text_embedder": any INT8 linear is dequantized to bf16 into its persistent slot using the
+  // idle GEMM workspace for chunked staging (zero extra arena stack bytes), keeping the group's tensor order so
+  // with_front() adjacency holds even for mixed bf16/INT8 halves.
+  const auto upload_extra = [&](const WeightGroup& g) {
+    check_cancel();
+    const ExtraGroupLayout plan = plan_extra_group(g);
+    if (quant_ != nullptr) {
+      for (const ExtraGroupLayout::Plain& p : plan.plain) {
+        if (!p.tensor->name.ends_with(".weight")) continue;
+        const std::string_view mod(p.tensor->name.data(), p.tensor->name.size() - 7);
+        const quant::QuantSpec* spec = quant_->find_spec(mod);
+        if (spec != nullptr && spec->quantized()) {
+          throw std::runtime_error("mi::moss_dit: linear '" + std::string(mod) + "' in group '" + g.name +
+                                   "' is stored as " + quant::describe(*spec) +
+                                   "; non-block DiT linears support bf16, int8_convrot and int8_plain");
+        }
+      }
+    }
+    if (plan.dequant.empty()) return upload(g);
+    std::vector<int> groups;
+    groups.reserve(plan.dequant.size());
+    for (const ExtraGroupLayout::Dequant& d : plan.dequant) {
+      if (quant_ == nullptr) {
+        throw std::runtime_error("mi::moss_dit: quantized linear '" + d.module + "' in group '" + g.name +
+                                 "' requires a QuantIndex");
+      }
+      const quant::QuantSpec* spec = quant_->find_spec(d.module);
+      if (spec == nullptr ||
+          (spec->format != quant::QuantFormat::kInt8ConvRot && spec->format != quant::QuantFormat::kInt8Plain)) {
+        const std::string fmt = spec != nullptr ? quant::describe(*spec) : std::string("unknown");
+        throw std::runtime_error("mi::moss_dit: linear '" + d.module + "' in group '" + g.name + "' is stored as " +
+                                 fmt + "; non-block DiT linears support bf16, int8_convrot and int8_plain");
+      }
+      if (d.weight->shape.size() != 2 || d.weight->shape[0] <= 0 || d.weight->shape[1] <= 0 ||
+          d.weight->nbytes != static_cast<std::uint64_t>(d.weight->shape[0] * d.weight->shape[1])) {
+        throw std::runtime_error("mi::moss_dit: quantized linear '" + d.module + "' in group '" + g.name +
+                                 "' must be contiguous I8 [N, K]");
+      }
+      const std::int64_t n = d.weight->shape[0], k = d.weight->shape[1];
+      if (d.scale == nullptr || d.scale->dtype != weights::DType::kF32 || d.scale->numel() != n ||
+          d.scale->nbytes != static_cast<std::uint64_t>(n) * sizeof(float)) {
+        throw std::runtime_error("mi::moss_dit: quantized linear '" + d.module + "' in group '" + g.name +
+                                 "' needs an F32 [" + std::to_string(n) + "] weight_scale");
+      }
+      const int group = spec->format == quant::QuantFormat::kInt8ConvRot ? spec->group : 0;
+      if (group != 0 && k % group != 0) {
+        throw std::runtime_error("mi::moss_dit: linear '" + d.module + "' in group '" + g.name +
+                                 "' has ConvRot group " + std::to_string(group) + " not dividing K=" +
+                                 std::to_string(k));
+      }
+      groups.push_back(group);
+    }
+
+    load_stats_.bytes += g.total_bytes;
+    auto* const base = static_cast<std::byte*>(arena.alloc_persistent(plan.total_bytes));
+    TensorMap m;
+    std::map<std::uint32_t, std::vector<runtime::PinnedRing::Piece>> by_file;
+    for (const ExtraGroupLayout::Plain& p : plan.plain) {
+      std::byte* const dst = base + p.offset;
+      if (p.tensor->shape.size() > static_cast<std::size_t>(Tensor::kMaxRank)) {
+        throw weights::UploadError("tensor '" + p.tensor->name + "': rank exceeds " + std::to_string(Tensor::kMaxRank));
+      }
+      const Tensor view = Tensor::view(dst, weights::to_engine_dtype(p.tensor->dtype), Device::kCUDA,
+                                       p.tensor->shape.data(), static_cast<int>(p.tensor->shape.size()));
+      if (view.nbytes() != p.tensor->nbytes) {
+        throw weights::UploadError("tensor '" + p.tensor->name + "': index nbytes disagrees with dtype and shape");
+      }
+      m.emplace(p.tensor->name, view);
+      by_file[p.tensor->file].push_back({p.tensor->offset, static_cast<std::size_t>(p.tensor->nbytes), dst});
+    }
+    for (auto& [file, pieces] : by_file) {
+      std::sort(pieces.begin(), pieces.end(), [](const auto& a, const auto& b) { return a.file_offset < b.file_offset; });
+      ring.copy_pieces(readers.get(file), pieces);
+    }
+
+    auto* const ws = static_cast<std::byte*>(gemm_workspace_);
+    constexpr std::size_t kWsBytes = kernels::Gemm::kWorkspaceBytes;
+    for (std::size_t i = 0; i < plan.dequant.size(); ++i) {
+      const ExtraGroupLayout::Dequant& d = plan.dequant[i];
+      const std::int64_t n = d.weight->shape[0], k = d.weight->shape[1];
+      const int group = groups[i];
+      auto* const dst_bf16 = reinterpret_cast<__nv_bfloat16*>(base + d.offset);
+      m.emplace(d.weight->name, Tensor::view(dst_bf16, DType::kBF16, Device::kCUDA, {n, k}));
+      const std::size_t row_bytes = static_cast<std::size_t>(k) + sizeof(float);
+      std::int64_t chunk_rows = std::min<std::int64_t>(n, static_cast<std::int64_t>(kWsBytes / row_bytes));
+      while (chunk_rows > 0 && align_up(static_cast<std::size_t>(chunk_rows) * sizeof(float)) +
+                                   static_cast<std::size_t>(chunk_rows) * static_cast<std::size_t>(k) >
+                               kWsBytes) {
+        --chunk_rows;
+      }
+      if (chunk_rows <= 0) {
+        throw std::runtime_error("mi::moss_dit: linear '" + d.module + "' row (" + std::to_string(k) +
+                                 " B) exceeds the dequantize staging workspace");
+      }
+      for (std::int64_t r0 = 0; r0 < n; r0 += chunk_rows) {
+        check_cancel();
+        const std::int64_t rows = std::min(chunk_rows, n - r0);
+        const std::size_t s_bytes = static_cast<std::size_t>(rows) * sizeof(float);
+        const std::size_t q_bytes = static_cast<std::size_t>(rows * k);
+        auto* const s_dev = reinterpret_cast<float*>(ws);
+        auto* const q_dev = reinterpret_cast<std::int8_t*>(ws + align_up(s_bytes));
+        ring.copy_range(readers.get(d.scale->file), d.scale->offset + static_cast<std::uint64_t>(r0) * sizeof(float),
+                        s_bytes, s_dev);
+        ring.copy_range(readers.get(d.weight->file), d.weight->offset + static_cast<std::uint64_t>(r0 * k), q_bytes,
+                        q_dev);
+        ring.synchronize();
+        kernels::quant::dequantize_int8_bf16(q_dev, s_dev, dst_bf16 + r0 * k, rows, k, group, streams.compute());
+        MI_CUDA_CHECK(cudaStreamSynchronize(streams.compute()));
+      }
+    }
+    merge(m);
+    return m;
+  };
   if (merges != nullptr && residency.streamed() && residency.source == StreamSource::kFile) {
     const auto mask = resident_mask(residency.resident_blocks);
     for (int b = 0; b < kLayers; ++b) {
@@ -774,7 +942,7 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     }
   }
 
-  const TensorMap glob = upload(*find_group(index, "globals"));
+  const TensorMap glob = upload_extra(*find_group(index, "globals"));
   resident_views_ = glob;
   video_embedder_ = {take(glob, "video_embedder.weight", {kDim, kLatentChannels}), take(glob, "video_embedder.bias", {kDim})};
   time_in_ = {take(glob, "time_embedding.0.weight", {kDim, kFreqDim}), take(glob, "time_embedding.0.bias", {kDim})};
@@ -794,7 +962,7 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
       for (const char* n : {"ffn_up.weight", "ffn_gate.weight", "ffn_up.bias", "ffn_gate.bias"}) front.push_back(p + n);
     }
     WeightGroup ordered = with_front(g, {front[0], front[1], front[2], front[3], front[4], front[5], front[6], front[7]});
-    const TensorMap m = upload(ordered);
+    const TensorMap m = upload_extra(ordered);
     resident_views_.insert(m.begin(), m.end());
     text_proj_ = {take(m, "text_embedder.proj.weight", {kDim, kTextDim}), take(m, "text_embedder.proj.bias", {kDim})};
     for (int i = 0; i < 2; ++i) {
