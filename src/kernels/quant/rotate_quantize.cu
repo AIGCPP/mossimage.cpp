@@ -268,7 +268,112 @@ RotateArgs check_rotate(const char* op, const __nv_bfloat16* x, std::int64_t ldx
   return a;
 }
 
+// kron^digits(H4)[i][j] * inv_sqrt_g: H4[a][b] = -1 exactly when a + b == 3.
+__device__ __forceinline__ float hadamard_sign_scaled(int i, int j, int digits, float inv_sqrt_g) {
+  int neg = 0;
+  for (int d = 0; d < digits; ++d, i >>= 2, j >>= 2) neg ^= ((i & 3) + (j & 3) == 3) ? 1 : 0;
+  return neg ? -inv_sqrt_g : inv_sqrt_g;
+}
+
+__global__ void dequantize_plain_kernel(const std::int8_t* q, const float* scale, __nv_bfloat16* out,
+                                        std::int64_t total, std::int64_t k) {
+  for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total;
+       idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+    out[idx] = kernels::detail::bf(mul(static_cast<float>(q[idx]), scale[idx / k]));
+  }
+}
+
+// One 256-thread block caches one group (g == 256 or 1024) or 256/g groups (g in {4, 16, 64}) of q * scale in shared
+// memory, then accumulates each output column j in i = 0..g-1 order so the fp32 sum is bit-identical to
+// quant::dequantize_rows.
+__global__ void dequantize_convrot_kernel(const std::int8_t* q, const float* scale, __nv_bfloat16* out,
+                                          std::int64_t total_groups, std::int64_t groups_per_row, int g, int digits,
+                                          float inv_sqrt_g) {
+  __shared__ float sh[1024];
+  const int tid = static_cast<int>(threadIdx.x);
+  if (g <= 256) {
+    const int gpb = 256 / g;
+    const int local_g = tid / g;
+    const int j = tid - local_g * g;
+    const std::int64_t total_blocks = (total_groups + gpb - 1) / gpb;
+    for (std::int64_t bid = blockIdx.x; bid < total_blocks; bid += gridDim.x) {
+      const std::int64_t gid = bid * gpb + local_g;
+      if (gid < total_groups) {
+        const std::int64_t r = gid / groups_per_row;
+        sh[tid] = mul(static_cast<float>(q[gid * g + j]), scale[r]);
+      }
+      __syncthreads();
+      if (gid < total_groups) {
+        const float* v = sh + local_g * g;
+        float acc = 0.0f;
+        for (int i = 0; i < g; ++i) acc = add(acc, mul(v[i], hadamard_sign_scaled(i, j, digits, inv_sqrt_g)));
+        out[gid * g + j] = kernels::detail::bf(acc);
+      }
+      __syncthreads();
+    }
+    return;
+  }
+  // g == 1024 (the only power of 4 in (256, 1024]): 256 threads load 4 values each into sh[1024].
+  for (std::int64_t gid = blockIdx.x; gid < total_groups; gid += gridDim.x) {
+    const std::int64_t r = gid / groups_per_row;
+    const float s = scale[r];
+    const std::int64_t base = gid * g;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int j = tid + 256 * t;
+      sh[j] = mul(static_cast<float>(q[base + j]), s);
+    }
+    __syncthreads();
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int i = 0; i < g; ++i) {
+      const float vi = sh[i];
+#pragma unroll
+      for (int t = 0; t < 4; ++t) acc[t] = add(acc[t], mul(vi, hadamard_sign_scaled(i, tid + 256 * t, digits, inv_sqrt_g)));
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) out[base + tid + 256 * t] = kernels::detail::bf(acc[t]);
+    __syncthreads();
+  }
+}
+
 }  // namespace
+
+void dequantize_int8_bf16(const std::int8_t* q, const float* scale, __nv_bfloat16* out, std::int64_t rows,
+                          std::int64_t k, int group, cudaStream_t stream) {
+  constexpr const char* op = "quant::dequantize_int8_bf16";
+  if (rows < 0 || k < 0) fail(op, "negative dimensions");
+  int digits = 0;
+  if (group != 0) {
+    int v = group;
+    while (v > 1 && (v & 3) == 0) {
+      v >>= 2;
+      ++digits;
+    }
+    if (group < 4 || group > 1024 || v != 1 || (k > 0 && k % group != 0)) {
+      fail(op, "group must be 0 or a power of 4 in [4, 1024] dividing k=" + std::to_string(k) + ", got " +
+                   std::to_string(group));
+    }
+  }
+  if (rows == 0 || k == 0) return;
+  if (q == nullptr || scale == nullptr || out == nullptr) fail(op, "null operand");
+  constexpr int kThreads = 256;
+  constexpr std::int64_t kMaxGrid = 65535 * 8;
+  if (group == 0) {
+    const std::int64_t total = rows * k;
+    const std::int64_t blocks = std::min((total + kThreads - 1) / kThreads, kMaxGrid);
+    dequantize_plain_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(q, scale, out, total, k);
+    MI_CUDA_CHECK_LAUNCH();
+    return;
+  }
+  const std::int64_t groups_per_row = k / group;
+  const std::int64_t total_groups = rows * groups_per_row;
+  const std::int64_t gpb = group <= kThreads ? kThreads / group : 1;
+  const std::int64_t blocks = std::min((total_groups + gpb - 1) / gpb, kMaxGrid);
+  const float inv_sqrt_g = 1.0f / static_cast<float>(1 << digits);
+  dequantize_convrot_kernel<<<static_cast<unsigned>(blocks), kThreads, 0, stream>>>(
+      q, scale, out, total_groups, groups_per_row, group, digits, inv_sqrt_g);
+  MI_CUDA_CHECK_LAUNCH();
+}
 
 void rotate_quantize(const __nv_bfloat16* x, std::int64_t ldx, std::int8_t* q, std::int64_t ldq, float* scale,
                      std::int64_t m, int k, cudaStream_t stream) {
