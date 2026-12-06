@@ -216,6 +216,11 @@ void add_driver_api_devices(ProbeResult& r, const std::vector<DriverDevice>& dev
   for (const DriverDevice& src : devices) {
     DeviceInfo d;
     d.index = static_cast<int>(r.devices.size());
+    if (!src.error.empty()) {
+      d.reason = "device properties unavailable: " + src.error;
+      r.devices.push_back(std::move(d));
+      continue;
+    }
     d.name = src.name;
     d.cc_major = src.cc_major;
     d.cc_minor = src.cc_minor;

@@ -2,9 +2,33 @@
 
 namespace mi {
 
+bool is_sticky_cuda_error(cudaError_t err) noexcept {
+  switch (err) {
+    case cudaErrorIllegalAddress:
+    case cudaErrorIllegalInstruction:
+    case cudaErrorLaunchFailure:
+    case cudaErrorLaunchTimeout:
+    case cudaErrorAssert:
+    case cudaErrorHardwareStackError:
+    case cudaErrorMisalignedAddress:
+    case cudaErrorInvalidAddressSpace:
+    case cudaErrorInvalidPc:
+    case cudaErrorECCUncorrectable:
+    case cudaErrorDevicesUnavailable:
+    case cudaErrorDeviceUninitialized:
+    case cudaErrorSystemNotReady:
+    case cudaErrorSystemDriverMismatch:
+    case cudaErrorCudartUnloading:
+    case cudaErrorContextIsDestroyed:
+      return true;
+    default:
+      return false;
+  }
+}
+
 void throw_cuda_error(cudaError_t err, const char* expr, const char* file, int line) {
-  throw CudaError("CUDA error " + cuda_error_name(err) + " (" + cuda_error_string(err) + ") in " +
-                  expr + " at " + file + ":" + std::to_string(line));
+  throw CudaError(err, "CUDA error " + cuda_error_name(err) + " (" + cuda_error_string(err) + ") in " +
+                           expr + " at " + file + ":" + std::to_string(line));
 }
 
 DeviceBuffer::DeviceBuffer(std::size_t bytes) : bytes_(bytes) {

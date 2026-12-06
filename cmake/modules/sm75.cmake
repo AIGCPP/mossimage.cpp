@@ -29,7 +29,8 @@ if(_mi_sm75_sources)
       list(REMOVE_ITEM _mi_sm75_sources ${_mi_sm7x_sources})
       add_library(mossinfer_sm7x OBJECT ${_mi_sm7x_sources})
       set_target_properties(mossinfer_sm7x PROPERTIES CUDA_ARCHITECTURES "70-real;75-real"
-                            POSITION_INDEPENDENT_CODE ON CUDA_SEPARABLE_COMPILATION OFF)
+                            POSITION_INDEPENDENT_CODE ON CUDA_SEPARABLE_COMPILATION OFF
+                            CUDA_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
       target_include_directories(mossinfer_sm7x PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
       target_compile_options(mossinfer_sm7x PRIVATE --expt-relaxed-constexpr -lineinfo ${MOSSINFER_CUDA_HOST_WARN})
       target_sources(mossinfer_core PRIVATE $<TARGET_OBJECTS:mossinfer_sm7x>)
@@ -41,7 +42,9 @@ if(_mi_sm75_sources)
     set_target_properties(mossinfer_sm75 PROPERTIES
       CUDA_ARCHITECTURES 75-real
       POSITION_INDEPENDENT_CODE ON
-      CUDA_SEPARABLE_COMPILATION OFF)
+      CUDA_SEPARABLE_COMPILATION OFF
+      CUDA_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON)
     target_include_directories(mossinfer_sm75 PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
     target_include_directories(mossinfer_sm75 SYSTEM PRIVATE
       ${CMAKE_SOURCE_DIR}/third_party/flash-attention/csrc/flash_attn/src
@@ -90,7 +93,7 @@ if((MOSSINFER_SM75 OR MOSSINFER_SM70) AND _mi_sm75_present)
     list(REMOVE_ITEM _mi_core_sources ${_mi_portable_present})
     set_property(TARGET mossinfer_core PROPERTY SOURCES ${_mi_core_sources})
     unset(_mi_core_sources)
-    set(_mi_portable_archs 75 ${CMAKE_CUDA_ARCHITECTURES})
+    set(_mi_portable_archs 75-real ${CMAKE_CUDA_ARCHITECTURES})
     if(MOSSINFER_SM70)
       list(PREPEND _mi_portable_archs 70-real)
     endif()
@@ -99,7 +102,9 @@ if((MOSSINFER_SM75 OR MOSSINFER_SM70) AND _mi_sm75_present)
     set_target_properties(mossinfer_sm75_portable PROPERTIES
       CUDA_ARCHITECTURES "${_mi_portable_archs}"
       POSITION_INDEPENDENT_CODE ON
-      CUDA_SEPARABLE_COMPILATION OFF)
+      CUDA_SEPARABLE_COMPILATION OFF
+      CUDA_VISIBILITY_PRESET hidden
+      VISIBILITY_INLINES_HIDDEN ON)
     target_include_directories(mossinfer_sm75_portable PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
     target_compile_options(mossinfer_sm75_portable PRIVATE --expt-relaxed-constexpr -lineinfo
                            ${MOSSINFER_CUDA_HOST_WARN})

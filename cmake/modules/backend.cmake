@@ -29,8 +29,13 @@ if(${CMAKE_SOURCE_DIR}/src/backend/cuda_driver.cpp IN_LIST MOSSINFER_SOURCES AND
 endif()
 
 # src/backend/cublaslt_shim.cpp defines the cublasLt* functions the engine calls and forwards them to the copy loaded
-# at run time (backend/cuda_libs.h). Exported, those definitions could capture libcublasLt's own internal calls, so at
-# the end of configuration: no target links cuBLASLt, and no target that links the core exports its symbols.
+# at run time (backend/cuda_libs.h). Exported, those definitions could capture libcublasLt's own internal calls, so
+# the shim object itself is compiled hidden on non-Windows targets, and at the end of configuration: no target links
+# cuBLASLt, and no target that links the core exports its symbols.
+if(NOT MSVC AND ${CMAKE_SOURCE_DIR}/src/backend/cublaslt_shim.cpp IN_LIST MOSSINFER_SOURCES)
+  set_property(SOURCE ${CMAKE_SOURCE_DIR}/src/backend/cublaslt_shim.cpp APPEND PROPERTY COMPILE_OPTIONS
+               -fvisibility=hidden)
+endif()
 function(_mi_check_cublaslt_shim_stays_internal)
   get_property(_targets DIRECTORY ${CMAKE_SOURCE_DIR} PROPERTY BUILDSYSTEM_TARGETS)
   foreach(t IN LISTS _targets)
@@ -52,7 +57,13 @@ function(_mi_check_cublaslt_shim_stays_internal)
     if(_links MATCHES "mossinfer_core" OR t STREQUAL "mossinfer_core")
       get_target_property(_exports ${t} ENABLE_EXPORTS)
       get_target_property(_opts ${t} LINK_OPTIONS)
-      if(_exports OR _opts MATCHES "rdynamic|export-dynamic")
+      set(_global_flags "")
+      if(_type STREQUAL "EXECUTABLE")
+        set(_global_flags "${CMAKE_EXE_LINKER_FLAGS}")
+      elseif(_type STREQUAL "SHARED_LIBRARY" OR _type STREQUAL "MODULE_LIBRARY")
+        set(_global_flags "${CMAKE_SHARED_LINKER_FLAGS}")
+      endif()
+      if(_exports OR _opts MATCHES "rdynamic|export-dynamic" OR _global_flags MATCHES "rdynamic|export-dynamic")
         message(FATAL_ERROR "${t} links the core and exports its symbols (ENABLE_EXPORTS / -rdynamic): the cuBLASLt "
                             "shim's definitions would become dynamic symbols (src/backend/cuda_libs.h)")
       endif()

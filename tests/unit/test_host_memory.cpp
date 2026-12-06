@@ -43,6 +43,38 @@ TEST(HostMemoryCgroup, V2LimitAtAnAncestorWithTheWorkingSetRule) {
   EXPECT_EQ(m.headroom, 4 * kGiB) << "8 GiB - (6 GiB - 2 GiB inactive file)";
 }
 
+TEST(HostMemoryCgroup, V2ReclaimsCleanActiveFileButKeepsDirtyAndShmemUsed) {
+  mi::testing::TempDir dir("cg_v2_active");
+  const fs::path cg = dir.path() / "sys/fs/cgroup";
+  // 62 GiB container after reading ~56 GiB of read-only model files: active_file + inactive_file is reclaimable,
+  // while anon, shmem (CUDA pinned memory), file_dirty and file_writeback stay counted as used.
+  put(cg / "pod/memory.max", std::to_string(62 * kGiB) + "\n");
+  put(cg / "pod/memory.current", std::to_string(60 * kGiB) + "\n");
+  put(cg / "pod/memory.stat", "anon " + std::to_string(2 * kGiB) + "\nshmem " + std::to_string(2 * kGiB) + "\nfile " +
+                                  std::to_string(58 * kGiB) + "\ninactive_file " + std::to_string(4 * kGiB) +
+                                  "\nactive_file " + std::to_string(52 * kGiB) + "\nfile_dirty " +
+                                  std::to_string(1 * kGiB) + "\nfile_writeback " + std::to_string(1 * kGiB) + "\n");
+  const CgroupMemory m = cgroup_memory("0::/pod\n", kV2Mounts, dir.path());
+  ASSERT_TRUE(m.limited);
+  EXPECT_EQ(m.limit, 62 * kGiB);
+  EXPECT_EQ(m.headroom, 56 * kGiB) << "reclaimable = (4 + 52) - (1 + 1) = 54 GiB -> used = 6 GiB -> headroom = 56 GiB";
+}
+
+TEST(HostMemoryCgroup, V1ReclaimsCleanActiveFileAndRespectsDirty) {
+  mi::testing::TempDir dir("cg_v1_active");
+  const fs::path mem = dir.path() / "sys/fs/cgroup/memory";
+  const std::string v1_mounts = "40 30 0:30 / /sys/fs/cgroup/memory rw shared:20 - cgroup cgroup rw,memory\n";
+  put(mem / "job/memory.limit_in_bytes", std::to_string(16 * kGiB) + "\n");
+  put(mem / "job/memory.usage_in_bytes", std::to_string(14 * kGiB) + "\n");
+  put(mem / "job/memory.stat", "total_inactive_file " + std::to_string(2 * kGiB) + "\ntotal_active_file " +
+                                   std::to_string(8 * kGiB) + "\ntotal_dirty " + std::to_string(1 * kGiB) +
+                                   "\ntotal_writeback " + std::to_string(1 * kGiB) + "\n");
+  const CgroupMemory m = cgroup_memory("5:memory:/job\n", v1_mounts, dir.path());
+  ASSERT_TRUE(m.limited);
+  EXPECT_EQ(m.limit, 16 * kGiB);
+  EXPECT_EQ(m.headroom, 10 * kGiB) << "reclaimable = (2 + 8) - (1 + 1) = 8 GiB -> used = 6 GiB -> headroom = 10 GiB";
+}
+
 TEST(HostMemoryCgroup, V2MemoryHighAndUnlimitedTrees) {
   mi::testing::TempDir dir("cg_v2high");
   const fs::path cg = dir.path() / "sys/fs/cgroup";
