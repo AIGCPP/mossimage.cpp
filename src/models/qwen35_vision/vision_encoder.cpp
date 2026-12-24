@@ -1,6 +1,7 @@
 #include "models/qwen35_vision/vision_encoder.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -25,8 +26,6 @@ std::uint16_t to_bf16(float v) {
   if (std::isnan(v)) return static_cast<std::uint16_t>((u >> 16) | 0x40);
   return static_cast<std::uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
 }
-
-float from_bf16(std::uint16_t v) { return std::bit_cast<float>(static_cast<std::uint32_t>(v) << 16); }
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("qwen35_vision: " + what); }
 
@@ -60,13 +59,6 @@ struct HostTensor {
   DType dtype = DType::kBF16;
   std::vector<std::int64_t> shape;
   std::vector<std::byte> bytes;
-};
-
-struct Linear {
-  std::string name;
-  std::int64_t n = 0, k = 0;
-  int group = 0;      // ConvRot group; 0 for a bf16 linear
-  bool int8 = false;  // false: bf16 weight
 };
 
 // The tower's tensors are int8, bf16, f32 or the u8 quantization configs; anything else is refused.
@@ -223,17 +215,35 @@ VisionPrompt build_prompt(const tok::Tokenizer& tokenizer, std::string_view prom
   return p;
 }
 
-struct VisionEncoder::Impl {
-  std::map<std::string, HostTensor, std::less<>> tensors;  // canonical names: "blocks.3.attn.qkv.weight", "merger.norm.bias"
-  std::map<std::string, Linear, std::less<>> linears;
-  std::vector<std::uint16_t> pos_table;  // bf16 [2304, 1152]
-  std::unique_ptr<kernels::Gemm> gemm;
+struct TensorSlice {
+  std::size_t offset = 0;
+  DType dtype = DType::kBF16;
+  std::int64_t d0 = 0, d1 = 0;  // d1 == 0: 1-D [d0]; else 2-D [d0, d1]
+};
 
-  const HostTensor& at(const std::string& name) const {
-    const auto it = tensors.find(name);
-    if (it == tensors.end()) fail("the text encoder file has no vision tensor " + name);
-    return it->second;
-  }
+struct LinearSlice {
+  TensorSlice w;
+  TensorSlice scale;  // int8 only
+  TensorSlice bias;
+  std::int64_t n = 0, k = 0;
+  int group = 0;      // ConvRot group; 0 for plain int8 or bf16
+  bool int8 = false;
+};
+
+struct BlockSlice {
+  TensorSlice norm1_w, norm1_b, norm2_w, norm2_b;
+  LinearSlice qkv, proj, fc1, fc2;
+};
+
+struct VisionEncoder::Impl {
+  // All device-bound weights packed once into a single kArenaAlign-aligned host slab (1 contiguous H2D copy per encode,
+  // 0 map lookups or string formatting in the 27-block loop).
+  std::vector<std::byte> packed_weights;
+  TensorSlice patch_w, patch_b, pos_table;
+  TensorSlice merger_norm_w, merger_norm_b;
+  LinearSlice merger_fc1, merger_fc2;
+  std::array<BlockSlice, kDepth> blocks;
+  std::unique_ptr<kernels::Gemm> gemm;
 };
 
 namespace {
@@ -264,6 +274,7 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& te_file) : impl_(std::
   weights::SafetensorsFile f(te_file);
   std::ifstream in(te_file, std::ios::binary);
   if (!in) fail("cannot open " + te_file.string());
+  std::map<std::string, HostTensor, std::less<>> raw;
   for (const auto& t : f.tensors()) {
     const std::string name = canonical(t.name);
     if (name.empty()) continue;
@@ -274,48 +285,89 @@ VisionEncoder::VisionEncoder(const std::filesystem::path& te_file) : impl_(std::
     in.seekg(static_cast<std::streamoff>(t.offset));
     in.read(reinterpret_cast<char*>(h.bytes.data()), static_cast<std::streamsize>(t.nbytes));
     if (!in) fail("cannot read " + t.name);
-    impl_->tensors.emplace(name, std::move(h));
+    raw.emplace(name, std::move(h));
   }
-  if (impl_->tensors.empty()) fail("the text encoder file has no vision tower (model.visual.*)");
+  if (raw.empty()) fail("the text encoder file has no vision tower (model.visual.*)");
 
-  auto add_linear = [&](const std::string& module, std::int64_t n, std::int64_t k) {
-    const HostTensor& w = impl_->at(module + ".weight");
-    Linear l{module, n, k, 0, w.dtype == DType::kI8};
+  const auto at = [&](const std::string& name) -> const HostTensor& {
+    const auto it = raw.find(name);
+    if (it == raw.end()) fail("the text encoder file has no vision tensor " + name);
+    return it->second;
+  };
+
+  // Pre-compute total aligned slab size, then pack every tensor once into impl_->packed_weights.
+  std::size_t total_slab = 0;
+  for (const auto& [name, h] : raw) {
+    if (name.ends_with(".comfy_quant")) continue;
+    total_slab += runtime::align_up(h.bytes.size());
+  }
+  impl_->packed_weights.assign(total_slab, std::byte{0});
+  std::size_t cursor = 0;
+  auto pack = [&](const std::string& name, std::int64_t d0, std::int64_t d1 = 0) -> TensorSlice {
+    const HostTensor& h = at(name);
+    const std::size_t off = cursor;
+    std::memcpy(impl_->packed_weights.data() + off, h.bytes.data(), h.bytes.size());
+    cursor += runtime::align_up(h.bytes.size());
+    return TensorSlice{off, h.dtype, d0, d1};
+  };
+  auto pack_linear = [&](const std::string& module, std::int64_t n, std::int64_t k) -> LinearSlice {
+    const HostTensor& w = at(module + ".weight");
+    LinearSlice l;
+    l.n = n;
+    l.k = k;
+    l.int8 = (w.dtype == DType::kI8);
     if (w.shape != std::vector<std::int64_t>{n, k}) fail(module + ".weight has an unexpected shape");
     if (l.int8) {
-      const HostTensor& s = impl_->at(module + ".weight_scale");
+      const HostTensor& s = at(module + ".weight_scale");
       if (s.dtype != DType::kF32 || s.bytes.size() != static_cast<std::size_t>(n) * 4) fail(module + ".weight_scale must be f32 [n]");
-      const auto q = impl_->tensors.find(module + ".comfy_quant");
-      if (q != impl_->tensors.end()) l.group = convrot_group(q->second.bytes);
-    } else if (w.dtype != DType::kBF16) {
+      const auto q = raw.find(module + ".comfy_quant");
+      if (q != raw.end()) l.group = convrot_group(q->second.bytes);
+      l.w = pack(module + ".weight", n, k);
+      l.scale = pack(module + ".weight_scale", n);
+    } else if (w.dtype == DType::kBF16) {
+      l.w = pack(module + ".weight", n, k);
+    } else {
       fail(module + ".weight must be int8 or bf16");
     }
-    const HostTensor& b = impl_->at(module + ".bias");
+    const HostTensor& b = at(module + ".bias");
     if (b.dtype != DType::kBF16 || b.bytes.size() != static_cast<std::size_t>(n) * 2) fail(module + ".bias must be bf16 [n]");
-    impl_->linears.emplace(module, l);
+    l.bias = pack(module + ".bias", n);
+    return l;
   };
+  auto pack_bf16_1d = [&](const std::string& name, std::int64_t n) -> TensorSlice {
+    const HostTensor& t = at(name);
+    if (t.dtype != DType::kBF16 || t.bytes.size() != static_cast<std::size_t>(n) * 2) fail(name + " must be bf16");
+    return pack(name, n);
+  };
+
   for (int i = 0; i < kDepth; ++i) {
     const std::string p = "blocks." + std::to_string(i) + ".";
-    add_linear(p + "attn.qkv", 3 * kDim, kDim);
-    add_linear(p + "attn.proj", kDim, kDim);
-    add_linear(p + "mlp.linear_fc1", kMlp, kDim);
-    add_linear(p + "mlp.linear_fc2", kDim, kMlp);
-    for (const char* n : {"norm1.weight", "norm1.bias", "norm2.weight", "norm2.bias"}) {
-      if (impl_->at(p + n).dtype != DType::kBF16) fail(p + n + " must be bf16");
-    }
+    BlockSlice& b = impl_->blocks[static_cast<std::size_t>(i)];
+    b.norm1_w = pack_bf16_1d(p + "norm1.weight", kDim);
+    b.norm1_b = pack_bf16_1d(p + "norm1.bias", kDim);
+    b.norm2_w = pack_bf16_1d(p + "norm2.weight", kDim);
+    b.norm2_b = pack_bf16_1d(p + "norm2.bias", kDim);
+    b.qkv = pack_linear(p + "attn.qkv", 3 * kDim, kDim);
+    b.proj = pack_linear(p + "attn.proj", kDim, kDim);
+    b.fc1 = pack_linear(p + "mlp.linear_fc1", kMlp, kDim);
+    b.fc2 = pack_linear(p + "mlp.linear_fc2", kDim, kMlp);
   }
-  add_linear("merger.linear_fc1", kDim * 4, kDim * 4);
-  add_linear("merger.linear_fc2", kOut, kDim * 4);
-  const HostTensor& patch = impl_->at("patch_embed.proj.weight");
+  impl_->merger_norm_w = pack_bf16_1d("merger.norm.weight", kDim);
+  impl_->merger_norm_b = pack_bf16_1d("merger.norm.bias", kDim);
+  impl_->merger_fc1 = pack_linear("merger.linear_fc1", kDim * 4, kDim * 4);
+  impl_->merger_fc2 = pack_linear("merger.linear_fc2", kOut, kDim * 4);
+  const HostTensor& patch = at("patch_embed.proj.weight");
   if (patch.dtype != DType::kBF16 || patch.bytes.size() != static_cast<std::size_t>(kDim) * kPatchInput * 2) {
     fail("patch_embed.proj.weight must be bf16 [1152, 3, 2, 16, 16]");
   }
-  const HostTensor& pos = impl_->at("pos_embed.weight");
+  impl_->patch_w = pack("patch_embed.proj.weight", kDim, kPatchInput);
+  impl_->patch_b = pack_bf16_1d("patch_embed.proj.bias", kDim);
+  const HostTensor& pos = at("pos_embed.weight");
   if (pos.dtype != DType::kBF16 || pos.bytes.size() != static_cast<std::size_t>(kPosSide) * kPosSide * kDim * 2) {
     fail("pos_embed.weight must be bf16 [2304, 1152]");
   }
-  impl_->pos_table.resize(pos.bytes.size() / 2);
-  std::memcpy(impl_->pos_table.data(), pos.bytes.data(), pos.bytes.size());
+  impl_->pos_table = pack("pos_embed.weight", kPosSide * kPosSide, kDim);
+  impl_->packed_weights.resize(cursor);
 }
 
 VisionEncoder::~VisionEncoder() = default;
@@ -328,10 +380,12 @@ std::size_t VisionEncoder::workspace_bytes(std::int64_t patches) {
                                   4 * (kDim * 2 + runtime::kArenaAlign));
   weights += lin(kDim * 4, kDim * 4) + lin(kOut, kDim * 4) + 2 * (kDim * 2 + runtime::kArenaAlign);
   weights += static_cast<std::size_t>(kDim) * kPatchInput * 2 + kDim * 2 + 2 * runtime::kArenaAlign;
+  weights += static_cast<std::size_t>(kPosSide) * kPosSide * kDim * 2 + runtime::kArenaAlign;
   const auto n = static_cast<std::size_t>(patches);
-  // Every buffer encode() holds at once: the uploads (patches, positions, rotary tables), the block buffers, and the
+  // Every buffer encode() holds at once: the uploads (patches, pos samples, rotary tables), the block buffers, and the
   // merger's fc1 next to the output.
-  const std::size_t act = n * (kPatchInput * 2 /*px*/ + kDim * 2 /*pos*/ + 72 * 4 * 2 /*cos, sin*/ + kDim * 2 /*x*/ +
+  const std::size_t act = n * (kPatchInput * 2 /*px*/ + sizeof(kernels::vision::PosSample) /*pos_samples*/ +
+                               72 * 4 * 2 /*cos, sin*/ + kDim * 2 /*x*/ +
                                kDim * 2 /*h*/ + kDim * 2 /*y*/ + 3 * kDim * 2 /*qkv*/ + 3 * 16 * 128 * 2 /*q,k,v pad*/ +
                                16 * 128 * 2 /*attn*/ + kMlp * 2 /*mlp*/) +
                           n / 4 * (kDim * 4 * 2 /*fc1*/ + kOut * 2 /*out*/);
@@ -356,11 +410,12 @@ Tensor VisionEncoder::encode(const std::vector<Prepared>& images, runtime::Devic
     max_len = std::max(max_len, static_cast<int>(n));
   }
 
-  // Host side: patches, position embeddings (bilinear, fp32 sum rounded to bf16), rotary tables.
-  std::vector<std::uint16_t> host_patches, host_pos;
+  // Host side: patches, compact bilinear pos_embed samples (32 B/patch, interpolated on GPU), rotary tables.
+  std::vector<std::uint16_t> host_patches;
+  std::vector<kernels::vision::PosSample> host_pos_samples;
   std::vector<float> host_cos, host_sin;
   host_patches.reserve(static_cast<std::size_t>(patches) * kPatchInput);
-  host_pos.reserve(static_cast<std::size_t>(patches) * kDim);
+  host_pos_samples.reserve(static_cast<std::size_t>(patches));
   for (const auto& im : images) {
     host_patches.insert(host_patches.end(), im.patches.begin(), im.patches.end());
     const auto hg = linspace(0.0f, static_cast<float>(kPosSide - 1), im.grid_h);
@@ -369,13 +424,16 @@ Tensor VisionEncoder::encode(const std::vector<Prepared>& images, runtime::Devic
       const int hf = static_cast<int>(hg[static_cast<std::size_t>(r)]), wf = static_cast<int>(wg[static_cast<std::size_t>(c)]);
       const int hc = std::min(hf + 1, kPosSide - 1), wc = std::min(wf + 1, kPosSide - 1);
       const float dh = hg[static_cast<std::size_t>(r)] - static_cast<float>(hf), dw = wg[static_cast<std::size_t>(c)] - static_cast<float>(wf);
-      const int idx[4] = {hf * kPosSide + wf, hf * kPosSide + wc, hc * kPosSide + wf, hc * kPosSide + wc};
-      const float wt[4] = {(1 - dh) * (1 - dw), (1 - dh) * dw, dh * (1 - dw), dh * dw};
-      for (int d = 0; d < kDim; ++d) {
-        float acc = 0.0f;
-        for (int q = 0; q < 4; ++q) acc += from_bf16(m.pos_table[static_cast<std::size_t>(idx[q]) * kDim + d]) * wt[q];
-        host_pos.push_back(to_bf16(acc));
-      }
+      kernels::vision::PosSample s;
+      s.idx[0] = hf * kPosSide + wf;
+      s.idx[1] = hf * kPosSide + wc;
+      s.idx[2] = hc * kPosSide + wf;
+      s.idx[3] = hc * kPosSide + wc;
+      s.wt[0] = (1.0f - dh) * (1.0f - dw);
+      s.wt[1] = (1.0f - dh) * dw;
+      s.wt[2] = dh * (1.0f - dw);
+      s.wt[3] = dh * dw;
+      host_pos_samples.push_back(s);
     });
     std::vector<float> c, s;
     rotary_tables(im.grid_h, im.grid_w, c, s);
@@ -392,32 +450,34 @@ Tensor VisionEncoder::encode(const std::vector<Prepared>& images, runtime::Devic
       MI_CUDA_CHECK(cudaMemcpyAsync(t.data, src, bytes, cudaMemcpyHostToDevice, stream));
       return t;
     };
-    std::map<std::string, Tensor, std::less<>> dev;
-    for (const auto& [name, t] : m.tensors) {
-      if (name.ends_with(".comfy_quant") || name == "pos_embed.weight") continue;
-      Tensor d = arena.alloc_tensor(t.dtype, {static_cast<std::int64_t>(t.bytes.size() / dtype_size(t.dtype))});
-      MI_CUDA_CHECK(cudaMemcpyAsync(d.data, t.bytes.data(), t.bytes.size(), cudaMemcpyHostToDevice, stream));
-      dev.emplace(name, d);
-    }
+    // Single contiguous H2D upload for all ~390 vision weights (replacing per-tensor pageable uploads and map lookups).
+    auto* const weight_base = static_cast<std::byte*>(arena.alloc_stack(m.packed_weights.size()));
+    MI_CUDA_CHECK(cudaMemcpyAsync(weight_base, m.packed_weights.data(), m.packed_weights.size(), cudaMemcpyHostToDevice, stream));
+    auto view = [&](const TensorSlice& s) -> Tensor {
+      void* p = weight_base + s.offset;
+      return s.d1 > 0 ? Tensor::view(p, s.dtype, Device::kCUDA, {s.d0, s.d1})
+                      : Tensor::view(p, s.dtype, Device::kCUDA, {s.d0});
+    };
     Tensor dq = arena.alloc_tensor(DType::kBF16, {static_cast<std::int64_t>(kDim) * 4 * kDim * 4});
     void* gemm_ws = arena.alloc_stack(kernels::Gemm::kWorkspaceBytes);
 
-    auto linear = [&](const std::string& module, const Tensor& x, const Tensor& y) {
-      const Linear& l = m.linears.at(module);
+    auto linear = [&](const LinearSlice& l, const Tensor& x, const Tensor& y) {
       Tensor w;
       if (l.int8) {
         w = Tensor::view(dq.data, DType::kBF16, Device::kCUDA, {l.n, l.k});
-        kernels::vision::dequantize_convrot(dev.at(module + ".weight").reshaped({l.n, l.k}), dev.at(module + ".weight_scale"),
-                                            l.group, w, stream);
+        kernels::vision::dequantize_convrot(view(l.w), view(l.scale), l.group, w, stream);
       } else {
-        w = dev.at(module + ".weight").reshaped({l.n, l.k});
+        w = view(l.w);
       }
-      const Tensor bias = dev.at(module + ".bias");
+      const Tensor bias = view(l.bias);
       m.gemm->linear(y, x, w, &bias, gemm_ws, kernels::Gemm::kWorkspaceBytes, stream);
     };
 
     Tensor px = upload(host_patches.data(), host_patches.size() * 2, DType::kBF16, {patches, kPatchInput});
-    Tensor pos = upload(host_pos.data(), host_pos.size() * 2, DType::kBF16, {patches, kDim});
+    auto* pos_samples_dev = static_cast<kernels::vision::PosSample*>(
+        arena.alloc_stack(host_pos_samples.size() * sizeof(kernels::vision::PosSample)));
+    MI_CUDA_CHECK(cudaMemcpyAsync(pos_samples_dev, host_pos_samples.data(),
+                                  host_pos_samples.size() * sizeof(kernels::vision::PosSample), cudaMemcpyHostToDevice, stream));
     Tensor cos = upload(host_cos.data(), host_cos.size() * 4, DType::kF32, {patches, 72});
     Tensor sin = upload(host_sin.data(), host_sin.size() * 4, DType::kF32, {patches, 72});
     Tensor cu_dev = upload(cu.data(), cu.size() * 4, DType::kI32, {static_cast<std::int64_t>(cu.size())});
@@ -434,36 +494,36 @@ Tensor VisionEncoder::encode(const std::vector<Prepared>& images, runtime::Devic
     const std::size_t fa_bytes = attention::flash_fwd_workspace_bytes(patches, kernels::vision::kHeads);
     void* fa_ws = arena.alloc_stack(fa_bytes);
 
-    // Patch embedding: Conv3d with stride == kernel is a linear over the flattened (C, T, P, P) patch.
-    const Tensor patch_w = dev.at("patch_embed.proj.weight").reshaped({kDim, kPatchInput});
-    const Tensor patch_b = dev.at("patch_embed.proj.bias");
+    // Patch embedding: Conv3d with stride == kernel is a linear over the flattened (C, T, P, P) patch, plus GPU pos_embed.
+    const Tensor patch_w = view(m.patch_w);
+    const Tensor patch_b = view(m.patch_b);
     m.gemm->linear(x, px, patch_w, &patch_b, gemm_ws, kernels::Gemm::kWorkspaceBytes, stream);
-    kernels::residual_add(x, pos, x, stream);
+    kernels::vision::add_pos_embed(x, view(m.pos_table), pos_samples_dev, stream);
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(kernels::vision::kHeadDim));
     for (int i = 0; i < kDepth; ++i) {
-      const std::string p = "blocks." + std::to_string(i) + ".";
-      kernels::vision::layer_norm(x, dev.at(p + "norm1.weight"), dev.at(p + "norm1.bias"), 1e-6f, h, stream);
-      linear(p + "attn.qkv", h, qkv);
+      const BlockSlice& b = m.blocks[static_cast<std::size_t>(i)];
+      kernels::vision::layer_norm(x, view(b.norm1_w), view(b.norm1_b), 1e-6f, h, stream);
+      linear(b.qkv, h, qkv);
       kernels::vision::qkv_rope_pad(qkv, cos, sin, qp, kp, vp, stream);
       attention::flash_fwd(qp, kp, vp, attn, cu_dev, cu_dev, max_len, /*causal=*/false, scale, fa_ws, fa_bytes, stream);
       kernels::vision::unpad_heads(attn, h, stream);
-      linear(p + "attn.proj", h, y);
+      linear(b.proj, h, y);
       kernels::residual_add(x, y, x, stream);
-      kernels::vision::layer_norm(x, dev.at(p + "norm2.weight"), dev.at(p + "norm2.bias"), 1e-6f, h, stream);
-      linear(p + "mlp.linear_fc1", h, mlp);
+      kernels::vision::layer_norm(x, view(b.norm2_w), view(b.norm2_b), 1e-6f, h, stream);
+      linear(b.fc1, h, mlp);
       kernels::vision::gelu_tanh(mlp, stream);
-      linear(p + "mlp.linear_fc2", mlp, y);
+      linear(b.fc2, mlp, y);
       kernels::residual_add(x, y, x, stream);
     }
 
     // Merger: LayerNorm per patch, then each 2x2 block (consecutive in block order) as one 4608-wide row.
-    kernels::vision::layer_norm(x, dev.at("merger.norm.weight"), dev.at("merger.norm.bias"), 1e-6f, h, stream);
+    kernels::vision::layer_norm(x, view(m.merger_norm_w), view(m.merger_norm_b), 1e-6f, h, stream);
     const Tensor merged = h.reshaped({tokens, kDim * 4});
     Tensor fc1 = arena.alloc_tensor(DType::kBF16, {tokens, kDim * 4});
-    linear("merger.linear_fc1", merged, fc1);
+    linear(m.merger_fc1, merged, fc1);
     kernels::vision::gelu_erf(fc1, stream);
-    linear("merger.linear_fc2", fc1, out);
+    linear(m.merger_fc2, fc1, out);
     MI_CUDA_CHECK(cudaStreamSynchronize(stream));
   } catch (...) {
     // Wait for queued work on `stream` before rolling back the arena and destroying host buffers.

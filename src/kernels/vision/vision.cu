@@ -26,15 +26,34 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 // One block of 256 threads per row; two passes over the row (mean, then variance), as torch's fp32 accumulation does.
+// Vectorized 8-bf16 (16-byte) loads/stores when cols % 8 == 0 (all Qwen3.5 vision dims: 1152).
 __global__ void layer_norm_kernel(const bf16* x, const bf16* w, const bf16* b, bf16* out, int cols, float eps) {
   __shared__ float partial[8];
   const std::int64_t row = blockIdx.x;
   const bf16* xr = x + row * cols;
   bf16* yr = out + row * cols;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const bool vec8 = (cols & 7) == 0 && (reinterpret_cast<std::uintptr_t>(xr) & 15) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(yr) & 15) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(w) & 15) == 0 &&
+                    (reinterpret_cast<std::uintptr_t>(b) & 15) == 0;
 
   float s = 0.0f;
-  for (int c = threadIdx.x; c < cols; c += blockDim.x) s += __bfloat162float(xr[c]);
+  if (vec8) {
+    const int n8 = cols >> 3;
+    const auto* x4 = reinterpret_cast<const uint4*>(xr);
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+      const uint4 raw = x4[i];
+      const auto* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __bfloat1622float2(h[j]);
+        s += f.x + f.y;
+      }
+    }
+  } else {
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) s += __bfloat162float(xr[c]);
+  }
   s = warp_sum(s);
   if (lane == 0) partial[warp] = s;
   __syncthreads();
@@ -44,9 +63,24 @@ __global__ void layer_norm_kernel(const bf16* x, const bf16* w, const bf16* b, b
   __syncthreads();
 
   float v = 0.0f;
-  for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-    const float d = __bfloat162float(xr[c]) - mean;
-    v += d * d;
+  if (vec8) {
+    const int n8 = cols >> 3;
+    const auto* x4 = reinterpret_cast<const uint4*>(xr);
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+      const uint4 raw = x4[i];
+      const auto* h = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __bfloat1622float2(h[j]);
+        const float dx = f.x - mean, dy = f.y - mean;
+        v += dx * dx + dy * dy;
+      }
+    }
+  } else {
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+      const float d = __bfloat162float(xr[c]) - mean;
+      v += d * d;
+    }
   }
   v = warp_sum(v);
   if (lane == 0) partial[warp] = v;
@@ -55,25 +89,106 @@ __global__ void layer_norm_kernel(const bf16* x, const bf16* w, const bf16* b, b
   for (int i = 0; i < 8; ++i) var += partial[i];
   const float rstd = rsqrtf(var / static_cast<float>(cols) + eps);
 
-  for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-    const float y = (__bfloat162float(xr[c]) - mean) * rstd * __bfloat162float(w[c]) + __bfloat162float(b[c]);
-    yr[c] = __float2bfloat16(y);
+  if (vec8) {
+    const int n8 = cols >> 3;
+    const auto* x4 = reinterpret_cast<const uint4*>(xr);
+    const auto* w4 = reinterpret_cast<const uint4*>(w);
+    const auto* b4 = reinterpret_cast<const uint4*>(b);
+    auto* y4 = reinterpret_cast<uint4*>(yr);
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+      const uint4 rx = x4[i], rw = w4[i], rb = b4[i];
+      const auto* hx = reinterpret_cast<const __nv_bfloat162*>(&rx);
+      const auto* hw = reinterpret_cast<const __nv_bfloat162*>(&rw);
+      const auto* hb = reinterpret_cast<const __nv_bfloat162*>(&rb);
+      uint4 ry;
+      auto* hy = reinterpret_cast<__nv_bfloat162*>(&ry);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 fx = __bfloat1622float2(hx[j]);
+        const float2 fw = __bfloat1622float2(hw[j]);
+        const float2 fb = __bfloat1622float2(hb[j]);
+        hy[j] = __floats2bfloat162_rn((fx.x - mean) * rstd * fw.x + fb.x,
+                                      (fx.y - mean) * rstd * fw.y + fb.y);
+      }
+      y4[i] = ry;
+    }
+  } else {
+    for (int c = threadIdx.x; c < cols; c += blockDim.x) {
+      const float y = (__bfloat162float(xr[c]) - mean) * rstd * __bfloat162float(w[c]) + __bfloat162float(b[c]);
+      yr[c] = __float2bfloat16(y);
+    }
+  }
+}
+
+template <bool kTanh>
+__device__ __forceinline__ float gelu_scalar(float v) {
+  if constexpr (kTanh) {
+    constexpr float kBeta = 0.7978845608028654f;  // sqrt(2 / pi)
+    return 0.5f * v * (1.0f + tanhf(kBeta * (v + 0.044715f * v * v * v)));
+  } else {
+    return 0.5f * v * (1.0f + erff(v * 0.7071067811865476f));
   }
 }
 
 template <bool kTanh>
 __global__ void gelu_kernel(bf16* x, std::int64_t n) {
+  const std::int64_t n8 = n >> 3;
+  if ((reinterpret_cast<std::uintptr_t>(x) & 15) == 0) {
+    auto* x4 = reinterpret_cast<uint4*>(x);
+    for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n8;
+         i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+      uint4 raw = x4[i];
+      auto* h = reinterpret_cast<__nv_bfloat162*>(&raw);
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 f = __bfloat1622float2(h[j]);
+        h[j] = __floats2bfloat162_rn(gelu_scalar<kTanh>(f.x), gelu_scalar<kTanh>(f.y));
+      }
+      x4[i] = raw;
+    }
+    const std::int64_t tail_base = n8 << 3;
+    for (std::int64_t i = tail_base + static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+      x[i] = __float2bfloat16(gelu_scalar<kTanh>(__bfloat162float(x[i])));
+    }
+    return;
+  }
   for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
        i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
-    const float v = __bfloat162float(x[i]);
-    float y;
-    if constexpr (kTanh) {
-      constexpr float kBeta = 0.7978845608028654f;  // sqrt(2 / pi)
-      y = 0.5f * v * (1.0f + tanhf(kBeta * (v + 0.044715f * v * v * v)));
-    } else {
-      y = 0.5f * v * (1.0f + erff(v * 0.7071067811865476f));
+    x[i] = __float2bfloat16(gelu_scalar<kTanh>(__bfloat162float(x[i])));
+  }
+}
+
+// Fused bilinear pos_embed interpolation + residual add into x[patch, dim] (1 CTA per patch, 256 threads).
+__global__ void add_pos_embed_kernel(bf16* x, const bf16* pos_table, const PosSample* samples, int cols) {
+  const std::int64_t p = blockIdx.x;
+  const PosSample s = samples[p];
+  const int n8 = cols >> 3;
+  auto* xr = reinterpret_cast<uint4*>(x + p * cols);
+  const auto* p0 = reinterpret_cast<const uint4*>(pos_table + static_cast<std::int64_t>(s.idx[0]) * cols);
+  const auto* p1 = reinterpret_cast<const uint4*>(pos_table + static_cast<std::int64_t>(s.idx[1]) * cols);
+  const auto* p2 = reinterpret_cast<const uint4*>(pos_table + static_cast<std::int64_t>(s.idx[2]) * cols);
+  const auto* p3 = reinterpret_cast<const uint4*>(pos_table + static_cast<std::int64_t>(s.idx[3]) * cols);
+  for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+    uint4 rx = xr[i];
+    const uint4 r0 = p0[i], r1 = p1[i], r2 = p2[i], r3 = p3[i];
+    auto* hx = reinterpret_cast<__nv_bfloat162*>(&rx);
+    const auto* h0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+    const auto* h1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+    const auto* h2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
+    const auto* h3 = reinterpret_cast<const __nv_bfloat162*>(&r3);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float2 fx = __bfloat1622float2(hx[j]);
+      const float2 f0 = __bfloat1622float2(h0[j]);
+      const float2 f1 = __bfloat1622float2(h1[j]);
+      const float2 f2 = __bfloat1622float2(h2[j]);
+      const float2 f3 = __bfloat1622float2(h3[j]);
+      const float px = __bfloat162float(__float2bfloat16_rn(f0.x * s.wt[0] + f1.x * s.wt[1] + f2.x * s.wt[2] + f3.x * s.wt[3]));
+      const float py = __bfloat162float(__float2bfloat16_rn(f0.y * s.wt[0] + f1.y * s.wt[1] + f2.y * s.wt[2] + f3.y * s.wt[3]));
+      hx[j] = __floats2bfloat162_rn(fx.x + px, fx.y + py);
     }
-    x[i] = __float2bfloat16(y);
+    xr[i] = rx;
   }
 }
 
@@ -116,30 +231,89 @@ __global__ void unpad_kernel(const bf16* attn, bf16* out, std::int64_t tokens) {
   out[i] = attn[(t * kHeads + h) * kPaddedHeadDim + c];
 }
 
-// kron^n(H4)[i][j] is the product over base-4 digits of H4[a][b], which is -1 exactly when a + b == 3.
-__device__ __forceinline__ float hadamard_sign(int i, int j, int digits) {
-  int neg = 0;
-  for (int d = 0; d < digits; ++d, i >>= 2, j >>= 2) neg ^= ((i & 3) + (j & 3) == 3) ? 1 : 0;
-  return neg ? -1.0f : 1.0f;
-}
-
-__global__ void dequant_kernel(const std::int8_t* q, const float* scale, bf16* out, std::int64_t rows, std::int64_t k, int g,
-                               int digits, float inv_sqrt_g) {
+// Plain INT8 -> BF16 dequantization (no rotation).
+__global__ void dequant_plain_kernel(const std::int8_t* q, const float* scale, bf16* out, std::int64_t rows,
+                                     std::int64_t k) {
   const std::int64_t n = rows * k;
   for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < n;
        idx += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
-    const std::int64_t r = idx / k;
-    const std::int64_t c = idx % k;
-    const float s = scale[r];
-    if (g == 0) {
-      out[idx] = __float2bfloat16(static_cast<float>(q[idx]) * s);
-      continue;
+    out[idx] = __float2bfloat16(static_cast<float>(q[idx]) * scale[idx / k]);
+  }
+}
+
+// Fast radix-4 Walsh-Hadamard ConvRot dequantizer in shared memory: O(g log g) instead of O(g^2) with 1 global load
+// and 1 global store per element! H4[a][b] = (a + b == 3 ? -1 : +1), so (H4 / 2) * v has y[a] = 0.5*(v0+v1+v2+v3) - v[3-a].
+__global__ void dequant_fwht_kernel(const std::int8_t* q, const float* scale, bf16* out,
+                                    std::int64_t total_groups, std::int64_t groups_per_row, int g, int digits) {
+  __shared__ float sh[1024];
+  const int tid = threadIdx.x;  // 0..255
+  if (g <= 256) {
+    const int gpb = 256 / g;
+    const int local_g = tid / g;
+    const int j = tid - local_g * g;
+    const int q_per_g = g >> 2;  // g / 4 butterflies per group
+    const std::int64_t total_blocks = (total_groups + gpb - 1) / gpb;
+    for (std::int64_t bid = blockIdx.x; bid < total_blocks; bid += gridDim.x) {
+      const std::int64_t gid = bid * gpb + local_g;
+      if (gid < total_groups) {
+        const std::int64_t r = gid / groups_per_row;
+        sh[tid] = static_cast<float>(q[gid * g + j]) * scale[r];
+      }
+      __syncthreads();
+      for (int d = 0; d < digits; ++d) {
+        if (tid < 64) {
+          const int bg = tid / q_per_g;
+          const int b = tid - bg * q_per_g;
+          const int stride = 1 << (2 * d);
+          const int blk = b / stride;
+          const int off = b - blk * stride;
+          const int i0 = bg * g + blk * (4 * stride) + off;
+          const int i1 = i0 + stride, i2 = i1 + stride, i3 = i2 + stride;
+          const float v0 = sh[i0], v1 = sh[i1], v2 = sh[i2], v3 = sh[i3];
+          const float half_s = 0.5f * (v0 + v1 + v2 + v3);
+          sh[i0] = half_s - v3;
+          sh[i1] = half_s - v2;
+          sh[i2] = half_s - v1;
+          sh[i3] = half_s - v0;
+        }
+        __syncthreads();
+      }
+      if (gid < total_groups) out[gid * g + j] = __float2bfloat16(sh[tid]);
+      __syncthreads();
     }
-    const std::int64_t base = r * k + (c / g) * g;
-    const int j = static_cast<int>(c % g);
-    float acc = 0.0f;
-    for (int i = 0; i < g; ++i) acc = fmaf(static_cast<float>(q[base + i]) * s, hadamard_sign(i, j, digits) * inv_sqrt_g, acc);
-    out[idx] = __float2bfloat16(acc);
+    return;
+  }
+  // g == 1024: 256 threads load 4 values each into sh[1024], and every thread runs 1 butterfly per stage.
+  for (std::int64_t gid = blockIdx.x; gid < total_groups; gid += gridDim.x) {
+    const std::int64_t r = gid / groups_per_row;
+    const float s = scale[r];
+    const std::int64_t base = gid * g;
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int j = tid + 256 * t;
+      sh[j] = static_cast<float>(q[base + j]) * s;
+    }
+    __syncthreads();
+    for (int d = 0; d < digits; ++d) {
+      const int stride = 1 << (2 * d);
+      const int blk = tid / stride;
+      const int off = tid - blk * stride;
+      const int i0 = blk * (4 * stride) + off;
+      const int i1 = i0 + stride, i2 = i1 + stride, i3 = i2 + stride;
+      const float v0 = sh[i0], v1 = sh[i1], v2 = sh[i2], v3 = sh[i3];
+      const float half_s = 0.5f * (v0 + v1 + v2 + v3);
+      sh[i0] = half_s - v3;
+      sh[i1] = half_s - v2;
+      sh[i2] = half_s - v1;
+      sh[i3] = half_s - v0;
+      __syncthreads();
+    }
+#pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const int j = tid + 256 * t;
+      out[base + j] = __float2bfloat16(sh[j]);
+    }
+    __syncthreads();
   }
 }
 
@@ -211,6 +385,19 @@ void unpad_heads(const Tensor& attn, const Tensor& out, cudaStream_t stream) {
   MI_CUDA_CHECK_LAUNCH();
 }
 
+void add_pos_embed(const Tensor& x, const Tensor& pos_table, const PosSample* samples, cudaStream_t stream) {
+  constexpr const char* op = "add_pos_embed";
+  check_bf16(op, "x", x);
+  check_bf16(op, "pos_table", pos_table);
+  require(x.rank == 2 && pos_table.rank == 2 && x.dim(1) == pos_table.dim(1) && (x.dim(1) % 8) == 0, op,
+          "expected x [N, C] and pos_table [R, C] with C % 8 == 0");
+  require(samples != nullptr || x.dim(0) == 0, op, "samples is null");
+  if (x.dim(0) == 0) return;
+  add_pos_embed_kernel<<<static_cast<unsigned>(x.dim(0)), 256, 0, stream>>>(
+      x.ptr<bf16>(), pos_table.ptr<const bf16>(), samples, static_cast<int>(x.dim(1)));
+  MI_CUDA_CHECK_LAUNCH();
+}
+
 void dequantize_convrot(const Tensor& q, const Tensor& scale, int g, const Tensor& out, cudaStream_t stream) {
   constexpr const char* op = "dequantize_convrot";
   require(q.dtype == DType::kI8 && q.rank == 2, op, "expected q i8 [N, K]");
@@ -220,12 +407,20 @@ void dequantize_convrot(const Tensor& q, const Tensor& scale, int g, const Tenso
   int digits = 0;
   if (g != 0) {
     for (int v = g; v > 1; v >>= 2) ++digits;
-    require((1 << (2 * digits)) == g && q.dim(1) % g == 0, op, "group must be a power of 4 dividing K");
+    require(g <= 1024 && (1 << (2 * digits)) == g && q.dim(1) % g == 0, op, "group must be a power of 4 <= 1024 dividing K");
   }
   if (q.numel() == 0) return;
-  dequant_kernel<<<grid_for(q.numel(), 256), 256, 0, stream>>>(q.ptr<const std::int8_t>(), scale.ptr<const float>(),
-                                                               out.ptr<bf16>(), q.dim(0), q.dim(1), g, digits,
-                                                               g ? 1.0f / static_cast<float>(1 << digits) : 1.0f);
+  if (g == 0) {
+    dequant_plain_kernel<<<grid_for(q.numel(), 256), 256, 0, stream>>>(q.ptr<const std::int8_t>(), scale.ptr<const float>(),
+                                                                       out.ptr<bf16>(), q.dim(0), q.dim(1));
+  } else {
+    const std::int64_t groups_per_row = q.dim(1) / g;
+    const std::int64_t total_groups = q.dim(0) * groups_per_row;
+    const std::int64_t gpb = g <= 256 ? 256 / g : 1;
+    const std::int64_t blocks = std::min<std::int64_t>((total_groups + gpb - 1) / gpb, 65535 * 8);
+    dequant_fwht_kernel<<<static_cast<unsigned>(blocks), 256, 0, stream>>>(
+        q.ptr<const std::int8_t>(), scale.ptr<const float>(), out.ptr<bf16>(), total_groups, groups_per_row, g, digits);
+  }
   MI_CUDA_CHECK_LAUNCH();
 }
 
