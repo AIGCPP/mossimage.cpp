@@ -11,7 +11,7 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(constant_id = 0) const uint TAPS = 9;
-layout(constant_id = 1) const bool UPSAMPLE = false;
+layout(constant_id = 1) const uint CONV_MODE = 0;
 layout(constant_id = 2) const bool TF32 = true;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4s { vec4 d[]; };
@@ -55,12 +55,19 @@ bool row_base(uint m, uint tap, out uint64_t at) {
     return true;
   }
   const uint oy = m / pc.W, ox = m - oy * pc.W;
-  const int iy = int(oy) + int(tap / 3u) - 1, ix = int(ox) + int(tap % 3u) - 1;
-  if (iy < 0 || ix < 0 || iy >= int(pc.H) || ix >= int(pc.W)) return false;
-  if (UPSAMPLE) {
-    at = pc.a + (uint64_t(uint(iy) >> 1) * (pc.W >> 1) + (uint(ix) >> 1)) * pc.C * 4ul;
+  if (CONV_MODE == 2u) {
+    const uint iy = oy * 2u + (tap / 3u), ix = ox * 2u + (tap % 3u);
+    const uint in_w = pc.W * 2u;
+    if (iy >= pc.lda || ix >= in_w) return false;
+    at = pc.a + (uint64_t(iy) * in_w + ix) * pc.C * 4ul;
   } else {
-    at = pc.a + (uint64_t(iy) * pc.W + uint(ix)) * pc.C * 4ul;
+    const int iy = int(oy) + int(tap / 3u) - 1, ix = int(ox) + int(tap % 3u) - 1;
+    if (iy < 0 || ix < 0 || iy >= int(pc.H) || ix >= int(pc.W)) return false;
+    if (CONV_MODE == 1u) {
+      at = pc.a + (uint64_t(uint(iy) >> 1) * (pc.W >> 1) + (uint(ix) >> 1)) * pc.C * 4ul;
+    } else {
+      at = pc.a + (uint64_t(iy) * pc.W + uint(ix)) * pc.C * 4ul;
+    }
   }
   return true;
 }

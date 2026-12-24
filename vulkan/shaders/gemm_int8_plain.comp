@@ -1,0 +1,151 @@
+// Plain Vulkan 1.2 fallback for INT8 ConvRot GEMMs (no cooperative matrices or shaderInt8 required):
+//   out[M, N] = epilogue((A_q[M, K] * B_q[N, K]^T) * x_scale[M] * w_scale[N])
+// Reads packed 4-byte words of signed int8 and accumulates exact int32 dot products per 128x128 tile.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const int MODE = 1;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Uints { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Float4s { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t a;
+  uint64_t b;
+  uint64_t out_;
+  uint64_t gate;
+  uint M;
+  uint N;
+  uint K;
+  uint lda;
+  uint ldb;
+  uint ldo;
+  uint64_t x_scale;
+  uint64_t w_scale;
+} pc;
+
+const uint BM = 128u;
+const uint BN = 128u;
+const uint BK = 8u;
+const uint LINE = 132u;
+const uint STAGE = BK * LINE;
+
+shared int sa[2u * STAGE];
+shared int sb[2u * STAGE];
+
+ivec4 unpack4_i8(uint w) {
+  return ivec4(bitfieldExtract(int(w), 0, 8), bitfieldExtract(int(w), 8, 8),
+               bitfieldExtract(int(w), 16, 8), bitfieldExtract(int(w), 24, 8));
+}
+
+uint b_row(uint n_base, uint r) {
+  if (MODE != 3) return n_base + r;
+  return r < BN / 2u ? n_base + r : pc.N + n_base + (r - BN / 2u);
+}
+bool b_valid(uint n_base, uint r) { return (MODE == 3 ? n_base + r % (BN / 2u) : n_base + r) < pc.N; }
+
+void load(uint m_base, uint n_base, uint k0, out ivec4 ra, out ivec4 rb) {
+  const uint i = gl_LocalInvocationIndex;
+  const uint r = i / 2u, k = k0 + (i % 2u) * 4u;
+  ra = ivec4(0);
+  rb = ivec4(0);
+  if (k < pc.K) {
+    const uint m = m_base + r;
+    if (m < pc.M) ra = unpack4_i8(Uints(pc.a + uint64_t(m) * pc.lda + k).d[0]);
+    if (b_valid(n_base, r)) rb = unpack4_i8(Uints(pc.b + uint64_t(b_row(n_base, r)) * pc.ldb + k).d[0]);
+  }
+}
+
+void store(uint stage, ivec4 ra, ivec4 rb) {
+  const uint i = gl_LocalInvocationIndex;
+  const uint r = i / 2u, k = (i % 2u) * 4u;
+  [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+    const uint f = stage * STAGE + (k + j) * LINE + r;
+    sa[f] = ra[j];
+    sb[f] = rb[j];
+  }
+}
+
+void main() {
+  const uint i = gl_LocalInvocationIndex;
+  const uint tx = i % 16u, ty = i / 16u;
+  const uint cols_per_tile = MODE == 3 ? BN / 2u : BN;
+  const uint m_base = gl_WorkGroupID.y * BM, n_base = gl_WorkGroupID.x * cols_per_tile;
+
+  ivec4 acc[8][2];
+  [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+    acc[r][0] = ivec4(0);
+    acc[r][1] = ivec4(0);
+  }
+
+  const uint steps = (pc.K + BK - 1u) / BK;
+  ivec4 ra, rb;
+  load(m_base, n_base, 0u, ra, rb);
+  store(0u, ra, rb);
+  barrier();
+  for (uint step = 0u; step < steps; ++step) {
+    const bool more = step + 1u < steps;
+    if (more) load(m_base, n_base, (step + 1u) * BK, ra, rb);
+    const uint base = (step & 1u) * STAGE;
+    [[unroll]] for (uint k = 0u; k < BK; ++k) {
+      const uint line = base + k * LINE;
+      const uint ar = line + 4u * ty, bc = line + 4u * tx;
+      const ivec4 a_lo = ivec4(sa[ar], sa[ar + 1u], sa[ar + 2u], sa[ar + 3u]);
+      const ivec4 a_hi = ivec4(sa[ar + 64u], sa[ar + 65u], sa[ar + 66u], sa[ar + 67u]);
+      const ivec4 b_lo = ivec4(sb[bc], sb[bc + 1u], sb[bc + 2u], sb[bc + 3u]);
+      const ivec4 b_hi = ivec4(sb[bc + 64u], sb[bc + 65u], sb[bc + 66u], sb[bc + 67u]);
+      [[unroll]] for (uint r = 0u; r < 4u; ++r) {
+        acc[r][0] += ivec4(a_lo[r]) * b_lo;
+        acc[r][1] += ivec4(a_lo[r]) * b_hi;
+        acc[r + 4u][0] += ivec4(a_hi[r]) * b_lo;
+        acc[r + 4u][1] += ivec4(a_hi[r]) * b_hi;
+      }
+    }
+    if (more) store((step + 1u) & 1u, ra, rb);
+    barrier();
+  }
+
+  [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+    const uint m = m_base + 4u * ty + r % 4u + 64u * (r / 4u);
+    if (m >= pc.M) continue;
+    const float xs = Floats(pc.x_scale).d[m];
+    [[unroll]] for (uint g = 0u; g < (MODE == 3 ? 1u : 2u); ++g) {
+      const uint n = n_base + 4u * tx + 64u * g;
+      if (n >= pc.N) continue;
+      const vec4 ws = Float4s(pc.w_scale + uint64_t(n) * 4ul).d[0];
+      precise const vec4 sc = ws * xs;
+      precise const vec4 v = vec4(acc[r][g]) * sc;
+      const uint64_t at = uint64_t(m) * pc.ldo + n;
+      if (MODE == 0) {
+        Floats out_f = Floats(pc.out_ + at * 4ul);
+        out_f.d[0] = v.x; out_f.d[1] = v.y; out_f.d[2] = v.z; out_f.d[3] = v.w;
+        continue;
+      }
+      Words out_w = Words(pc.out_ + at * 2ul);
+      if (MODE == 1) {
+        out_w.d[0] = bf4(v);
+      } else if (MODE == 2) {
+        const vec4 gate = f4(Words(pc.gate + uint64_t(n) * 2ul).d[0]);
+        precise const vec4 gated = rbf4(v) * gate;
+        precise const vec4 sum = f4(out_w.d[0]) + rbf4(gated);
+        out_w.d[0] = bf4(sum);
+      } else if (MODE == 3) {
+        const vec4 ws_g = Float4s(pc.w_scale + uint64_t(pc.N + n) * 4ul).d[0];
+        precise const vec4 sc_g = ws_g * xs;
+        precise const vec4 vg = vec4(acc[r][1]) * sc_g;
+        out_w.d[0] = bf4(situ(rbf4(v), rbf4(vg)));
+      } else {
+        precise const vec4 biased = v + f4(Words(pc.gate + uint64_t(n) * 2ul).d[0]);
+        if (MODE == 4) {
+          out_w.d[0] = bf4(biased);
+        } else {
+          precise const vec4 sum = f4(out_w.d[0]) + rbf4(biased);
+          out_w.d[0] = bf4(sum);
+        }
+      }
+    }
+  }
+}

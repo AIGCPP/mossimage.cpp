@@ -179,7 +179,7 @@ struct TextEncoder::Impl {
   TextEncoderStats stats;
 
   Impl(Device& d, const std::filesystem::path& dir, BlockPath p, TextEncoderOptions o)
-      : device(d), path(p), options(o), gemm(d, p), te(d) {
+      : device(d), path(p), options(o), gemm(d, p), te(d, p) {
     const std::map<std::string, std::string> index = st::read_index(dir / "model.safetensors.index.json");
     for (const auto& [name, shard] : index) {
       if (name.rfind("language_model.", 0) != 0) continue;
@@ -542,7 +542,8 @@ std::vector<std::vector<std::uint16_t>> TextEncoder::Impl::encode(const std::vec
           a.scale = 0.0625f;
           // Query rows in pieces: row i costs about 4 * 256 * (i + 1) FLOP per head.
           const double per_row = 4.0 * kTeHeadDim * kTeHeads * len;
-          const auto step = std::max(16u, static_cast<std::uint32_t>(std::floor(sub.budget() / per_row)) / 16 * 16);
+          const std::uint32_t align = te.attention_coop() ? 64u : 16u;
+          const auto step = std::max(align, static_cast<std::uint32_t>(std::floor(sub.budget() / per_row)) / align * align);
           for (std::uint32_t r0 = 0; r0 < len; r0 += step) {
             a.q_first = r0;
             a.rows = std::min(step, len - r0);

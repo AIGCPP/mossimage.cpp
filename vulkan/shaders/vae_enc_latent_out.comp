@@ -1,0 +1,36 @@
+// FLUX.2 VAE encoder latent output (exact inverse of vae_latent_unpack.comp, mode = mean / argmax):
+//   z[4c + 2p + q, i, j] = (moments[2i + p, 2j + q, c] - mean[4c + 2p + q]) / scale[4c + 2p + q]
+// for moments [2h, 2w, 64] fp32 NHWC (first 32 channels are the mean) and z [128, h, w] fp32 NCHW, with
+// scale = sqrt(var + 1e-4) formed on the host.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PC {
+  uint64_t moments;
+  uint64_t scale;
+  uint64_t mean;
+  uint64_t z;
+  uint h;
+  uint w;
+} pc;
+
+void main() {
+  const uint idx = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationIndex;
+  const uint hw = pc.h * pc.w;
+  if (idx >= hw * 128u) return;
+  const uint ch = idx / hw;
+  const uint rem = idx - ch * hw;
+  const uint i = rem / pc.w, j = rem - i * pc.w;
+  const uint c = ch >> 2u;
+  const uint p = (ch >> 1u) & 1u;
+  const uint q = ch & 1u;
+  const uint oy = 2u * i + p, ox = 2u * j + q;
+  const uint64_t m_off = (uint64_t(oy) * (2u * pc.w) + ox) * 64ul + c;
+  const float m = Floats(pc.moments + m_off * 4ul).d[0];
+  precise const float shifted = m - Floats(pc.mean).d[ch];
+  precise const float norm = shifted / Floats(pc.scale).d[ch];
+  Floats(pc.z + uint64_t(idx) * 4ul).d[0] = norm;
+}

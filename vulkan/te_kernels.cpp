@@ -32,6 +32,12 @@ const std::uint32_t kGdnStateSpirv[] = {
 const std::uint32_t kAttentionSpirv[] = {
 #include "te_attention.spv.inc"
 };
+const std::uint32_t kAttentionCoopSpirv[] = {
+#include "te_attention_coop.spv.inc"
+};
+const std::uint32_t kAttentionCoopF16Spirv[] = {
+#include "te_attention_f16_coop.spv.inc"
+};
 const std::uint32_t kGateMulSpirv[] = {
 #include "te_gate_mul.spv.inc"
 };
@@ -134,7 +140,9 @@ GdnWorkspace GdnWorkspace::at(VkDeviceAddress base, std::uint32_t tokens) {
   return ws;
 }
 
-TeKernels::TeKernels(Device& device) {
+TeKernels::TeKernels(Device& device) : TeKernels(device, BlockPath::kPlain) {}
+
+TeKernels::TeKernels(Device& device, BlockPath path) {
   norm_ = pipeline(device, kNormSpirv, sizeof(NormPush), 0);
   norm_gated_ = pipeline(device, kNormSpirv, sizeof(NormPush), 1);
   conv_ = pipeline(device, kConvSpirv, sizeof(ConvPush));
@@ -143,7 +151,19 @@ TeKernels::TeKernels(Device& device) {
   gdn_chunk_ = pipeline(device, kGdnChunkSpirv, sizeof(GdnChunkPush));
   gdn_solve_ = pipeline(device, kGdnSolveSpirv, sizeof(GdnSolvePush));
   gdn_state_ = pipeline(device, kGdnStateSpirv, sizeof(GdnStatePush));
-  attention_ = pipeline(device, kAttentionSpirv, sizeof(AttentionPush));
+  const Capabilities& caps = device.info().caps;
+  if (path == BlockPath::kCoop && caps.coop_bf16) {
+    attention_ = std::make_unique<Pipeline>(device, kAttentionCoopSpirv, sizeof(kAttentionCoopSpirv),
+                                            sizeof(AttentionPush), 32);
+    attention_coop_ = true;
+  } else if (path == BlockPath::kCoopF16 && caps.coop_f16) {
+    attention_ = std::make_unique<Pipeline>(device, kAttentionCoopF16Spirv, sizeof(kAttentionCoopF16Spirv),
+                                            sizeof(AttentionPush), 32);
+    attention_coop_ = true;
+  } else {
+    attention_ = pipeline(device, kAttentionSpirv, sizeof(AttentionPush));
+    attention_coop_ = false;
+  }
   silu_mul_ = pipeline(device, kGateMulSpirv, sizeof(GateMulPush), 0);
   sigmoid_mul_ = pipeline(device, kGateMulSpirv, sizeof(GateMulPush), 1);
 }
@@ -233,17 +253,19 @@ void TeKernels::record_gated_delta_rule(VkCommandBuffer cb, const GdnArgs& a) co
 }
 
 void TeKernels::record_attention(VkCommandBuffer cb, const TeAttentionArgs& a) const {
-  require(a.ldq % 4 == 0 && a.ldk % 4 == 0 && a.ldv % 4 == 0 && a.ldo % 4 == 0 && a.hsq % 4 == 0 && a.hsk % 4 == 0 &&
-              a.hsv % 4 == 0 && a.hso % 4 == 0,
-          "attention: strides must be multiples of 4");
-  require(a.group >= 1 && a.heads % a.group == 0 && a.q_first % 16 == 0 && a.rows / 16 < kMaxGroups,
+  const std::uint32_t align = attention_coop_ ? 8u : 4u;
+  const std::uint32_t row_tile = attention_coop_ ? 64u : 16u;
+  require(a.ldq % align == 0 && a.ldk % align == 0 && a.ldv % align == 0 && a.ldo % align == 0 &&
+              a.hsq % align == 0 && a.hsk % align == 0 && a.hsv % align == 0 && a.hso % align == 0,
+          "attention: strides must be multiples of " + std::to_string(align));
+  require(a.group >= 1 && a.heads % a.group == 0 && a.q_first % 16 == 0 && a.rows / row_tile < kMaxGroups,
           "attention: bad head grouping, q_first not a multiple of 16, or too many rows");
   if (a.rows == 0) return;
   // In double then rounded, as FlashAttention (float * M_LOG2E).
   const float log2_scale = static_cast<float>(static_cast<double>(a.scale) * 1.4426950408889634074);
   const AttentionPush push{a.q,   a.k,   a.v,   a.o,       a.ldq,              a.ldk,   a.ldv,     a.ldo,
                            a.hsq, a.hsk, a.hsv, a.hso,     a.q_first,          a.q_first + a.rows, a.group, log2_scale};
-  attention_->dispatch(cb, &push, a.heads, (a.rows + 15) / 16);
+  attention_->dispatch(cb, &push, a.heads, (a.rows + row_tile - 1u) / row_tile);
   compute_barrier(cb);
 }
 

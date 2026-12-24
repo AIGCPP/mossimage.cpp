@@ -8,6 +8,7 @@
 #include <memory>
 #include <vector>
 
+#include "block.h"
 #include "runtime.h"
 
 namespace mi::vk {
@@ -66,7 +67,10 @@ struct TeAttentionArgs {
 class TeKernels {
  public:
   explicit TeKernels(Device& device);
+  TeKernels(Device& device, BlockPath path);
   ~TeKernels();
+
+  bool attention_coop() const { return attention_coop_; }
 
   void record_rms_norm(VkCommandBuffer cb, const RmsNormArgs& args) const;
   // One sequence of `tokens` rows: y = silu(causal_conv1d(x)), x and y bf16 [tokens, 8192] with strides ldx and ldy.
@@ -85,6 +89,7 @@ class TeKernels {
                        std::uint32_t cols, std::uint32_t block, std::uint32_t block_stride) const;
 
  private:
+  bool attention_coop_ = false;
   std::unique_ptr<Pipeline> norm_, norm_gated_, conv_, gates_, gdn_qk_, gdn_chunk_, gdn_solve_, gdn_state_, attention_,
       silu_mul_, sigmoid_mul_;
 };

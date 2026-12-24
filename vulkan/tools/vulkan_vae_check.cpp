@@ -771,20 +771,22 @@ int main(int argc, char** argv) {
         throw std::invalid_argument("unknown argument " + arg);
       }
     } catch (const std::exception& e) {
-      std::printf("%s\nusage: %s [--device N] [--path coop|plain] [--kat-only | --no-kat | --bench] [--vae FILE] [--latent NPY]\n"
+      std::printf("%s\nusage: %s [--device N] [--path coop|coop-f16|plain] [--kat-only | --no-kat | --bench] [--vae FILE] [--latent NPY]\n"
                   "       [--golden PNG] [--out PNG] [--crop H,W] [--iters N] [--max-macs N] [--profile] [--calibrate]\n",
                   e.what(), argv[0]);
       return 2;
     }
   }
-  if (!o.path.empty() && o.path != "coop" && o.path != "plain") {
-    std::printf("--path takes coop or plain\n");
+  if (!o.path.empty() && o.path != "coop" && o.path != "coop-f16" && o.path != "plain") {
+    std::printf("--path takes coop, coop-f16, or plain\n");
     return 2;
   }
   try {
     Device device(o.device);
-    const VaePath path = o.path.empty() ? (device.info().caps.coop_bf16 ? VaePath::kCoop : VaePath::kPlain)
-                                        : (o.path == "coop" ? VaePath::kCoop : VaePath::kPlain);
+    const VaePath path = o.path.empty()
+                             ? default_vae_path(device.info().caps)
+                             : (o.path == "coop" ? VaePath::kCoop
+                                                 : (o.path == "coop-f16" ? VaePath::kCoopF16 : VaePath::kPlain));
     std::printf("device %u: %s, path %s%s\n", device.info().index, device.info().name.c_str(), vae_path_name(path),
                 device.info().caps.coop_bf16 ? "" : (" (no coop: " + device.info().caps.coop_bf16_reason + ")").c_str());
     bool ok = true;

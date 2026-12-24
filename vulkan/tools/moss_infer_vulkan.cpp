@@ -1,7 +1,7 @@
-// moss-infer-vulkan: text to image on the Vulkan backend, a standalone program for GPUs the CUDA engine does not support.
-// It needs neither CUDA nor an NVIDIA driver, only a Vulkan driver. Its flags are those of `moss-infer generate` that the
-// backend runs, checked as the engine checks them; the tokenizer, the seed's initial noise, the schedule and the PNG writer are the engine's own sources,
-// so a seed gives the same inputs as on CUDA. Exit status: 0 done, 1 failed, 2 a usage error or an unsupported request.
+// moss-infer-vulkan: standalone text-to-image, img2img, and inpainting program on the Vulkan backend.
+// Needs neither CUDA nor an NVIDIA driver, only a Vulkan 1.2+ driver (Vulkan 1.3 + VK_KHR_cooperative_matrix for
+// Tensor Core / WMMA acceleration). Supports BF16 and INT8 ConvRot DiTs, LoRA/LoHa/LoKr merging, multiple samplers
+// and schedulers, exact tiled VAE decoding, and img2img / inpainting.
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -18,9 +18,12 @@
 #include <vector>
 
 #include "generate.h"
+#include "lora.h"
 #include "mossinfer/mossinfer.h"
 #include "npy.h"
+#include "pipeline/pipeline_image.h"
 #include "pipeline/png_writer.h"
+#include "pipeline/rng_torch_compat.h"
 #include "pipeline/samplers/initial_noise.h"
 #include "pipeline/samplers/schedules.h"
 #include "runtime.h"
@@ -28,14 +31,13 @@
 #include "tokenizer/qwen_bpe.h"
 #include "util/path.h"
 #include "util/regular_file.h"
+#include "vae.h"
 
 namespace {
 
 namespace fs = std::filesystem;
 using namespace mi;
 
-// pipeline.h's request bounds (kMaxSide, kMaxPixels, kMaxSteps, kMaxSeed, kMaxVramBytes), which validate() applies;
-// pipeline.h itself needs the CUDA headers.
 constexpr int kMaxSide = 4096;
 constexpr std::int64_t kMaxPixels = 4'200'000;
 constexpr int kMaxSteps = 10000;
@@ -44,32 +46,27 @@ constexpr double kMaxVramBytes = static_cast<double>(std::uint64_t{1024} << 30);
 
 constexpr const char* kUsage =
     "usage: moss-infer-vulkan --model <bundle_dir> --prompt <text> [-o <out.png>] [--latent-out <latents.npy>]\n"
-    "                         [--negative <text>] [--size <W>x<H>] [--width N] [--height N] [--steps N] [--cfg X]\n"
-    "                         [--shift X] [--seed N|-1] [--skip-layers \"22\"] [--max-seq N] [--tier reference]\n"
-    "                         [--device N] [--kernels coop|coop-f16|plain] [--vram-budget GiB] [--no-metadata]\n"
-    "                         [--quiet]\n"
-    "       moss-infer-vulkan --list-devices | --version | --help\n"
-    "Text to image with MOSS-Image Base or SFT (the bundle's bf16 files) on a Vulkan GPU, with the official euler sampler\n"
-    "and schedule: the fallback for GPUs the CUDA engine (moss-infer) does not support. The flags mean what they mean for\n"
-    "`moss-infer generate`; the defaults are the same (1024x1024, 50 steps, cfg 3, shift 5, seed 42, skip layers 22).\n"
-    "At least one of -o / --latent-out is required; without -o the VAE decode is skipped. --device picks a Vulkan device\n"
-    "(default: the first usable one, a discrete GPU first); --kernels picks the cooperative-matrix kernels on bf16 or f16\n"
-    "fragments or the plain ones (default: the first of those the device has). --vram-budget caps the device memory of\n"
-    "the VAE and the DiT: their weights, the DiT's activations and the VAE's decode; the DiT's blocks past it stream from\n"
-    "host memory every step (default: what the device has free). A run the budget or the device cannot hold is refused\n"
-    "before the text encoder runs. The device and kernels are printed at the start. Progress goes to stderr one line per event: `text encoder`, `denoise <step>/<steps> <seconds>`, `vae`, then\n"
-    "a summary.\n";
+    "                         [--dit <file.safetensors>] [--negative <text>] [--size <W>x<H>] [--width N] [--height N]\n"
+    "                         [--steps N] [--cfg X] [--shift X] [--seed N|-1] [--skip-layers \"22\"] [--max-seq N]\n"
+    "                         [--sampler euler|ab2|heun|dpmpp_2m|euler_ancestral|res_multistep]\n"
+    "                         [--scheduler moss|simple|normal|karras|exponential|beta|sgm_uniform]\n"
+    "                         [--lora <file>[:scale]]... [--lora-scale X]\n"
+    "                         [--init-image <png|jpg>] [--strength X] [--mask <png|jpg>] [--resize crop|fit|stretch]\n"
+    "                         [--tier reference|high] [--device N] [--kernels coop|coop-f16|plain]\n"
+    "                         [--vram-budget GiB] [--vae-tile px] [--no-metadata] [--quiet]\n"
+    "       moss-infer-vulkan --list-devices | --version | --help\n";
 
 struct Args {
-  fs::path model, out_png, out_latent;
+  fs::path model, dit, out_png, out_latent, init_image, mask;
   std::string prompt, negative;
   bool have_prompt = false, metadata = true, quiet = false, list = false, help = false, version = false;
-  int width = 1024, height = 1024, steps = 50, max_seq = 4096, device = -1;
-  double cfg = 3.0, shift = 5.0;
+  int width = 1024, height = 1024, steps = 50, max_seq = 4096, device = -1, vae_tile = 0;
+  double cfg = 3.0, shift = 5.0, strength = -1.0;
   std::uint64_t vram_budget = 0;
   std::int64_t seed = 42;
   std::vector<int> skip = {22};
-  std::string kernels;
+  std::string kernels, tier, sampler = "euler", scheduler = "moss", resize = "crop";
+  std::vector<vk::LoraSpec> loras;
 };
 
 [[noreturn]] void usage(const std::string& what) { throw std::invalid_argument(what); }
@@ -110,9 +107,9 @@ std::vector<int> layers(const std::string& v) {
   while (at < v.size()) {
     const std::size_t comma = v.find(',', at);
     std::string item = v.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
-    item.erase(0, item.find_first_not_of(' '));
-    item.erase(item.find_last_not_of(' ') + 1);
-    if (!item.empty()) {
+    const std::size_t first = item.find_first_not_of(' ');
+    if (first != std::string::npos) {
+      item = item.substr(first, item.find_last_not_of(' ') - first + 1);
       const int l = int32("--skip-layers", item);
       if (l < 0 || l >= vk::kDiTLayers) usage("--skip-layers takes block indices in [0, 41]");
       out.push_back(l);
@@ -123,7 +120,6 @@ std::vector<int> layers(const std::string& v) {
   return out;
 }
 
-// pipeline::vram_option_bytes: GiB to bytes, with its bounds and messages.
 std::uint64_t vram_bytes(const std::string& flag, double gib) {
   if (!std::isfinite(gib) || gib <= 0) usage(flag + " must be a finite positive number.");
   const double bytes = gib * static_cast<double>(std::uint64_t{1} << 30);
@@ -132,38 +128,49 @@ std::uint64_t vram_bytes(const std::string& flag, double gib) {
   return static_cast<std::uint64_t>(bytes);
 }
 
+vk::LoraSpec parse_lora_spec(const std::string& v) {
+  // Support "<path>:<strength>" when trailing part after ':' parses as a finite float and the file itself doesn't exist.
+  if (!fs::exists(util::path_from_utf8(v))) {
+    const std::size_t colon = v.rfind(':');
+    if (colon != std::string::npos && colon > 1) {
+      try {
+        const double s = number("--lora", v.substr(colon + 1));
+        return {util::path_from_utf8(v.substr(0, colon)), static_cast<float>(s)};
+      } catch (const std::invalid_argument&) {
+      }
+    }
+  }
+  return {util::path_from_utf8(v), 1.0f};
+}
+
 Args parse(const std::vector<std::string>& argv) {
   Args a;
   for (std::size_t i = 1; i < argv.size(); ++i) {
     const std::string& f = argv[i];
-    if (f == "--no-metadata") {
-      a.metadata = false;
-      continue;
-    }
-    if (f == "--quiet") {
-      a.quiet = true;
-      continue;
-    }
-    if (f == "--list-devices") {
-      a.list = true;
-      continue;
-    }
-    if (f == "-h" || f == "--help") {
-      a.help = true;
-      return a;
-    }
-    if (f == "--version") {
-      a.version = true;
-      return a;
-    }
+    if (f == "--no-metadata") { a.metadata = false; continue; }
+    if (f == "--quiet") { a.quiet = true; continue; }
+    if (f == "--list-devices") { a.list = true; continue; }
+    if (f == "-h" || f == "--help") { a.help = true; return a; }
+    if (f == "--version") { a.version = true; return a; }
     if (i + 1 >= argv.size()) usage(f + " needs a value");
     const std::string& v = argv[++i];
     if (f == "--model") a.model = util::path_from_utf8(v);
+    else if (f == "--dit") a.dit = util::path_from_utf8(v);
     else if (f == "--prompt") a.prompt = v, a.have_prompt = true;
     else if (f == "--negative") a.negative = v;
     else if (f == "-o" || f == "--output") a.out_png = util::path_from_utf8(v);
     else if (f == "--latent-out") a.out_latent = util::path_from_utf8(v);
-    else if (f == "--size") {
+    else if (f == "--init-image") a.init_image = util::path_from_utf8(v);
+    else if (f == "--mask") a.mask = util::path_from_utf8(v);
+    else if (f == "--strength") a.strength = number(f, v);
+    else if (f == "--resize") a.resize = v;
+    else if (f == "--sampler") a.sampler = v;
+    else if (f == "--scheduler") a.scheduler = v;
+    else if (f == "--lora") a.loras.push_back(parse_lora_spec(v));
+    else if (f == "--lora-scale") {
+      if (a.loras.empty()) usage("--lora-scale must follow --lora");
+      a.loras.back().strength = static_cast<float>(number(f, v));
+    } else if (f == "--size") {
       const std::size_t x = v.find('x');
       if (x == std::string::npos) usage("--size takes <W>x<H>");
       a.width = int32("--size", v.substr(0, x));
@@ -180,9 +187,10 @@ Args parse(const std::vector<std::string>& argv) {
     else if (f == "--device") a.device = int32(f, v);
     else if (f == "--kernels") a.kernels = v;
     else if (f == "--vram-budget") a.vram_budget = vram_bytes(f, number(f, v));
+    else if (f == "--vae-tile") a.vae_tile = int32(f, v);
     else if (f == "--tier") {
-      // The backend runs the bf16 files exactly as the reference tier does; the lossy tiers need the CUDA kernels.
-      if (v != "reference") usage("moss-infer-vulkan runs --tier reference only");
+      if (v != "reference" && v != "high") usage("moss-infer-vulkan supports --tier reference or high");
+      a.tier = v;
     }
     else usage("unknown or unsupported flag " + f);
   }
@@ -190,7 +198,6 @@ Args parse(const std::vector<std::string>& argv) {
   if (a.model.empty() || !a.have_prompt) usage("--model and --prompt are required");
   if (a.out_png.empty() && a.out_latent.empty()) usage("at least one of -o / --latent-out is required");
   if (a.device < -1) usage("--device takes a device index, or -1 for the first usable device");
-  // pipeline::validate()'s checks and messages, for the settings this program takes.
   if (tok::python_strip(a.prompt).empty()) usage("Enter a prompt.");
   if (a.height <= 0 || a.width <= 0 || a.height % 16 != 0 || a.width % 16 != 0) {
     usage("Height and width must be positive multiples of 16.");
@@ -209,6 +216,18 @@ Args parse(const std::vector<std::string>& argv) {
   if (!a.kernels.empty() && a.kernels != "coop" && a.kernels != "coop-f16" && a.kernels != "plain") {
     usage("--kernels takes coop, coop-f16 or plain");
   }
+  if (a.vae_tile < 0 || (a.vae_tile > 0 && a.vae_tile % 8 != 0)) {
+    usage("--vae-tile must be 0 (auto) or a positive multiple of 8");
+  }
+  if (!a.mask.empty() && a.init_image.empty()) usage("--mask requires --init-image");
+  if (a.strength >= 0.0) {
+    if (a.strength <= 0.0 || a.strength > 1.0) usage("--strength must be in (0, 1]");
+  } else {
+    a.strength = a.init_image.empty() ? 1.0 : 0.75;
+  }
+  (void)vk::parse_vk_sampler(a.sampler);
+  (void)pipeline::parse_scheduler(a.scheduler);
+  (void)pipeline::parse_resize_mode(a.resize);
   return a;
 }
 
@@ -222,8 +241,12 @@ int list_devices() {
       std::printf("  unusable: %s\n", d.unusable_reason.c_str());
     } else {
       const std::string no_coop = vk::no_coop_reason(d.caps);
-      std::printf("  kernels: %s%s\n", vk::block_path_name(vk::default_block_path(d.caps)),
-                  no_coop.empty() ? "" : (" (no coop: " + no_coop + ")").c_str());
+      std::printf("  kernels: %s%s; vae: %s; int8-coop: %s\n",
+                  vk::block_path_name(vk::default_block_path(d.caps)),
+                  no_coop.empty() ? "" : (" (no coop: " + no_coop + ")").c_str(),
+                  vk::vae_path_name(vk::default_vae_path(d.caps)),
+                  d.caps.coop_int8 ? ("16x16x" + std::to_string(d.caps.coop_int8_k)).c_str()
+                                   : ("no (" + d.caps.coop_int8_reason + ")").c_str());
     }
   }
   return 0;
@@ -233,21 +256,22 @@ int run(const Args& a) {
   vk::Device device(a.device);
   const vk::Capabilities& caps = device.info().caps;
   const vk::BlockPath path = a.kernels.empty() ? vk::default_block_path(caps) : vk::block_path_from_name(a.kernels);
-  // An explicit choice the device cannot run is an unsupported request (exit 2), refused before anything loads.
   if (path == vk::BlockPath::kCoop && !caps.coop_bf16) {
     throw std::invalid_argument(device.info().name + " cannot run --kernels coop: " + caps.coop_bf16_reason);
   }
   if (path == vk::BlockPath::kCoopF16 && !caps.coop_f16) {
     throw std::invalid_argument(device.info().name + " cannot run --kernels coop-f16: " + caps.coop_f16_reason);
   }
-  // Always reported: the plain kernels are much slower, and which ones ran should be visible.
   const std::string no_coop = vk::no_coop_reason(caps);
-  std::fprintf(stderr, "vulkan: device %u, %s; kernels: %s%s\n", device.info().index, device.info().name.c_str(),
-               vk::block_path_name(path), no_coop.empty() ? "" : (" (no coop: " + no_coop + ")").c_str());
+  std::fprintf(stderr, "vulkan: device %u, %s; kernels: %s%s; vae: %s\n", device.info().index,
+               device.info().name.c_str(), vk::block_path_name(path),
+               no_coop.empty() ? "" : (" (no coop: " + no_coop + ")").c_str(),
+               vk::vae_path_name(vk::vae_path_for(caps, path)));
 
   const tok::Tokenizer tokenizer = tok::Tokenizer::load(a.model / "tokenizer" / "tokenizer.json");
   vk::GenerateRequest g;
   g.model_dir = a.model;
+  g.dit_path = a.dit;
   tok::PromptTokenReport cond_report, uncond_report;
   g.cond_ids = tok::encode_moss_prompt_report(tokenizer, a.prompt, static_cast<std::size_t>(a.max_seq), cond_report);
   const bool cfg = a.cfg != 1.0;
@@ -265,20 +289,58 @@ int run(const Args& a) {
   std::uint64_t seed = 0;
   if (a.seed >= 0) {
     seed = static_cast<std::uint64_t>(a.seed);
-  } else {  // as the engine: a random 32-bit seed, reported
+  } else {
     std::random_device rd;
     seed = std::uniform_int_distribution<std::uint64_t>(0, (std::uint64_t{1} << 32) - 1)(rd);
   }
   g.width = static_cast<std::uint32_t>(a.width);
   g.height = static_cast<std::uint32_t>(a.height);
+  g.seed = seed;
   g.noise = pipeline::initial_noise(pipeline::NoiseLayout::kOfficial, seed, vk::kDiTLatentChannels, a.height / 16, a.width / 16);
-  const pipeline::Schedule schedule = pipeline::moss_schedule(a.steps, a.shift);
+
+  const pipeline::SchedulerKind sched_kind = pipeline::parse_scheduler(a.scheduler);
+  const vk::VkSampler sampler_kind = vk::parse_vk_sampler(a.sampler);
+  pipeline::Schedule schedule = pipeline::make_schedule(sched_kind, a.steps, {a.shift, 1.0});
+  if (!a.init_image.empty()) {
+    const pipeline::ResizeMode rmode = pipeline::parse_resize_mode(a.resize);
+    const pipeline::Image raw = pipeline::load_image(a.init_image, 3);
+    const pipeline::Image sized = pipeline::resize_to(raw, a.width, a.height, rmode);
+    g.init_rgb = sized.pixels;
+    if (!a.mask.empty()) {
+      const pipeline::Image mraw = pipeline::load_image(a.mask, 1);
+      const pipeline::Image msized = pipeline::resize_to(mraw, a.width, a.height, rmode);
+      g.mask = pipeline::latent_mask(msized, a.height / 16, a.width / 16);
+    }
+    const int start = pipeline::strength_start_step(schedule.num_steps(), a.strength);
+    if (start >= schedule.num_steps()) usage("--strength is too small for this step count (0 steps remaining)");
+    schedule.sigmas.erase(schedule.sigmas.begin(), schedule.sigmas.begin() + start);
+    schedule.timesteps.erase(schedule.timesteps.begin(), schedule.timesteps.begin() + start);
+  }
+
   g.sigmas = schedule.sigmas;
   g.timesteps = schedule.timesteps;
+  g.sampler = sampler_kind;
+  g.official_euler = (sched_kind == pipeline::SchedulerKind::kMoss && sampler_kind == vk::VkSampler::kEuler);
   g.cfg = static_cast<float>(a.cfg);
   for (const int l : a.skip) g.uncond_skip.set(static_cast<std::size_t>(l));
   g.vram_budget = a.vram_budget;
+  g.vae_tile = static_cast<std::uint32_t>(a.vae_tile);
   g.decode = !a.out_png.empty();
+  g.step_noise = [](std::uint64_t s, std::size_t n) { return rng::torch_cpu_randn(s, static_cast<std::int64_t>(n)); };
+
+  std::unique_ptr<vk::LoraMerger> lora_merger;
+  if (!a.loras.empty()) {
+    lora_merger = std::make_unique<vk::LoraMerger>(a.loras);
+    for (const std::string& w : lora_merger->warnings()) std::fprintf(stderr, "warning: %s\n", w.c_str());
+    if (!a.quiet) std::fprintf(stderr, "vulkan: loaded %d LoRA adapter(s) from %zu file(s)\n", lora_merger->matched_adapters(), a.loras.size());
+    g.merge_bf16 = [lm = lora_merger.get()](const std::string& mod, std::uint16_t* w, std::int64_t n, std::int64_t k, std::uint16_t* b) {
+      lm->merge_bf16(mod, w, n, k, b);
+    };
+    g.merge_int8 = [lm = lora_merger.get()](const std::string& mod, std::int8_t* q, float* sc, std::int64_t n, std::int64_t k, int grp) {
+      lm->merge_int8(mod, q, sc, n, k, grp);
+    };
+  }
+
   if (!a.out_latent.empty()) {
     g.on_latents = [&](const std::vector<float>& latents) {
       vk::npy::save(a.out_latent, "<f4", {vk::kDiTLatentChannels, a.height / 16, a.width / 16}, latents.data(),
@@ -302,7 +364,7 @@ int run(const Args& a) {
   try {
     r = vk::generate(device, path, g);
   } catch (const std::invalid_argument& e) {
-    throw std::runtime_error(e.what());  // an internal check, not a usage error: the request was checked above
+    throw std::runtime_error(e.what());
   }
   if (!a.out_png.empty()) {
     std::vector<pipeline::PngText> text;
@@ -310,29 +372,33 @@ int run(const Args& a) {
       pipeline::GenerationMetadata m;
       m.engine_version = std::to_string(MI_VERSION_MAJOR) + "." + std::to_string(MI_VERSION_MINOR) + "." +
                          std::to_string(MI_VERSION_PATCH);
-      m.tier = "reference";
+      m.tier = r.dit_quantized ? "high" : "reference";
       m.models.push_back({"bundle", util::path_utf8(util::path_key(a.model).filename()), ""});
       m.prompt = a.prompt;
       m.negative_prompt = a.negative;
-      m.sampler = "euler";
-      m.scheduler = pipeline::scheduler_name(pipeline::SchedulerKind::kMoss);
-      m.steps = a.steps;
+      m.sampler = vk::vk_sampler_name(sampler_kind);
+      m.scheduler = pipeline::scheduler_name(sched_kind);
+      m.steps = static_cast<int>(g.timesteps.size());
       m.cfg = a.cfg;
       m.shift = a.shift;
       m.seed = seed;
       m.width = a.width;
       m.height = a.height;
       m.extra.emplace_back("noise_layout", pipeline::noise_layout_name(pipeline::NoiseLayout::kOfficial));
-      m.extra.emplace_back("backend", std::string("vulkan ") + vk::block_path_name(path));
+      m.extra.emplace_back("backend", std::string("vulkan ") + vk::block_path_name(path) +
+                                          (r.dit_quantized ? " int8" : " bf16"));
       text = pipeline::generation_text_chunks(m);
     }
     pipeline::write_png_rgb8(a.out_png, r.rgb, static_cast<int>(r.width), static_cast<int>(r.height), text);
   }
   if (!a.quiet) {
-    std::fprintf(stderr, "done: seed %llu; text encoder %.1f s, DiT load %.1f s (%d of 42 blocks on the device), denoise %.1f s "
-                         "(%.2f s/step), VAE %.1f s\n",
-                 static_cast<unsigned long long>(seed), r.text_encoder_s, r.dit_load_s, r.dit_resident_blocks, r.denoise_s,
-                 r.denoise_s / static_cast<double>(g.timesteps.size()), r.vae_s);
+    std::fprintf(stderr,
+                 "done: seed %llu; text encoder %.1f s, DiT load %.1f s (%d/42 resident%s), denoise %.1f s (%.2f s/step), "
+                 "VAE %.1f s (%s%s)\n",
+                 static_cast<unsigned long long>(seed), r.text_encoder_s, r.dit_load_s, r.dit_resident_blocks,
+                 r.dit_quantized ? (", " + std::to_string(r.dit_int8_blocks) + " INT8").c_str() : "",
+                 r.denoise_s, r.denoise_s / static_cast<double>(g.timesteps.size()), r.vae_s, r.vae_path.c_str(),
+                 r.vae_tiled ? (", tiled " + std::to_string(r.vae_tile_rows) + " px").c_str() : "");
   }
   return 0;
 }
@@ -346,10 +412,7 @@ int run_main(const std::vector<std::string>& argv) {
     std::fputs(kUsage, stderr);
     return 2;
   }
-  if (a.help) {
-    std::fputs(kUsage, stdout);
-    return 0;
-  }
+  if (a.help) { std::fputs(kUsage, stdout); return 0; }
   if (a.version) {
     std::printf("moss-infer-vulkan %d.%d.%d\n", MI_VERSION_MAJOR, MI_VERSION_MINOR, MI_VERSION_PATCH);
     return 0;
@@ -376,7 +439,6 @@ int run_main(const std::vector<std::string>& argv) {
 #endif
 #include <windows.h>
 
-// char** argv is in the ANSI code page on Windows and loses characters outside it: take the UTF-16 command line.
 int wmain(int argc, wchar_t** argv) {
   std::vector<std::string> utf8;
   for (int i = 0; i < argc; ++i) {

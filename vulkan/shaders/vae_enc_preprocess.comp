@@ -1,0 +1,33 @@
+// FLUX.2 VAE encoder input preprocess: packed RGB8 bytes [H * W * 3] -> fp32 NHWC [H, W, 8],
+// with channels 0..2 mapped by 2.0 * (u8 / 255.0) - 1.0 (matching encoder_preprocess) and channels 3..7 zero-padded
+// so encoder.conv_in (3->128) satisfies c % 8 == 0 and runs on the cooperative-matrix convolution kernel.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Uints { uint d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Vec4s { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t rgb;
+  uint64_t out_;
+  uint pixels;
+} pc;
+
+float read_byte(uint idx) {
+  const uint w = Uints(pc.rgb).d[idx >> 2u];
+  return float((w >> ((idx & 3u) * 8u)) & 0xffu);
+}
+
+void main() {
+  const uint px = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationIndex;
+  if (px >= pc.pixels) return;
+  const float inv255 = 1.0 / 255.0;
+  precise const vec3 norm = vec3(read_byte(px * 3u), read_byte(px * 3u + 1u), read_byte(px * 3u + 2u)) * inv255;
+  precise const vec3 scaled = norm * 2.0 - 1.0;
+  Vec4s dst = Vec4s(pc.out_ + uint64_t(px) * 32ul);
+  dst.d[0] = vec4(scaled, 0.0);
+  dst.d[1] = vec4(0.0);
+}

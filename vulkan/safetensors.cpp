@@ -7,6 +7,8 @@
 #include <sstream>
 #include <stdexcept>
 
+#include "half.h"
+
 #ifdef _WIN32
 #include <io.h>
 
@@ -265,7 +267,14 @@ File::File(const std::filesystem::path& file) : path_(utf8(file)) {
     if (root.kind != Json::Kind::kObject) fail("header of " + path + " is not an object");
     const std::uint64_t data_start = 8 + header_bytes;
     for (const auto& [name, v] : root.members) {
-      if (name == "__metadata__") continue;
+      if (name == "__metadata__") {
+        if (v.kind == Json::Kind::kObject) {
+          for (const auto& [mk, mv] : v.members) {
+            if (mv.kind == Json::Kind::kString) metadata_[mk] = mv.text;
+          }
+        }
+        continue;
+      }
       const Json* dtype = v.find("dtype");
       const Json* shape = v.find("shape");
       const Json* offsets = v.find("data_offsets");
@@ -350,7 +359,14 @@ std::vector<float> File::read_f32(const std::string& name) const {
     }
     return out;
   }
-  throw std::runtime_error("safetensors " + path_ + ": tensor '" + name + "' is " + t.dtype + ", not F32 or BF16");
+  if (t.dtype == "F16") {
+    std::vector<std::uint16_t> raw(static_cast<std::size_t>(t.bytes / 2));
+    read(t, raw.data());
+    std::vector<float> out(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) out[i] = half_to_float(raw[i]);
+    return out;
+  }
+  throw std::runtime_error("safetensors " + path_ + ": tensor '" + name + "' is " + t.dtype + ", not F32, BF16 or F16");
 }
 
 Index::Index(const std::filesystem::path& path) {

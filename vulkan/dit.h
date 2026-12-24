@@ -1,5 +1,6 @@
-// The MOSS-Image DiT (MOSSImageTransformer, transformer/pipeline_moss_image.py) on the Vulkan block kernels, every weight
-// resident in device memory (bf16, about 9.5 GiB):
+// The MOSS-Image DiT (MOSSImageTransformer, transformer/pipeline_moss_image.py) on the Vulkan block kernels, supporting
+// both BF16 diffusers/single-file checkpoints (~9.5 GiB) and INT8 ConvRot checkpoints (~4.8 GiB), with optional
+// load-time host LoRA merging and cached B row-scale exponents on coop-f16:
 //   - encode_text(): the text refiner (text_embedder: a linear, then 2 un-modulated blocks), once per prompt.
 //   - forward(): one sampling step for several rows (cond, uncond, ...). The time embedding and the shared modulation run
 //     once; the rows' joint sequences [video_r | text_r] are concatenated, so each linear runs once over all rows and
@@ -11,7 +12,9 @@
 #include <bitset>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "block.h"
@@ -29,30 +32,38 @@ using SkipSet = std::bitset<kDiTLayers>;
 struct DitOptions {
   // Device memory the weights may take; 0: every block resident. Blocks past the budget stay in host memory (mapped,
   // host-coherent) and are copied into one device slot right before they run, so a device with too little memory for
-  // the 9.5 GiB of weights still runs the DiT, at the cost of moving those blocks over the bus every step.
+  // all weights still runs the DiT, at the cost of moving those blocks over the bus every step.
   std::uint64_t device_budget = 0;
   // Estimated work per submit, in GFLOP; 0 picks the path's default (200 cooperative matrix, 20 plain). A block op
   // larger than that runs in token ranges (attention in query ranges), each its own submit, so no submit runs long
   // enough to trip a display driver's watchdog (Windows' TDR, 2 s by default) on a slow device.
   double submit_gflop = 0;
+  // Optional load-time host LoRA merge callbacks (invoked with canonical diffusers module names before upload/B-scale).
+  std::function<void(const std::string& module, std::uint16_t* w, std::int64_t n, std::int64_t k, std::uint16_t* bias)>
+      merge_bf16;
+  std::function<void(const std::string& module, std::int8_t* q, float* scale, std::int64_t n, std::int64_t k, int group)>
+      merge_int8;
 };
 
 class Dit {
  public:
-  // transformer_dir: the model's transformer/ directory (config.json and the sharded safetensors).
-  Dit(Device& device, const BlockKernels& kernels, const std::filesystem::path& transformer_dir,
+  // transformer_path: the model's transformer/ directory (sharded BF16) or a single .safetensors file (BF16 or INT8
+  // ConvRot).
+  Dit(Device& device, const BlockKernels& kernels, const std::filesystem::path& transformer_path,
       const DitOptions& options = {});
   ~Dit();
   Dit(const Dit&) = delete;
   Dit& operator=(const Dit&) = delete;
 
-  std::uint64_t weight_bytes() const { return weight_bytes_; }  // device memory, the streaming slot included
+  std::uint64_t weight_bytes() const { return weight_bytes_; }  // device memory, the streaming slots included
   std::uint64_t host_weight_bytes() const { return host_weight_bytes_; }
   int resident_blocks() const { return resident_blocks_; }
+  bool quantized() const { return quantized_; }
+  int int8_blocks() const { return int8_blocks_; }
   // Device memory of the weights with every block streamed: the global tensors, the text refiner and the two block slots.
-  static std::uint64_t minimum_weight_bytes();
+  static std::uint64_t minimum_weight_bytes(bool quantized = false);
   // Device memory of the activations of one forward() over `tokens` joint tokens and an h x w latent grid.
-  static std::uint64_t activation_bytes(std::uint64_t tokens, std::uint64_t hw);
+  static std::uint64_t activation_bytes(std::uint64_t tokens, std::uint64_t hw, bool quantized = false);
 
   // The text refiner on one prompt's text-encoder output, bf16 bits [length, 4096]: device bf16 [length, 3072].
   std::unique_ptr<Buffer> encode_text(const std::vector<std::uint16_t>& embeds, std::uint32_t length);
@@ -81,6 +92,8 @@ class Dit {
   const BlockKernels& kernels_;
   std::uint64_t weight_bytes_ = 0, host_weight_bytes_ = 0;
   int resident_blocks_ = 0;
+  bool quantized_ = false;
+  int int8_blocks_ = 0;
   double max_gflop_ = 0;
   std::vector<const Buffer*> host_blocks_;  // per block: its host copy when streamed, else null
   // Streamed blocks alternate between two device slots: block k's copy runs on the transfer queue while block k - 1
@@ -97,18 +110,22 @@ class Dit {
   int next_streamed(int layer) const;
   double last_copy_ms_ = 0.0;
   std::vector<std::unique_ptr<Buffer>> owned_;
+  std::unique_ptr<Buffer> b_exp_buf_;  // coop-f16: precomputed per-row exponents of every BF16 weight matrix
   std::vector<BlockWeights> blocks_;
   struct Globals {
     VkDeviceAddress video_w, video_b, time0_w, time0_b, time2_w, time2_b, mod_w, mod_b, head_w, head_b, final_norm,
         final_w, text_w, text_b;
+    VkDeviceAddress video_exp = 0, time0_exp = 0, time2_exp = 0, mod_exp = 0, head_exp = 0, final_exp = 0, text_exp = 0;
   } g_{};
   struct TextWeights {
     VkDeviceAddress norm1, norm2, q_norm, k_norm, qkv_w, qkv_b, proj_w, proj_b, up_w, up_b, gate_w, gate_b, down_w,
         down_b;
+    VkDeviceAddress qkv_exp = 0, proj_exp = 0, up_exp = 0, gate_exp = 0, down_exp = 0;
   };
   std::vector<TextWeights> text_blocks_;
 
   std::unique_ptr<Buffer> x_, y_, qkv_, attn_, ffn_, rope_, tokens_, proj_, up_, gate_, embeds_;
+  std::unique_ptr<Buffer> q_act_, q_scale_;  // INT8 blocks only
   std::unique_ptr<Buffer> mod_, head_, t_in_, hidden_, time_;
   std::vector<double> op_ms_;
 };
