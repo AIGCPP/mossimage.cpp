@@ -70,16 +70,21 @@ qd::SituFactorTables situ_tables(cudaStream_t stream) {
   return {d.gate.load(std::memory_order_acquire), d.hidden.load(std::memory_order_acquire)};
 }
 
-using Sm75Tile = qd::TileCfg<64, 128, 64, 32, 64, 2>;  // threadblock 64x128, warp 32x64, K 64, 2 stages: 24 KiB
+// Two tiles matching Turing's 64 KiB SMEM:
+//   Sm75SmallTile (64x128x64, 4 warps, 24 KiB): short text/boundary GEMMs for high wave occupancy.
+//   Sm75LargeTile (128x128x64, 8 warps, 32 KiB): large-M DiT GEMMs (2x weight reuse, identical per-thread registers).
+using Sm75SmallTile = qd::TileCfg<64, 128, 64, 32, 64, 2>;
+using Sm75LargeTile = qd::TileCfg<128, 128, 64, 32, 64, 2>;
 using Sm75Instr = cutlass::gemm::GemmShape<8, 8, 16>;
 
-template <class Callbacks, class PermuteB = cutlass::layout::NoPermute>
-using Sm75Kernel = typename qd::Int8Kernel<Sm75Tile, Callbacks, PermuteB, cutlass::arch::Sm75, Sm75Instr>::Gemm;
+template <class Tile, class Callbacks, class PermuteB = cutlass::layout::NoPermute>
+using Sm75Kernel = typename qd::Int8Kernel<Tile, Callbacks, PermuteB, cutlass::arch::Sm75, Sm75Instr>::Gemm;
 
-void plain(const qd::Problem& p, const quant::Int8Operands& a, const __nv_bfloat16* bias, __nv_bfloat16* out,
-           std::int64_t ldo, cudaStream_t stream) {
-  using N = qd::Nodes<Sm75Tile>;
-  using Gemm = Sm75Kernel<typename N::Plain>;
+template <class Tile>
+void plain_tile(const qd::Problem& p, const quant::Int8Operands& a, const __nv_bfloat16* bias, __nv_bfloat16* out,
+                std::int64_t ldo, cudaStream_t stream) {
+  using N = qd::Nodes<Tile>;
+  using Gemm = Sm75Kernel<Tile, typename N::Plain>;
   using namespace cute;
   const typename N::Plain::Arguments cb{
       {{},
@@ -91,10 +96,17 @@ void plain(const qd::Problem& p, const quant::Int8Operands& a, const __nv_bfloat
   qd::launch<Gemm>("sm75::int8_gemm", p, a, cb, stream);
 }
 
-void gated_residual(const qd::Problem& p, const quant::Int8Operands& a, const __nv_bfloat16* bias,
-                    const __nv_bfloat16* gate, __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream) {
-  using N = qd::Nodes<Sm75Tile>;
-  using Gemm = Sm75Kernel<typename N::GatedResidual>;
+void plain(const qd::Problem& p, const quant::Int8Operands& a, const __nv_bfloat16* bias, __nv_bfloat16* out,
+           std::int64_t ldo, cudaStream_t stream) {
+  if (p.m >= 512) plain_tile<Sm75LargeTile>(p, a, bias, out, ldo, stream);
+  else plain_tile<Sm75SmallTile>(p, a, bias, out, ldo, stream);
+}
+
+template <class Tile>
+void gated_residual_tile(const qd::Problem& p, const quant::Int8Operands& a, const __nv_bfloat16* bias,
+                         const __nv_bfloat16* gate, __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream) {
+  using N = qd::Nodes<Tile>;
+  using Gemm = Sm75Kernel<Tile, typename N::GatedResidual>;
   using namespace cute;
   auto* r = reinterpret_cast<qd::bf16*>(residual);
   const typename N::GatedResidual::Arguments cb{
@@ -109,10 +121,17 @@ void gated_residual(const qd::Problem& p, const quant::Int8Operands& a, const __
   qd::launch<Gemm>("sm75::int8_gemm_gated_residual", p, a, cb, stream);
 }
 
-void situ_glu(const qd::Problem& p, const quant::Int8Operands& a, __nv_bfloat16* out, std::int64_t ldo,
-              cudaStream_t stream) {
-  using N = qd::Nodes<Sm75Tile>;
-  using Gemm = Sm75Kernel<typename N::SituGlu, qd::UpGatePermuteB>;
+void gated_residual(const qd::Problem& p, const quant::Int8Operands& a, const __nv_bfloat16* bias,
+                    const __nv_bfloat16* gate, __nv_bfloat16* residual, std::int64_t ldr, cudaStream_t stream) {
+  if (p.m >= 512) gated_residual_tile<Sm75LargeTile>(p, a, bias, gate, residual, ldr, stream);
+  else gated_residual_tile<Sm75SmallTile>(p, a, bias, gate, residual, ldr, stream);
+}
+
+template <class Tile>
+void situ_glu_tile(const qd::Problem& p, const quant::Int8Operands& a, __nv_bfloat16* out, std::int64_t ldo,
+                   cudaStream_t stream) {
+  using N = qd::Nodes<Tile>;
+  using Gemm = Sm75Kernel<Tile, typename N::SituGlu, qd::UpGatePermuteB>;
   using namespace cute;
   auto* d = reinterpret_cast<std::uint8_t*>(out);
   const std::int64_t ldd = 2 * ldo;
@@ -120,6 +139,12 @@ void situ_glu(const qd::Problem& p, const quant::Int8Operands& a, __nv_bfloat16*
       {{}, {const_cast<float*>(a.x_scale), 0.f, {_1{}, _0{}, p.m}}, {a.w_scale}, situ_tables(stream)},
       {d, {ldd, _1{}, ldd * p.m}}};
   qd::launch<Gemm>("sm75::int8_gemm_situ_glu", p, a, cb, stream);
+}
+
+void situ_glu(const qd::Problem& p, const quant::Int8Operands& a, __nv_bfloat16* out, std::int64_t ldo,
+              cudaStream_t stream) {
+  if (p.m >= 512) situ_glu_tile<Sm75LargeTile>(p, a, out, ldo, stream);
+  else situ_glu_tile<Sm75SmallTile>(p, a, out, ldo, stream);
 }
 
 }  // namespace

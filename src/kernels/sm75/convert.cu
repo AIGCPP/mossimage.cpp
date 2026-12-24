@@ -22,17 +22,45 @@ constexpr int kThreads = 256;
 constexpr int kMaxBlocks = 65535;
 constexpr float kF16Max = 65504.f;
 
-// In place when dst == src (no __restrict__): each element is read and written by the same thread.
-__global__ void bf16_to_f16_flat(const __nv_bfloat16* src, __half* dst, std::int64_t n) {
+__device__ __forceinline__ std::uint32_t bf162_to_half2_u32(std::uint32_t u) {
+  const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u);
+  const float2 f = __bfloat1622float2(b);
+  const __half2 h = __floats2half2_rn(f.x, f.y);
+  return *reinterpret_cast<const std::uint32_t*>(&h);
+}
+
+__device__ __forceinline__ std::uint32_t half2_to_bf162_u32(std::uint32_t u) {
+  const __half2 h = *reinterpret_cast<const __half2*>(&u);
+  const float2 f = __half22float2(h);
+  const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
+  return *reinterpret_cast<const std::uint32_t*>(&b);
+}
+
+// In place when dst == src (no __restrict__): each thread reads its own 16-byte vector into registers before writing.
+__global__ void bf16_to_f16_flat(const __nv_bfloat16* src, __half* dst, std::int64_t n, std::int64_t vec8_n) {
+  const std::int64_t tid = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
-  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+  for (std::int64_t i = tid * 8; i < vec8_n; i += stride * 8) {
+    const uint4 v = *reinterpret_cast<const uint4*>(src + i);
+    const uint4 out = make_uint4(bf162_to_half2_u32(v.x), bf162_to_half2_u32(v.y),
+                                 bf162_to_half2_u32(v.z), bf162_to_half2_u32(v.w));
+    *reinterpret_cast<uint4*>(dst + i) = out;
+  }
+  for (std::int64_t i = vec8_n + tid; i < n; i += stride) {
     dst[i] = __float2half_rn(__bfloat162float(src[i]));
   }
 }
 
-__global__ void f16_to_bf16_flat(const __half* src, __nv_bfloat16* dst, std::int64_t n) {
+__global__ void f16_to_bf16_flat(const __half* src, __nv_bfloat16* dst, std::int64_t n, std::int64_t vec8_n) {
+  const std::int64_t tid = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
-  for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride) {
+  for (std::int64_t i = tid * 8; i < vec8_n; i += stride * 8) {
+    const uint4 v = *reinterpret_cast<const uint4*>(src + i);
+    const uint4 out = make_uint4(half2_to_bf162_u32(v.x), half2_to_bf162_u32(v.y),
+                                 half2_to_bf162_u32(v.z), half2_to_bf162_u32(v.w));
+    *reinterpret_cast<uint4*>(dst + i) = out;
+  }
+  for (std::int64_t i = vec8_n + tid; i < n; i += stride) {
     dst[i] = __float2bfloat16_rn(__half2float(src[i]));
   }
 }
@@ -88,15 +116,21 @@ void convert_weight_storage_inplace(Tensor& w, cudaStream_t stream) {
 
 void convert_bf16_to_f16(void* dst, const void* src, std::int64_t n, cudaStream_t stream) {
   if (n <= 0) return;
-  bf16_to_f16_flat<<<blocks_for(n), kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(src),
-                                                           static_cast<__half*>(dst), n);
+  const bool vec8 = aligned(src, 16) && aligned(dst, 16);
+  const std::int64_t vec8_n = vec8 ? (n & ~std::int64_t{7}) : 0;
+  const std::int64_t work = vec8 ? ((n + 7) / 8) : n;
+  bf16_to_f16_flat<<<blocks_for(work), kThreads, 0, stream>>>(static_cast<const __nv_bfloat16*>(src),
+                                                              static_cast<__half*>(dst), n, vec8_n);
   MI_CUDA_CHECK_LAUNCH();
 }
 
 void convert_f16_to_bf16(void* dst, const void* src, std::int64_t n, cudaStream_t stream) {
   if (n <= 0) return;
-  f16_to_bf16_flat<<<blocks_for(n), kThreads, 0, stream>>>(static_cast<const __half*>(src),
-                                                           static_cast<__nv_bfloat16*>(dst), n);
+  const bool vec8 = aligned(src, 16) && aligned(dst, 16);
+  const std::int64_t vec8_n = vec8 ? (n & ~std::int64_t{7}) : 0;
+  const std::int64_t work = vec8 ? ((n + 7) / 8) : n;
+  f16_to_bf16_flat<<<blocks_for(work), kThreads, 0, stream>>>(static_cast<const __half*>(src),
+                                                              static_cast<__nv_bfloat16*>(dst), n, vec8_n);
   MI_CUDA_CHECK_LAUNCH();
 }
 
@@ -109,15 +143,25 @@ namespace {
 // is skipped by the max and carried through either way).
 __global__ void bf16_to_f16_rows_scaled(const __nv_bfloat16* __restrict__ src, __half* __restrict__ dst,
                                         float* __restrict__ inv_scale, std::int64_t cols, std::int64_t src_stride,
-                                        std::int64_t dst_stride, std::int64_t pair_cols) {
+                                        std::int64_t dst_stride, std::int64_t vec8_cols, std::int64_t pair_cols) {
   __shared__ float warp_max[kThreads / 32];
   __shared__ float row_scale;
   const __nv_bfloat16* s = src + static_cast<std::int64_t>(blockIdx.x) * src_stride;
   __half* d = dst + static_cast<std::int64_t>(blockIdx.x) * dst_stride;
   float amax = 0.f;
-  // Pairs over [0, pair_cols) (0 when the rows are not 4-byte aligned), then one column per thread for the rest.
+  // 8-element uint4 vectors over [0, vec8_cols), pairs over [vec8_cols, pair_cols), then scalar tail.
   const std::int64_t tid = threadIdx.x, threads = blockDim.x;
-  for (std::int64_t i = 2 * tid; i < pair_cols; i += 2 * threads) {
+  for (std::int64_t i = 8 * tid; i < vec8_cols; i += 8 * threads) {
+    const uint4 v = *reinterpret_cast<const uint4*>(s + i);
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+    const float m0 = fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)), fmaxf(fabsf(f1.x), fabsf(f1.y)));
+    const float m1 = fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y)));
+    amax = fmaxf(amax, fmaxf(m0, m1));
+  }
+  for (std::int64_t i = vec8_cols + 2 * tid; i < pair_cols; i += 2 * threads) {
     const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s + i));
     amax = fmaxf(amax, fmaxf(fabsf(f.x), fabsf(f.y)));
   }
@@ -136,7 +180,24 @@ __global__ void bf16_to_f16_rows_scaled(const __nv_bfloat16* __restrict__ src, _
   }
   __syncthreads();
   const float scale = row_scale;
-  for (std::int64_t j = 2 * tid; j < pair_cols; j += 2 * threads) {
+  for (std::int64_t j = 8 * tid; j < vec8_cols; j += 8 * threads) {
+    const uint4 v = *reinterpret_cast<const uint4*>(s + j);
+    const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+    const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+    const __half2 h0 = __floats2half2_rn(f0.x * scale, f0.y * scale);
+    const __half2 h1 = __floats2half2_rn(f1.x * scale, f1.y * scale);
+    const __half2 h2 = __floats2half2_rn(f2.x * scale, f2.y * scale);
+    const __half2 h3 = __floats2half2_rn(f3.x * scale, f3.y * scale);
+    uint4 out;
+    out.x = *reinterpret_cast<const std::uint32_t*>(&h0);
+    out.y = *reinterpret_cast<const std::uint32_t*>(&h1);
+    out.z = *reinterpret_cast<const std::uint32_t*>(&h2);
+    out.w = *reinterpret_cast<const std::uint32_t*>(&h3);
+    *reinterpret_cast<uint4*>(d + j) = out;
+  }
+  for (std::int64_t j = vec8_cols + 2 * tid; j < pair_cols; j += 2 * threads) {
     const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(s + j));
     *reinterpret_cast<__half2*>(d + j) = __floats2half2_rn(f.x * scale, f.y * scale);
   }
@@ -187,10 +248,11 @@ void convert_rows_bf16_to_f16_scaled(void* dst, float* inv_scale, const void* sr
                                      std::int64_t cols, std::int64_t src_stride, std::int64_t dst_stride,
                                      cudaStream_t stream) {
   if (rows <= 0 || cols <= 0) return;
+  const bool vec8 = aligned(src, 16) && aligned(dst, 16) && src_stride % 8 == 0 && dst_stride % 8 == 0;
   const bool pairs = aligned(src, 4) && aligned(dst, 4) && src_stride % 2 == 0 && dst_stride % 2 == 0;
   bf16_to_f16_rows_scaled<<<static_cast<int>(rows), kThreads, 0, stream>>>(
       static_cast<const __nv_bfloat16*>(src), static_cast<__half*>(dst), inv_scale, cols, src_stride, dst_stride,
-      pairs ? cols & ~std::int64_t{1} : 0);
+      vec8 ? (cols & ~std::int64_t{7}) : 0, pairs ? (cols & ~std::int64_t{1}) : 0);
   MI_CUDA_CHECK_LAUNCH();
 }
 

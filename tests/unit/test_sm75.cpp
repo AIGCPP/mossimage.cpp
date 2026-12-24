@@ -67,6 +67,16 @@ struct DeviceBf16 {
 
 }  // namespace
 
+TEST(Sm75Build, VaeAttentionWorkspaceIsBounded) {
+  EXPECT_EQ(mi::kernels::sm75::vae_attention_workspace_bytes(0), 0u);
+  const std::size_t ws_small = mi::kernels::sm75::vae_attention_workspace_bytes(64);
+  const std::size_t ws_large = mi::kernels::sm75::vae_attention_workspace_bytes(16384);
+  EXPECT_GT(ws_small, 0u);
+  EXPECT_GT(ws_large, ws_small);
+  // 64 MiB score slab + 8 MiB cuBLASLt scratch + 256 B alignment padding.
+  EXPECT_LE(ws_large, (std::size_t{73} << 20));
+}
+
 TEST(Sm75Build, KernelFamilyPresence) {
 #ifndef MOSSINFER_HAVE_SM75
   GTEST_SKIP() << "built without MOSSINFER_SM75";
