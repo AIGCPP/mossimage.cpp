@@ -65,7 +65,7 @@ These are designed and partly built. The launcher can prepare for them now (see 
 
 | Area | Status |
 |---|---|
-| GPUs with compute capability below 8.0 unless the build enables `MOSSINFER_SM75` (GTX 16xx, RTX 20xx and older) | not supported without that option: the engine needs bf16 tensor cores. With `-DMOSSINFER_SM75=ON` compute capability 7.5 runs (fp16 GEMMs + exact attention); older than 7.5 stays unsupported |
+| GPUs with compute capability below 8.0 unless the build enables `MOSSINFER_SM75` or `MOSSINFER_SM70` (GTX 16xx, RTX 20xx, V100 and older) | not supported without those options: the standard build needs bf16 tensor cores. `-DMOSSINFER_SM75=ON` adds Turing (7.5); `-DMOSSINFER_SM70=ON` (CUDA 12 only) adds Volta (7.0) and Turing (7.5); older than 7.0 stays unsupported |
 | GPUs with compute capability 9.x, 10.x or 11.x (H100/H200, B200/GB200 and similar) | not supported: no kernels are built for them |
 | AMD, Intel and Apple GPUs; CPU-only machines; macOS | not supported by the engine. Separate programs in their own packages run txt2img at the reference tier: `moss-infer-hip` on AMD Radeon RX 7900 (gfx1100) and RX 9000 (gfx1200, gfx1201) GPUs with ROCm 7 on Linux ([hip.md](hip.md)), `moss-infer-vulkan` on other Vulkan GPUs ([vulkan.md](vulkan.md)) |
 | 32-bit systems | not supported |
@@ -114,7 +114,7 @@ The revision is the one whose files were tested (same SHA-256); copies of the sa
 | `Comfy-Org/MOSS-Image` (`24147db`) | `text_encoders/qwen3.5_9b_w4a8_gptq.safetensors` | text encoder, W4A8 GPTQ | `text_encoder_file` | 4090L, tests |
 | `Comfy-Org/MOSS-Image` (`24147db`) | `vae/flux2-vae.safetensors` | full FLUX.2 VAE (decoder and encoder) | `vae_file` | 4090L, tests |
 | `Comfy-Org/MOSS-Image` (`24147db`) | `vae/flux2-vae_small.safetensors` | FLUX.2 small VAE in fp32 (the folder's VAE is the same model rounded to bf16) | `vae_file` | tests |
-| `Comfy-Org/MOSS-Image` (`24147db`) | `loras/moss_image_color_depth_control.safetensors` | colour and depth control adapter (the same file as `darask0/MOSS-Image-color-depth-control`'s `moss-control.safetensors`) | `moss-infer --control` (CLI only in 1.0) | E24 |
+| `Comfy-Org/MOSS-Image` (`24147db`) | `loras/moss_image_color_depth_control.safetensors` | colour and depth control adapter (the same file as `darask0/MOSS-Image-color-depth-control`'s `moss-control.safetensors`) | control adapter (`--control` / `control`) | E24 |
 | `toxicdog/MOSS-Image-SFT-INT4-ConvRot-ComfyUI` (`220f724`) | `diffusion_models/moss_image_sft_int4_convrot.safetensors` | SFT DiT, INT4 ConvRot | `dit_file`, tier `turbo` | E25, 4090L |
 | our converter: `moss-infer quantize <sft> --format nvfp4` | e.g. `moss_image_sft_nvfp4.safetensors` | SFT or base DiT, NVFP4 with INT8 ConvRot keep-list units (default recipe `gptq-mse`, keep list `g0.9`) | `dit_file`, tier `turbo`, RTX 50 only | E39, tests |
 | `BennyDaBall/MOSS-Image-SFT-NVFP4` (SHA-256 `b478cb62…`) | `moss_image_sft_nvfp4.safetensors` | SFT DiT, NVFP4 with INT8 ConvRot linears (late blocks and every ffn_down) | `dit_file`, tier `turbo`, RTX 50 only | E39, tests |
@@ -136,7 +136,6 @@ Same formats, not tested: Comfy-Org's Base INT8 DiT and its bf16 DiTs, tsolful's
 | Other OpenMOSS models: MOSS-VL, moss-video-preview, MOVA, MOSS-TTS, MOSS-Audio, moss-moon | not MOSS-Image (vision-language, video, speech and language models) | as the model folder: `… is not a supported MOSS-Image model (found <its pipeline class>)` for a diffusers folder; otherwise the incomplete-folder message |
 | `nebulette/moss-image-2b-encoder` | a Qwen3.5-2B text encoder | as `text_encoder_file`: `… is not a supported MOSS-Image text encoder (found embed_tokens.weight [248320, 2048] (MOSS-Image: [248320, 4096]), no norm.weight, 24 layers (MOSS-Image: 32))` |
 | `PotatoForge/moss-image-4b-encoder-adapter` | a projection from Qwen3.5-4B to 9B features, not a model | refused as a text encoder |
-| `chinoll/Moss-Image-Edit`, `akhaliq/MOSS-Image-Edit-HQ` and other edit adapters | image editing (a reference-image input) | 1.0 has no editing input |
 | GGUF DiTs holding a type the engine does not read (Q2_K, Q3_K, the IQ\* types such as IQ4_NL and IQ4_XS, TQ\*, MXFP4, …) or with custom quantization (molbal's `Q4_CR_L`, `Q8_CR`: `comfy.gguf.quant.*` configs over I8 tensors, refused as `custom quantization in GGUF`) | llama.cpp format | not loadable: `… GGUF tensors of types the engine does not read: Q3_K (168 tensors, e.g. 'layers.0.proj.qkv.weight'); GGUF DiTs are read in Q8_0, Q6_K, Q5_K, Q5_1, Q5_0, Q4_K, Q4_1, Q4_0, BF16, F16 and F32` (`MI_ERR_MODEL`). See [GGUF DiT files](#gguf-dit-files). |
 | GGUF text encoders or VAEs | llama.cpp format | `… (found a GGUF file (llama.cpp / ComfyUI-GGUF format); the engine reads GGUF files only as the DiT)` |
 | torchao files: `unsloth/MOSS-Image-SFT-FP8`'s `MOSS-Image-SFT-FP8.safetensors`, `MOSS-Image-SFT-INT8.safetensors` and `MOSS-Image-SFT-INT8-ConvRot.safetensors` (despite the name, not ComfyUI's INT8 ConvRot) | torchao-quantized weights | `… (found block weights stored as 'layers.0.proj.ffn_down._weight_qdata', a quantization format the engine does not read)` |
