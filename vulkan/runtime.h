@@ -27,6 +27,12 @@ struct Capabilities {
   // convert to f16 as they are staged. Otherwise `coop_f16_reason` says why not.
   bool coop_f16 = false;
   std::string coop_f16_reason;
+  // INT8 ConvRot GEMMs on sint8 x sint8 -> sint32 cooperative matrices (16x16x32 preferred, else 16x16x16).
+  bool coop_int8 = false;
+  std::uint32_t coop_int8_k = 0;  // 32 or 16 when coop_int8 is true
+  std::string coop_int8_reason;
+  // Compute subgroup arithmetic (subgroupMax, used by the coop-f16 VAE conv path).
+  bool subgroup_arithmetic = false;
   std::uint32_t shared_memory_bytes = 0;
   std::uint32_t min_subgroup = 0, max_subgroup = 0;
   // The largest single buffer and allocation the device takes (maxBufferSize on Vulkan 1.3, maxMemoryAllocationSize).

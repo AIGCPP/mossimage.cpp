@@ -71,6 +71,7 @@ enum class WeightSource {
   kFile,          // safetensors files: pread into the pinned rings (page cache, or O_DIRECT with direct_io)
   kHostPageable,  // all layer groups copied once into pageable host RAM, staged through the pinned rings
   kHostPinned,    // all layer groups copied once into pinned (page-locked) host RAM, DMA'd to the device
+  kVramResident,  // all layer groups and final_norm kept in the arena's persistent region across encodes
 };
 
 // Members after direct_io have defaults, so `EncoderOptions{direct_io}` keeps working.
@@ -163,6 +164,11 @@ class TextEncoder {
   // Extra arena stack bytes encode() takes when these sequences carry images (their position tables).
   static std::size_t vision_workspace_bytes(std::span<const std::int64_t> lengths);
 
+  // Arena persistent bytes a kVramResident encoder allocates (every decoder layer, final_norm, and a quantized
+  // model's bf16-rounded F32 parameters), exact.
+  static std::size_t persistent_bytes(const weights::ModelIndex& index);
+  static std::size_t persistent_bytes(const QuantTextModel& model);
+
   // Host memory an encoder with `options` holds, exactly: pinned rings (reader_threads x ring_slots x slot;
   // allocated by the constructor) plus, for host-resident sources, the copy of every layer group (allocated by
   // preload_host() or the first encode(); pinned or pageable as the source says). Excludes the mmapped
@@ -193,9 +199,14 @@ class TextEncoder {
                                                          const EncodeOptions& options = {});
 
   // Host-resident sources: loads the host copy of every layer group now (otherwise the first encode() does).
-  // No-op for kFile or when already loaded. With `cancel`: checked between layer groups; once set, the readers stop,
-  // nothing is kept and Cancelled is thrown.
+  // No-op for kFile, kVramResident or when already loaded. With `cancel`: checked between layer groups; once set, the
+  // readers stop, nothing is kept and Cancelled is thrown.
   void preload_host(const std::atomic<bool>* cancel = nullptr);
+  // kVramResident source: uploads every layer group, final_norm and any bf16-rounded F32 parameters into the arena's
+  // persistent region now (otherwise the first encode() does). No-op for other sources or when already loaded. On
+  // cancel or error, persistent allocations stay in the arena (caller should reset it) and Cancelled/error is thrown.
+  void preload_vram(const std::atomic<bool>* cancel = nullptr);
+  std::size_t vram_resident_bytes() const;  // currently held persistent VRAM weights
   // Frees the host copy (the next encode() of a host-resident source loads it again).
   void release_host();
   std::size_t host_resident_bytes() const;  // currently held host copy

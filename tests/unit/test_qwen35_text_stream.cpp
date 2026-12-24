@@ -111,6 +111,7 @@ const char* source_name(const EncoderOptions& o) {
     case WeightSource::kFile: return o.direct_io ? "file O_DIRECT" : "file buffered";
     case WeightSource::kHostPageable: return "host pageable";
     case WeightSource::kHostPinned: return "host pinned";
+    case WeightSource::kVramResident: return "vram resident";
   }
   return "?";
 }
@@ -517,6 +518,39 @@ TEST_F(Qwen35TextStream, PerfMatrix) {
   }
   if (!cold) std::printf("(cold-cache rows: set MOSSINFER_TE_COLD=1)\n");
   if (!host) std::printf("(host-resident rows, ~13 GiB of host RAM each: set MOSSINFER_TE_HOST=1)\n");
+}
+
+// kVramResident keeps all 32 layers and final_norm in arena persistent memory: bit-identical to sync, 0 persistent
+// host bytes, 0 warm weight transfer, and exact persistent + stack sizing. Skips cleanly when free VRAM cannot hold it.
+TEST_F(Qwen35TextStream, VramResidentBitIdenticalAndZeroWarmTransfer) {
+  const std::vector<Ids> seqs = prompt_and_negative("g_fridge_1024");
+  const auto lengths = lengths_of(seqs);
+  EncoderOptions vo;
+  vo.source = WeightSource::kVramResident;
+  vo.weight_buffers = 0;
+  const std::size_t persistent = TextEncoder::persistent_bytes(*index_);
+  const std::size_t stack = TextEncoder::workspace_bytes(*index_, lengths, vo);
+  EXPECT_EQ(TextEncoder::host_bytes(*index_, vo), 0u);
+  const std::size_t need = persistent + stack + (std::size_t{64} << 20);
+  if (mi::runtime::DeviceArena::free_device_bytes() < need + (std::size_t{512} << 20)) {
+    GTEST_SKIP() << "need " << (need >> 20) << " MiB free VRAM for VRAM-resident BF16 text encoder";
+  }
+  const Run ref = run(*make(sync_options()), seqs);
+  mi::runtime::DeviceArena vram_arena(need);
+  TextEncoder enc(*index_, vram_arena, streams_->compute(), vo);
+  enc.preload_vram();
+  EXPECT_EQ(enc.vram_resident_bytes(), persistent);
+  EXPECT_EQ(vram_arena.persistent_used(), persistent);
+  vram_arena.reset_high_water();
+  const Run got = run(enc, seqs);
+  ASSERT_EQ(got.out.size(), ref.out.size());
+  for (std::size_t i = 0; i < ref.out.size(); ++i) expect_identical("vram_last_hidden", got.out[i], ref.out[i]);
+  for (const auto& [layer, v] : ref.layers) expect_identical(("vram_layer " + std::to_string(layer)).c_str(), got.layers.at(layer), v);
+  EXPECT_EQ(enc.last_stats().weight_bytes, 0u);
+  EXPECT_EQ(enc.last_stats().weight_load_s, 0.0);
+  EXPECT_EQ(enc.last_stats().weight_wait_s, 0.0);
+  EXPECT_GT(enc.last_stats().compute_s, 0.0);
+  EXPECT_LE(vram_arena.high_water(), persistent + stack);
 }
 
 }  // namespace

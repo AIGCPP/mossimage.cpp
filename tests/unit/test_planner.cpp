@@ -318,6 +318,29 @@ TEST(Planner, TextEncoderResidencyFollowsTheMode) {
   p = plan(in);
   EXPECT_EQ(p.te.residency, TeResidency::kStreamed);
   EXPECT_LE(p.host_private_bytes, gib(8.0));
+
+  // RTX 5090 (32 GiB) in max_speed with BF16 DiT + BF16 TE fits both in VRAM, and a cache-hit request with
+  // te_resident = true keeps counting persistent TE bytes in denoise and decode peaks.
+  Scenario s5090;
+  s5090.vram_free_gib = 31.3;
+  s5090.host_available_gib = 60.0;
+  s5090.mode = Mode::kMaxSpeed;
+  PlanInputs in5090 = s5090.inputs();
+  in5090.caps.te_vram_resident = true;
+  in5090.caps.te_host_resident = true;
+  in5090.shapes.te_vram_bytes = moss_shapes().te_stream_bytes + (std::size_t{4} << 20);
+  ExecutionPlan p5090 = plan(in5090);
+  expect_consistent(p5090);
+  EXPECT_EQ(p5090.te.residency, TeResidency::kVramResident);
+  EXPECT_GE(p5090.peaks.denoise, in5090.shapes.te_vram_bytes + moss_shapes().dit_bytes);
+
+  in5090.request.te_cached = true;
+  in5090.request.te_resident = true;
+  ExecutionPlan p5090_hit = plan(in5090);
+  expect_consistent(p5090_hit);
+  EXPECT_FALSE(p5090_hit.te.run);
+  EXPECT_GE(p5090_hit.peaks.denoise, in5090.shapes.te_vram_bytes + moss_shapes().dit_bytes);
+  EXPECT_GE(p5090_hit.peaks.decode, in5090.shapes.te_vram_bytes + moss_shapes().dit_bytes + moss_shapes().vae_bytes);
 }
 
 // The pipeline learns weights_cached from its last file-streamed text-encoder pass; a cold measurement makes

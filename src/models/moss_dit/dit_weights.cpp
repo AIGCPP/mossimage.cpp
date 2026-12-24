@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "core/cuda_check.h"
+#include "kernels/fp16_2lvl/fp16_2lvl.h"
 #include "kernels/sm75/sm75.h"
 #include "models/moss_dit/moss_dit.h"
 #include "weights/quant/nvfp4_codec.h"
@@ -482,6 +483,72 @@ void BlockWeights::convert_weights_to_f16(cudaStream_t stream) {
   }
 }
 
+namespace {
+constexpr std::size_t kBlockScaleFloats = static_cast<std::size_t>(3 * kDim + kDim + 2 * kFfnDim + kDim);
+
+template <class SlotsMap>
+void pack_linear_fp16_2lvl(Tensor& t, Fp16TwoLevelLinear& dst, float*& cursor, SlotsMap* slots,
+                           cudaStream_t stream, bool split_qkv_subslots = false) {
+  if (t.data == nullptr || t.dtype != DType::kBF16 || t.rank != 2) return;
+  const std::int64_t n = t.dim(0), k = t.dim(1);
+  float* const sc = cursor;
+  cursor += static_cast<std::size_t>(n);
+  kernels::fp16_2lvl::pack_weight_bf16_to_fp16(static_cast<const __nv_bfloat16*>(t.data), t.data, sc, n, k, stream);
+  t.dtype = DType::kF16;
+  dst.w = Tensor::view(t.data, DType::kF16, Device::kCUDA, {n, k});
+  dst.scale = Tensor::view(sc, DType::kF32, Device::kCUDA, {n});
+  if (slots != nullptr) {
+    (*slots)[t.data] = {sc, n, k};
+    if (split_qkv_subslots && n == 3 * kDim) {
+      auto* base = static_cast<std::uint16_t*>(t.data);
+      for (int p = 0; p < 3; ++p) {
+        (*slots)[base + static_cast<std::size_t>(p) * static_cast<std::size_t>(kDim * k)] = {sc + p * kDim, kDim, k};
+      }
+    }
+  }
+}
+
+template <class SlotsMap>
+void pack_block_fp16_2lvl(BlockTensors& b, float* scale_base, SlotsMap* slots, cudaStream_t stream) {
+  float* cursor = scale_base;
+  pack_linear_fp16_2lvl(b.qkv, b.qkv_f16, cursor, slots, stream, /*split_qkv_subslots=*/true);
+  for (int i = 0; i < 3; ++i) pack_linear_fp16_2lvl(b.qkv_part[i], b.qkv_f16_part[i], cursor, slots, stream);
+  pack_linear_fp16_2lvl(b.o, b.o_f16, cursor, slots, stream);
+  pack_linear_fp16_2lvl(b.up_gate, b.up_gate_f16, cursor, slots, stream);
+  pack_linear_fp16_2lvl(b.down, b.down_f16, cursor, slots, stream);
+}
+}  // namespace
+
+void BlockWeights::enable_fp16_2lvl(cudaStream_t stream) {
+  if (fp16_2lvl_ || kernels::sm75::turing()) return;
+  std::size_t resident_count = 0;
+  for (int i = 0; i < kNumBlocks; ++i) resident_count += resident(i) ? 1 : 0;
+  const std::size_t total_blocks = resident_count + static_cast<std::size_t>(nbuf_);
+  if (total_blocks == 0) return;
+  fp16_2lvl_scales_ = DeviceBuffer(total_blocks * kBlockScaleFloats * sizeof(float));
+  auto* base = static_cast<float*>(fp16_2lvl_scales_.get());
+  std::size_t slot = 0;
+  for (int i = 0; i < kNumBlocks; ++i) {
+    if (!resident(i)) continue;
+    pack_block_fp16_2lvl(resident_[static_cast<std::size_t>(i)], base + slot * kBlockScaleFloats, &fp16_2lvl_slots_, stream);
+    ++slot;
+  }
+  fp16_2lvl_stream_scales_.clear();
+  for (int b = 0; b < nbuf_; ++b) {
+    fp16_2lvl_stream_scales_.push_back(base + (slot + static_cast<std::size_t>(b)) * kBlockScaleFloats);
+  }
+  fp16_2lvl_ = true;
+}
+
+bool BlockWeights::repack_fp16_2lvl(const Tensor& w, cudaStream_t stream) {
+  if (!fp16_2lvl_ || w.data == nullptr || w.device != Device::kCUDA) return false;
+  const auto it = fp16_2lvl_slots_.find(w.data);
+  if (it == fp16_2lvl_slots_.end()) return false;
+  kernels::fp16_2lvl::pack_weight_bf16_to_fp16(static_cast<const __nv_bfloat16*>(w.data), w.data, it->second.scale,
+                                               it->second.n, it->second.k, stream);
+  return true;
+}
+
 void BlockWeights::create_streaming_resources() {
   const auto n = static_cast<std::size_t>(reader_count(residency_));
   const std::size_t s = streamed_.size();
@@ -698,6 +765,10 @@ const BlockTensors& BlockWeights::Pass::acquire(int block) {
   // sm_75: the block's bf16 linear weights just landed; convert them to fp16 on the compute stream, before the block's
   // kernels read them (the copy itself moves the stored bf16 bytes, so this runs for every refill).
   if (kernels::sm75::fp16_weights()) convert_block_to_f16(views_[static_cast<std::size_t>(j)], stream_);
+  if (w_.fp16_2lvl_) {
+    pack_block_fp16_2lvl(views_[static_cast<std::size_t>(j)], w_.fp16_2lvl_stream_scales_[b],
+                         static_cast<std::map<const void*, Fp16TwoLevelSlot>*>(nullptr), stream_);
+  }
   return views_[static_cast<std::size_t>(j)];
 }
 

@@ -13,6 +13,7 @@
 // rounded once, from fp32.
 #pragma once
 
+#include <cublasLt.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -75,6 +76,10 @@ void vae_conv2d_down(const Tensor& x, const Tensor& w, const Tensor& bias, const
 
 void vae_attention_fp32(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& o, float scale,
                         cudaStream_t stream);
+// Workspace-backed cuBLASLt FP32 slab attention for mid_attention on sm_70 / sm_75 (shared descriptor cache).
+std::size_t vae_attention_workspace_bytes(std::int64_t length);
+void vae_attention_fp32(cublasLtHandle_t lt, const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& o,
+                        float scale, void* workspace, std::size_t workspace_bytes, cudaStream_t stream);
 // torch conv weight [K,C,R,S] fp32 -> [K,R,S,C] in dst's dtype (kF32 or kBF16).
 void vae_weight_to_krsc(const Tensor& w_kcrs, const Tensor& w_krsc, cudaStream_t stream);
 

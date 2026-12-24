@@ -32,6 +32,14 @@ namespace {
 
 
 constexpr float kLog2e = 1.4426950408889634f;
+constexpr float kLn2 = 0.6931471805599453f;
+
+__device__ __forceinline__ std::uint32_t bf162_to_half2_u32(std::uint32_t u) {
+  const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u);
+  const float2 f = __bfloat1622float2(b);
+  const __half2 h = __floats2half2_rn(f.x, f.y);
+  return *reinterpret_cast<const std::uint32_t*>(&h);
+}
 
 // m16n8k8 fp16 -> fp32 MMA. a = {row group, row group + 8} 2-half registers, b = 2-half register, d = 4 fp32.
 __device__ __forceinline__ void mma_m16n8k8(float (&d)[4], std::uint32_t a0, std::uint32_t a1, std::uint32_t b) {
@@ -85,6 +93,7 @@ struct Params {
   int heads = 0, kv_heads = 0, total_q = 0;
   float scale = 1.f;
   bool causal = false;
+  bool kv_vec8 = false;
 };
 
 template <int D, int BN, int WARPS>
@@ -144,26 +153,64 @@ __global__ void attention_kernel_sm75(const Params p) {
   for (int i = 0; i < kDimChunks; ++i) {
     o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
   }
-  float m0 = -1e30f, m1 = -1e30f;  // running row max for r0 / r1
+  float m0 = -1e30f, m1 = -1e30f;  // running row max (in log2 domain) for r0 / r1
   float l0 = 0.f, l1 = 0.f;        // running row sum
+  const float scale_log2 = p.scale * kLog2e;
+  const int row_q0 = row_base + r0;
+  const int row_q1 = row_base + r1;
+  const std::int64_t k_head_off = static_cast<std::int64_t>(kv_head) * p.k_head;
+  const std::int64_t v_head_off = static_cast<std::int64_t>(kv_head) * p.v_head;
 
   const int key_tiles = p.causal ? min((len_k + BN - 1) / BN, max(0, (row_base + rows + causal_shift + BN - 1) / BN))
                                  : (len_k + BN - 1) / BN;
   for (int tile = 0; tile < key_tiles; ++tile) {
     const int j0 = tile * BN;
-    // K tile and transposed V tile into shared memory.
-    for (int idx = tid; idx < BN * D; idx += kThreads) {
-      const int j = idx / D, d = idx % D;
-      const int token = j0 + j;
-      const bool valid = token < len_k;
-      ks[j * kQStride + d] =
-          valid ? to_half(p.k[(k_start + token) * p.k_row + kv_head * p.k_head + d]) : __float2half_rn(0.f);
-      vt[d * kVStride + j] =
-          valid ? to_half(p.v[(k_start + token) * p.v_row + kv_head * p.v_head + d]) : __float2half_rn(0.f);
+    // K tile and transposed V tile into shared memory (uint4 8xbf16 coalesced loads when aligned).
+    if (p.kv_vec8) {
+      constexpr int kVecCols = D / 8;
+      for (int vidx = tid; vidx < BN * kVecCols; vidx += kThreads) {
+        const int j = vidx / kVecCols, d8 = (vidx % kVecCols) * 8;
+        const int token = j0 + j;
+        uint4 kh = make_uint4(0u, 0u, 0u, 0u);
+        uint4 vh = make_uint4(0u, 0u, 0u, 0u);
+        if (token < len_k) {
+          const uint4 kb = *reinterpret_cast<const uint4*>(
+              p.k + static_cast<std::int64_t>(k_start + token) * p.k_row + k_head_off + d8);
+          const uint4 vb = *reinterpret_cast<const uint4*>(
+              p.v + static_cast<std::int64_t>(k_start + token) * p.v_row + v_head_off + d8);
+          kh = make_uint4(bf162_to_half2_u32(kb.x), bf162_to_half2_u32(kb.y), bf162_to_half2_u32(kb.z),
+                          bf162_to_half2_u32(kb.w));
+          vh = make_uint4(bf162_to_half2_u32(vb.x), bf162_to_half2_u32(vb.y), bf162_to_half2_u32(vb.z),
+                          bf162_to_half2_u32(vb.w));
+        }
+        *reinterpret_cast<uint4*>(&ks[j * kQStride + d8]) = kh;
+        const __half2 v0 = *reinterpret_cast<const __half2*>(&vh.x);
+        const __half2 v1 = *reinterpret_cast<const __half2*>(&vh.y);
+        const __half2 v2 = *reinterpret_cast<const __half2*>(&vh.z);
+        const __half2 v3 = *reinterpret_cast<const __half2*>(&vh.w);
+        vt[(d8 + 0) * kVStride + j] = __low2half(v0);
+        vt[(d8 + 1) * kVStride + j] = __high2half(v0);
+        vt[(d8 + 2) * kVStride + j] = __low2half(v1);
+        vt[(d8 + 3) * kVStride + j] = __high2half(v1);
+        vt[(d8 + 4) * kVStride + j] = __low2half(v2);
+        vt[(d8 + 5) * kVStride + j] = __high2half(v2);
+        vt[(d8 + 6) * kVStride + j] = __low2half(v3);
+        vt[(d8 + 7) * kVStride + j] = __high2half(v3);
+      }
+    } else {
+      for (int idx = tid; idx < BN * D; idx += kThreads) {
+        const int j = idx / D, d = idx % D;
+        const int token = j0 + j;
+        const bool valid = token < len_k;
+        ks[j * kQStride + d] =
+            valid ? to_half(p.k[(k_start + token) * p.k_row + k_head_off + d]) : __float2half_rn(0.f);
+        vt[d * kVStride + j] =
+            valid ? to_half(p.v[(k_start + token) * p.v_row + v_head_off + d]) : __float2half_rn(0.f);
+      }
     }
     __syncthreads();
 
-    // S = Q·Kᵀ for every 8-key subtile of this tile (fp32, scaled and masked below).
+    // S = Q·Kᵀ for every 8-key subtile of this tile (fp32, scaled to log2 domain and masked below).
     float s[kSubtiles][4];
 #pragma unroll
     for (int t = 0; t < kSubtiles; ++t) {
@@ -175,22 +222,33 @@ __global__ void attention_kernel_sm75(const Params p) {
       }
     }
 
-    // Scale, mask (keys past the sequence, causal), row max across the tile and the four lanes of the row group.
-    const int row_q0 = row_base + r0;
-    const int row_q1 = row_base + r1;
+    // Scale to log2 domain, mask (keys past the sequence, causal), and take row max across the tile.
+    const bool full_tile = (j0 + BN <= len_k) && (!p.causal || j0 + BN - 1 <= row_q0 + causal_shift);
     float tile_max0 = -1e30f, tile_max1 = -1e30f;
+    if (full_tile) {
 #pragma unroll
-    for (int t = 0; t < kSubtiles; ++t) {
-      const int key0 = j0 + t * 8 + tig * 2;
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int key = key0 + (e & 1);
-        const int row_q = (e < 2) ? row_q0 : row_q1;
-        const bool valid = key < len_k && (!p.causal || key <= row_q + causal_shift);
-        s[t][e] = valid ? s[t][e] * p.scale : -1e30f;
+      for (int t = 0; t < kSubtiles; ++t) {
+        s[t][0] *= scale_log2;
+        s[t][1] *= scale_log2;
+        s[t][2] *= scale_log2;
+        s[t][3] *= scale_log2;
+        tile_max0 = fmaxf(tile_max0, fmaxf(s[t][0], s[t][1]));
+        tile_max1 = fmaxf(tile_max1, fmaxf(s[t][2], s[t][3]));
       }
-      tile_max0 = fmaxf(tile_max0, fmaxf(s[t][0], s[t][1]));
-      tile_max1 = fmaxf(tile_max1, fmaxf(s[t][2], s[t][3]));
+    } else {
+#pragma unroll
+      for (int t = 0; t < kSubtiles; ++t) {
+        const int key0 = j0 + t * 8 + tig * 2;
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const int key = key0 + (e & 1);
+          const int row_q = (e < 2) ? row_q0 : row_q1;
+          const bool valid = key < len_k && (!p.causal || key <= row_q + causal_shift);
+          s[t][e] = valid ? s[t][e] * scale_log2 : -1e30f;
+        }
+        tile_max0 = fmaxf(tile_max0, fmaxf(s[t][0], s[t][1]));
+        tile_max1 = fmaxf(tile_max1, fmaxf(s[t][2], s[t][3]));
+      }
     }
     tile_max0 = fmaxf(tile_max0, __shfl_xor_sync(0xffffffffu, tile_max0, 1));
     tile_max0 = fmaxf(tile_max0, __shfl_xor_sync(0xffffffffu, tile_max0, 2));
@@ -199,25 +257,40 @@ __global__ void attention_kernel_sm75(const Params p) {
 
     const float m_new0 = fmaxf(m0, tile_max0);
     const float m_new1 = fmaxf(m1, tile_max1);
-    const float alpha0 = (m0 <= -1e29f) ? 0.f : exp2f((m0 - m_new0) * kLog2e);
-    const float alpha1 = (m1 <= -1e29f) ? 0.f : exp2f((m1 - m_new1) * kLog2e);
+    const float alpha0 = (m0 <= -1e29f) ? 0.f : exp2f(m0 - m_new0);
+    const float alpha1 = (m1 <= -1e29f) ? 0.f : exp2f(m1 - m_new1);
 
-    // P = exp(S - m_new) as fp16, and the running sum. A masked score is 0 even while its row has seen no key yet
-    // (m_new still the -1e30 sentinel, where exp(S - m_new) would be 1).
+    // P = exp2(S_log2 - m_new) and running sum.
     float tile_sum0 = 0.f, tile_sum1 = 0.f;
-    const auto prob = [](float sv, float mv) { return sv <= -1e29f ? 0.f : exp2f((sv - mv) * kLog2e); };
+    if (full_tile) {
 #pragma unroll
-    for (int t = 0; t < kSubtiles; ++t) {
-      const float p0 = prob(s[t][0], m_new0);
-      const float p1 = prob(s[t][1], m_new0);
-      const float p2 = prob(s[t][2], m_new1);
-      const float p3 = prob(s[t][3], m_new1);
-      tile_sum0 += p0 + p1;
-      tile_sum1 += p2 + p3;
-      s[t][0] = p0;
-      s[t][1] = p1;
-      s[t][2] = p2;
-      s[t][3] = p3;
+      for (int t = 0; t < kSubtiles; ++t) {
+        const float p0 = exp2f(s[t][0] - m_new0);
+        const float p1 = exp2f(s[t][1] - m_new0);
+        const float p2 = exp2f(s[t][2] - m_new1);
+        const float p3 = exp2f(s[t][3] - m_new1);
+        tile_sum0 += p0 + p1;
+        tile_sum1 += p2 + p3;
+        s[t][0] = p0;
+        s[t][1] = p1;
+        s[t][2] = p2;
+        s[t][3] = p3;
+      }
+    } else {
+      const auto prob = [](float sv, float mv) { return sv <= -1e29f ? 0.f : exp2f(sv - mv); };
+#pragma unroll
+      for (int t = 0; t < kSubtiles; ++t) {
+        const float p0 = prob(s[t][0], m_new0);
+        const float p1 = prob(s[t][1], m_new0);
+        const float p2 = prob(s[t][2], m_new1);
+        const float p3 = prob(s[t][3], m_new1);
+        tile_sum0 += p0 + p1;
+        tile_sum1 += p2 + p3;
+        s[t][0] = p0;
+        s[t][1] = p1;
+        s[t][2] = p2;
+        s[t][3] = p3;
+      }
     }
     tile_sum0 += __shfl_xor_sync(0xffffffffu, tile_sum0, 1);
     tile_sum0 += __shfl_xor_sync(0xffffffffu, tile_sum0, 2);
@@ -260,7 +333,7 @@ __global__ void attention_kernel_sm75(const Params p) {
                 pack_bf162(o[i][0] * inv0, o[i][1] * inv0));
     }
     if (tig == 0 && p.lse != nullptr) p.lse[static_cast<std::int64_t>(head) * p.total_q + q_start + row_base + r0] =
-        l0 > 0.f ? m0 + logf(l0) : INFINITY;
+        l0 > 0.f ? m0 * kLn2 + logf(l0) : INFINITY;
   }
   if (r1 < rows) {
 #pragma unroll
@@ -269,7 +342,7 @@ __global__ void attention_kernel_sm75(const Params p) {
                 pack_bf162(o[i][2] * inv1, o[i][3] * inv1));
     }
     if (tig == 0 && p.lse != nullptr) p.lse[static_cast<std::int64_t>(head) * p.total_q + q_start + row_base + r1] =
-        l1 > 0.f ? m1 + logf(l1) : INFINITY;
+        l1 > 0.f ? m1 * kLn2 + logf(l1) : INFINITY;
   }
 }
 
@@ -334,6 +407,8 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   p.total_q = static_cast<int>(total_q);
   p.scale = scale;
   p.causal = causal;
+  p.kv_vec8 = ((reinterpret_cast<std::uintptr_t>(k.data) | reinterpret_cast<std::uintptr_t>(v.data)) & 15u) == 0 &&
+              (k.stride[0] & 7) == 0 && (k.stride[1] & 7) == 0 && (v.stride[0] & 7) == 0 && (v.stride[1] & 7) == 0;
   const int batch = static_cast<int>(cu_seqlens_q.dim(0) - 1);
 
   if (head_dim == 128) {

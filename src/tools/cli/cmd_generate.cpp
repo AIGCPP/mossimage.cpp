@@ -48,7 +48,7 @@ constexpr const char* kUsage =
     "                           [--host-ram-budget GiB] [--cache-dir <dir>] [--then-prompt <text>]...\n"
     "                           [--direct-io | --buffered-io] [--te-host-pin auto|on|off]\n"
     "                           [--dit-blocks op_by_op|fused|fused_graphs] [--dit <file>] [--te <file>] [--vae <file>]\n"
-    "                           --tier reference|high|turbo [--attention auto|exact|q8|q8_fp8|q8_fp16|...]\n"
+    "                           --tier reference|high|turbo [--attention auto|exact|q8|q8_fp8|q8_fp16|...] [--bf16-fast]\n"
     "                           [--preview <preview.png> [--preview-every N]] [--lora <file> [--lora-scale S]]...\n"
     "                           [--lora-strict] [--distill <dir>] [--time-embedding <file>] [--quiet]\n"
     "                           [--init-image <png|jpg> [--strength X] [--mask <png|jpg>] [--resize crop|fit|stretch]]\n"
@@ -350,7 +350,8 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
   std::vector<std::pair<std::string, std::string>> flags;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string& a = args[i];
-    if (a == "--direct-io" || a == "--buffered-io" || a == "--quiet" || a == "--no-metadata" || a == "--lora-strict") {
+    if (a == "--direct-io" || a == "--buffered-io" || a == "--quiet" || a == "--no-metadata" || a == "--lora-strict" ||
+        a == "--bf16-fast") {
       flags.emplace_back(a, "");
       continue;
     }
@@ -474,6 +475,7 @@ int generate_or_check(const std::vector<std::string>& args, bool check) {
       else if (f == "--preview") preview_png = path_arg(v, f);
       else if (f == "--preview-every") preview_every = to_int32(f, v);
       else if (f == "--tier") options.tier = planner::parse_tier(v);
+      else if (f == "--bf16-fast") options.bf16_fast = true;
       else if (f == "--attention") options.attention = v == "auto" ? std::optional<planner::AttentionMode>() : planner::parse_attention(v);
       else if (f == "--init-image") init_image = path_arg(v, f);
       else if (f == "--strength") strength = to_double(f, v);

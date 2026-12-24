@@ -34,6 +34,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/cuda_check.h"
 #include "core/tensor.h"
 #include "runtime/device_arena.h"
 #include "runtime/pinned_ring.h"
@@ -99,6 +100,14 @@ struct Nvfp4Linear {
   std::int64_t k() const { return 2 * w.dim(1); }
 };
 
+// Power-of-2 row-scaled FP16 weight (kernels/fp16_2lvl): shares the bf16 tensor's device storage (packed in place
+// when bf16_fast is enabled; 2 B/elem) plus a per-row fp32 power-of-2 scale vector (4 B/row).
+struct Fp16TwoLevelLinear {
+  Tensor w;      // CUDA fp16 [N, K]
+  Tensor scale;  // CUDA fp32 [N], exact powers of 2
+  bool empty() const { return scale.data == nullptr; }
+};
+
 // Weight views of one block (P:126-148): norms, fused q/k/v, o, fused up/gate and down projections. Each linear is
 // exactly one of bf16 (the Tensor), INT8 ConvRot (the Int8Linear), INT4 ConvRot (the Int4Linear) or NVFP4 (the
 // Nvfp4Linear). q, k and v share one GEMM: fused (qkv / qkv8 / qkv4 / qkv_nvfp4) when they share a precision (NVFP4:
@@ -107,6 +116,7 @@ struct BlockTensors {
   Tensor norm1, norm2, q_norm, k_norm;
   Tensor qkv;  // proj.q/k/v fused along N: [3 * dim, dim]
   Tensor o, up_gate, down;
+  Fp16TwoLevelLinear qkv_f16, o_f16, up_gate_f16, down_f16;
   Int8Linear qkv8, o8, up_gate8, down8;  // qkv8: [3 * dim, dim] with a [3 * dim] scale
   Int4Linear qkv4, o4, up_gate4, down4;  // qkv4: [3 * dim, dim / 2] with a [3 * dim] scale
   // qkv_nvfp4: [3 * dim, dim / 2] with the three parts' block scales back to back (whole 128-row tiles: the fused
@@ -114,9 +124,15 @@ struct BlockTensors {
   Nvfp4Linear qkv_nvfp4, o_nvfp4, up_gate_nvfp4, down_nvfp4;
   bool qkv_split = false;
   Tensor qkv_part[3];                    // qkv_split: bf16 q, k, v (empty where quantized)
+  Fp16TwoLevelLinear qkv_f16_part[3];    // qkv_split: 2-level FP16 q, k, v
   Int8Linear qkv8_part[3];               // qkv_split: INT8 q, k, v (empty elsewhere)
   Int4Linear qkv4_part[3];               // qkv_split: INT4 q, k, v (empty elsewhere)
   Nvfp4Linear qkv_nvfp4_part[3];         // qkv_split: NVFP4 q, k, v (empty elsewhere)
+
+  bool fp16_2lvl() const {
+    return !qkv_f16.empty() || !o_f16.empty() || !up_gate_f16.empty() || !down_f16.empty() ||
+           !qkv_f16_part[0].empty() || !qkv_f16_part[1].empty() || !qkv_f16_part[2].empty();
+  }
 
   // Some linear of the block is INT4.
   bool int4() const {
@@ -214,6 +230,12 @@ class BlockWeights {
   // fp16 GEMM path can consume them (the views are marked kF16). Streamed blocks are converted by Pass::acquire(),
   // after each block's copy. No-op on sm_80+ devices and when the build has no sm_75 kernels.
   void convert_weights_to_f16(cudaStream_t stream);
+  // 2-level FP16 acceleration (sm_80+, opt-in bf16_fast): packs every resident bf16 block linear in place into
+  // row-scaled fp16 + per-row pow2 scales (and packs streamed blocks on arrival in Pass::acquire).
+  void enable_fp16_2lvl(cudaStream_t stream);
+  bool fp16_2lvl_enabled() const { return fp16_2lvl_; }
+  // After an in-place bf16 LoRA re-merge into a resident block linear: re-packs its fp16 storage and scales.
+  bool repack_fp16_2lvl(const Tensor& w, cudaStream_t stream);
   void set_copy_hook(CopyHook hook) { hook_ = std::move(hook); }
 
   // Stats of the last finished forward() (synchronizes on its events the first time it is read) and the sum over
@@ -302,6 +324,16 @@ class BlockWeights {
   std::unique_ptr<Sync> sync_;  // the running pass's host-side handshake
   bool stats_pending_ = false;
   StreamStats last_, total_;
+  // 2-level FP16 per-row scales (outside the arena, ~5.3 MiB max when enabled).
+  bool fp16_2lvl_ = false;
+  DeviceBuffer fp16_2lvl_scales_;
+  struct Fp16TwoLevelSlot {
+    float* scale = nullptr;
+    std::int64_t n = 0;
+    std::int64_t k = 0;
+  };
+  std::map<const void*, Fp16TwoLevelSlot> fp16_2lvl_slots_;
+  std::vector<float*> fp16_2lvl_stream_scales_;
 };
 
 }  // namespace mi::moss_dit

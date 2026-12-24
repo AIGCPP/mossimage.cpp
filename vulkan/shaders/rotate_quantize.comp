@@ -1,0 +1,220 @@
+// ConvRot Hadamard-256 activation rotation and per-row symmetric INT8 quantization (matching
+// src/kernels/quant/rotate_quantize.cu), with optional fused MOSS RMSNorm + modulate prologue.
+//   NORM_MOD == 0: q, scale = quantize_int8(x * H256)              (x bf16 [M, K], q int8 [M, K], scale f32 [M])
+//   NORM_MOD == 1: y = rms_norm_modulate(x, w, mod_s, mod_sh); q, scale = quantize_int8(y * H256)
+// GROUP == 256: applies H256 = kron^4(H4) / 16 per 256-column group; GROUP == 0: plain per-row INT8 quantization.
+//
+// One workgroup of 256 invocations per row; 16 consecutive invocations (h = 0..15) cooperate on one 256-element group
+// (16 elements per invocation). Up to MAX_PASSES * 16 groups per row (MAX_PASSES = 1 -> K <= 4096, 2 -> K <= 8192,
+// 4 -> K <= 16384). Works on any Vulkan 1.2 device (no shaderInt8 or subgroup ops required).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint NORM_MOD = 0u;
+layout(constant_id = 1) const uint ROTATE = 1u;      // 1: Hadamard-256; 0: plain INT8
+layout(constant_id = 2) const uint MAX_PASSES = 2u;  // 1, 2, or 4 (each pass = 16 groups = 4096 cols)
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4s { uvec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t x;          // bf16 [M, ldx]
+  uint64_t q;          // int8 [M, ldq] (written as uvec4 of 16 bytes)
+  uint64_t scale;      // f32 [M]
+  uint64_t weight;     // bf16 [K] (NORM_MOD == 1)
+  uint64_t mod_scale;  // bf16 [K] (NORM_MOD == 1)
+  uint64_t mod_shift;  // bf16 [K] (NORM_MOD == 1)
+  uint M;
+  uint K;              // multiple of 256 (or 16 when ROTATE == 0)
+  uint ldx;            // multiple of 8
+  uint ldq;            // multiple of 16
+  float factor;        // torch MeanOps factor: float(M) / float(M * K) (NORM_MOD == 1)
+} pc;
+
+const uint STRIDE = 17u;
+const uint TILE = 16u * STRIDE;  // 272 floats per 16-thread group
+const float INV127 = 1.0 / 127.0;
+const float MIN_SCALE = 1e-30;
+const float BF16_MAX = 3.38953139e38;
+
+shared float smem[16u * TILE];  // 17,408 bytes
+shared float red[256];
+shared float row_scalar;
+
+float rbf1(float v) { return uintBitsToFloat(bf(v) << 16); }
+
+// Radix-4 regular Hadamard H4 / 2 butterfly matching comfy-kitchen's exact summation order.
+void h4(inout float a, inout float b, inout float c, inout float d) {
+  precise const float s = a + b;
+  precise const float t = a - b;
+  precise const float s_c = s + c;
+  precise const float s_mc = s - c;
+  precise const float t_c = t + c;
+  precise const float nt_c = (-t) + c;
+  precise const float y0 = 0.5 * (s_c - d);
+  precise const float y1 = 0.5 * (s_mc + d);
+  precise const float y2 = 0.5 * (t_c + d);
+  precise const float y3 = 0.5 * (nt_c + d);
+  a = y0;
+  b = y1;
+  c = y2;
+  d = y3;
+}
+
+void two_stages(inout float v[16]) {
+  [[unroll]] for (uint q = 0u; q < 4u; ++q) h4(v[4u * q], v[4u * q + 1u], v[4u * q + 2u], v[4u * q + 3u]);
+  [[unroll]] for (uint r = 0u; r < 4u; ++r) h4(v[r], v[r + 4u], v[r + 8u], v[r + 12u]);
+}
+
+void load16_bf16(uint64_t addr, out float v[16]) {
+  Vec4s p = Vec4s(addr);
+  const uvec4 w0 = p.d[0];
+  const uvec4 w1 = p.d[1];
+  const vec4 a0 = f4(w0.xy), a1 = f4(w0.zw), a2 = f4(w1.xy), a3 = f4(w1.zw);
+  v[0] = a0.x; v[1] = a0.y; v[2] = a0.z; v[3] = a0.w;
+  v[4] = a1.x; v[5] = a1.y; v[6] = a1.z; v[7] = a1.w;
+  v[8] = a2.x; v[9] = a2.y; v[10] = a2.z; v[11] = a2.w;
+  v[12] = a3.x; v[13] = a3.y; v[14] = a3.z; v[15] = a3.w;
+}
+
+uint pack4_i8(float a, float b, float c, float d) {
+  const uint b0 = uint(int(clamp(a, -128.0, 127.0))) & 0xffu;
+  const uint b1 = uint(int(clamp(b, -128.0, 127.0))) & 0xffu;
+  const uint b2 = uint(int(clamp(c, -128.0, 127.0))) & 0xffu;
+  const uint b3 = uint(int(clamp(d, -128.0, 127.0))) & 0xffu;
+  return b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+}
+
+void main() {
+  const uint row = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  if (row >= pc.M) return;
+  const uint tid = gl_LocalInvocationIndex;
+  const uint slot = tid / 16u;   // 0..15: group within this pass
+  const uint h = tid % 16u;      // 0..15: lane within the 256-group
+  const uint groups = pc.K / 256u;
+  const uint64_t x_row = pc.x + uint64_t(row) * pc.ldx * 2ul;
+
+  float v[MAX_PASSES][16];
+  float sq_sum = 0.0;
+  [[unroll]] for (uint p = 0u; p < MAX_PASSES; ++p) {
+    const uint g = p * 16u + slot;
+    if (g < groups) {
+      load16_bf16(x_row + uint64_t(g * 256u + h * 16u) * 2ul, v[p]);
+      if (NORM_MOD != 0u) {
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+          precise const float sq = v[p][j] * v[p][j];
+          precise const float acc = sq_sum + sq;
+          sq_sum = acc;
+        }
+      }
+    } else {
+      [[unroll]] for (uint j = 0u; j < 16u; ++j) v[p][j] = 0.0;
+    }
+  }
+
+  if (NORM_MOD != 0u) {
+    red[tid] = sq_sum;
+    barrier();
+    [[unroll]] for (uint off = 128u; off > 0u; off >>= 1u) {
+      if (tid < off) {
+        precise const float sum = red[tid] + red[tid + off];
+        red[tid] = sum;
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      precise const float mean_sq = red[0] * pc.factor;
+      precise const float with_eps = mean_sq + 1e-6;
+      row_scalar = inversesqrt(with_eps);
+    }
+    barrier();
+    const float inv_rms = row_scalar;
+    [[unroll]] for (uint p = 0u; p < MAX_PASSES; ++p) {
+      const uint g = p * 16u + slot;
+      if (g < groups) {
+        const uint c0 = g * 256u + h * 16u;
+        float w[16], ms[16], msh[16];
+        load16_bf16(pc.weight + uint64_t(c0) * 2ul, w);
+        load16_bf16(pc.mod_scale + uint64_t(c0) * 2ul, ms);
+        load16_bf16(pc.mod_shift + uint64_t(c0) * 2ul, msh);
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+          precise const float n = rbf1(v[p][j] * inv_rms);
+          precise const float nw = rbf1(n * w[j]);
+          precise const float one_s = rbf1(1.0 + ms[j]);
+          precise const float prod = rbf1(nw * one_s);
+          precise const float modv = rbf1(prod + msh[j]);
+          v[p][j] = modv;
+        }
+      }
+    }
+  }
+
+  const uint tile_base = slot * TILE;
+  float amax = 0.0;
+  [[unroll]] for (uint p = 0u; p < MAX_PASSES; ++p) {
+    const uint g = p * 16u + slot;
+    if (ROTATE != 0u) {
+      two_stages(v[p]);
+      [[unroll]] for (uint j = 0u; j < 16u; ++j) smem[tile_base + h * STRIDE + j] = v[p][j];
+      barrier();
+      [[unroll]] for (uint j = 0u; j < 16u; ++j) v[p][j] = smem[tile_base + j * STRIDE + h];
+      barrier();
+      two_stages(v[p]);
+    }
+    if (g < groups) {
+      [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+        v[p][j] = rbf1(v[p][j]);
+        const float av = abs(v[p][j]);
+        if (!isnan(av)) amax = max(amax, av);
+      }
+    }
+  }
+
+  red[tid] = amax;
+  barrier();
+  [[unroll]] for (uint off = 128u; off > 0u; off >>= 1u) {
+    if (tid < off) red[tid] = max(red[tid], red[tid + off]);
+    barrier();
+  }
+  const float row_amax = red[0];
+  precise const float s_raw = min(row_amax, BF16_MAX) * INV127;
+  const float s = max(s_raw, MIN_SCALE);
+  if (tid == 0u) Floats(pc.scale).d[row] = s;
+  const float s_bf = rbf1(s);
+
+  const uint64_t q_row = pc.q + uint64_t(row) * pc.ldq;
+  [[unroll]] for (uint p = 0u; p < MAX_PASSES; ++p) {
+    const uint g = p * 16u + slot;
+    if (ROTATE != 0u) {
+      [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+        precise const float quot = rbf1(v[p][j] / s_bf);
+        const float qv = roundEven(quot);
+        smem[tile_base + j * STRIDE + h] = isnan(qv) ? -128.0 : clamp(qv, -128.0, 127.0);
+      }
+      barrier();
+      if (g < groups) {
+        uvec4 packed;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+          const uint off = tile_base + h * STRIDE + k * 4u;
+          packed[k] = pack4_i8(smem[off], smem[off + 1u], smem[off + 2u], smem[off + 3u]);
+        }
+        Vec4s(q_row + uint64_t(g * 256u + h * 16u)).d[0] = packed;
+      }
+      barrier();
+    } else if (g < groups) {
+      uvec4 packed;
+      [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        float q4[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          precise const float quot = rbf1(v[p][k * 4u + j] / s_bf);
+          const float qv = roundEven(quot);
+          q4[j] = isnan(qv) ? -128.0 : clamp(qv, -128.0, 127.0);
+        }
+        packed[k] = pack4_i8(q4[0], q4[1], q4[2], q4[3]);
+      }
+      Vec4s(q_row + uint64_t(g * 256u + h * 16u)).d[0] = packed;
+    }
+  }
+}

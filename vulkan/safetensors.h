@@ -29,13 +29,14 @@ class File {
 
   const std::string& path() const { return path_; }  // UTF-8, for messages
   const std::vector<TensorInfo>& tensors() const { return tensors_; }
+  const std::map<std::string, std::string>& metadata() const { return metadata_; }
   const TensorInfo* find(const std::string& name) const;  // null if absent
   const TensorInfo& at(const std::string& name) const;    // throws if absent
 
   // `bytes` bytes of tensor `t` from byte `rel` of it into `dst`.
   void read(const TensorInfo& t, void* dst, std::uint64_t rel, std::uint64_t bytes) const;
   void read(const TensorInfo& t, void* dst) const { read(t, dst, 0, t.bytes); }
-  // A whole F32 or BF16 tensor as fp32 values (bf16 widened exactly), or throws.
+  // A whole F32, BF16, or F16 tensor as fp32 values, or throws.
   std::vector<float> read_f32(const std::string& name) const;
 
  private:
@@ -43,6 +44,7 @@ class File {
   int fd_ = -1;
   std::vector<TensorInfo> tensors_;
   std::map<std::string, std::size_t> by_name_;
+  std::map<std::string, std::string> metadata_;
 };
 
 // model.safetensors.index.json's weight_map: tensor name -> shard file name (relative to the index's directory).

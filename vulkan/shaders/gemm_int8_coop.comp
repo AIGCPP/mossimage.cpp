@@ -1,0 +1,210 @@
+// INT8 ConvRot GEMM on VK_KHR_cooperative_matrix (int8 x int8 -> int32), with fused dequantization and DiT epilogues:
+//   out[M, N] = epilogue((A_q[M, K] * B_q[N, K]^T) * x_scale[M] * w_scale[N])
+// A_q and B_q are row-major int8 with row strides lda, ldb (multiples of 16); K is a multiple of 64; N and ldo are
+// multiples of 8. Compiled with -DCOOP_K=32 (NVIDIA RTX 30/40/50, RDNA4) and -DCOOP_K=16 (AMD RDNA3, Intel Arc).
+// MODE matches gemm_bf16_coop.comp:
+//   0: f32 output
+//   1: bf16 output
+//   2: gated residual in place: out += bf16(bf16(ab) * gate)
+//   3: SiTU-GLU over stored [hidden | gate] weight (B has 2*N rows)
+//   4: bf16(ab + bias)
+//   5: out += bf16(ab + bias)
+//
+// 128x128x64 threadblock tile, 2 stages in 40 KiB SMEM (same shared-memory budget as gemm_bf16_coop.comp), 8 subgroups
+// of 32. Epilogue stages all 4 column fragments of row r at once with stride 5 uvec4 (80 bytes, bank-conflict-free).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+#ifndef COOP_K
+#define COOP_K 32
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const int MODE = 1;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Vec4s { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Float4s { vec4 d[]; };
+
+layout(push_constant) uniform PC {
+  uint64_t a;        // int8 [M, lda]
+  uint64_t b;        // int8 [N or 2N, ldb]
+  uint64_t out_;     // bf16 (or f32) [M, ldo]
+  uint64_t gate;     // bf16 [N] (gate or bias)
+  uint M;
+  uint N;
+  uint K;
+  uint lda;
+  uint ldb;
+  uint ldo;
+  uint64_t x_scale;  // f32 [M]
+  uint64_t w_scale;  // f32 [N or 2N]
+} pc;
+
+const uint BM = 128u;
+const uint BN = 128u;
+const uint BK = 64u;
+const uint ROW = 5u;          // uvec4 per staged row: 4 of data (64 bytes = 64 int8), 1 of padding (80 B total)
+const uint STAGE = BM * ROW;  // 640 uvec4 = 10 KiB per operand per stage -> 4 * 10 KiB = 40 KiB total
+const uint BAND = 8u;
+const uint E_ROW = 5u;        // uvec4 per 16-int32 epilogue row (4 data + 1 pad = 80 B, conflict-free)
+const uint E_FRAG = 16u * E_ROW;  // 80 uvec4 per 16x16 fragment; 8 subgroups * 4 fragments * 80 = 2560 uvec4 == 4 * STAGE
+
+shared uvec4 smem[4u * STAGE];
+
+#define FRAG_A coopmat<int8_t, gl_ScopeSubgroup, 16, COOP_K, gl_MatrixUseA>
+#define FRAG_B coopmat<int8_t, gl_ScopeSubgroup, COOP_K, 16, gl_MatrixUseB>
+#define ACC coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+uint b_row(uint n_base, uint r) {
+  if (MODE != 3) return n_base + r;
+  return r < BN / 2u ? n_base + r : pc.N + n_base + (r - BN / 2u);
+}
+bool b_valid(uint n_base, uint r) { return (MODE == 3 ? n_base + r % (BN / 2u) : n_base + r) < pc.N; }
+
+void load_tiles(uint m_base, uint n_base, uint k0, out uvec4 ra[2], out uvec4 rb[2]) {
+  const uint i = gl_LocalInvocationIndex;
+  const uint chunk = i % 4u;
+  const uint k = k0 + chunk * 16u;
+  const bool k_ok = k < pc.K;
+  [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+    const uint r = i / 4u + h * 64u;
+    const uint m = m_base + r;
+    ra[h] = uvec4(0u);
+    if (k_ok && m < pc.M) ra[h] = Vec4s(pc.a + uint64_t(m) * pc.lda + k).d[0];
+    rb[h] = uvec4(0u);
+    if (k_ok && b_valid(n_base, r)) rb[h] = Vec4s(pc.b + uint64_t(b_row(n_base, r)) * pc.ldb + k).d[0];
+  }
+}
+
+void store_tiles(uint stage, const uvec4 ra[2], const uvec4 rb[2]) {
+  const uint i = gl_LocalInvocationIndex;
+  [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+    const uint at = (i / 4u + h * 64u) * ROW + i % 4u;
+    smem[stage * 2u * STAGE + at] = ra[h];
+    smem[(stage * 2u + 1u) * STAGE + at] = rb[h];
+  }
+}
+
+void sync_subgroup() {
+  subgroupMemoryBarrierShared();
+  subgroupBarrier();
+}
+
+vec4 dequant4(uint base, uint row, uint col4, float xs, uint n_col) {
+  const ivec4 iv = ivec4(smem[base + row * E_ROW + col4]);
+  const vec4 ws = Float4s(pc.w_scale + uint64_t(n_col) * 4ul).d[0];
+  precise const vec4 scale = ws * xs;
+  precise const vec4 out_v = vec4(iv) * scale;
+  return out_v;
+}
+
+void main() {
+  const uint num_m = (pc.M + BM - 1u) / BM;
+  const uint cols_per_tile = MODE == 3 ? BN / 2u : BN;
+  const uint num_n = (pc.N + cols_per_tile - 1u) / cols_per_tile;
+  const uint id = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+  const uint per_band = num_m * BAND;
+  const uint band = id / per_band;
+  const uint pos = id - band * per_band;
+  const uint width = min(BAND, num_n - band * BAND);
+  const uint m_base = (pos / width) * BM;
+  const uint n_base = (band * BAND + pos % width) * cols_per_tile;
+
+  const uint sg = gl_SubgroupID;
+  const uint row0 = (sg % 4u) * 32u;
+  const uint col0 = (sg / 4u) * 32u;
+
+  ACC acc[2][4];
+  [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) acc[r][c] = ACC(0);
+  }
+
+  const uint steps = (pc.K + BK - 1u) / BK;
+  uvec4 ra[2], rb[2];
+  load_tiles(m_base, n_base, 0u, ra, rb);
+  store_tiles(0u, ra, rb);
+  barrier();
+  for (uint step = 0u; step < steps; ++step) {
+    const bool more = step + 1u < steps;
+    if (more) load_tiles(m_base, n_base, (step + 1u) * BK, ra, rb);
+    const uint a_base = (step & 1u) * 2u * STAGE, b_base = a_base + STAGE;
+    [[unroll]] for (uint kk = 0u; kk < BK / uint(COOP_K); ++kk) {
+      FRAG_A fa[2];
+      FRAG_B fb[4];
+      const uint k_vec = kk * (uint(COOP_K) / 16u);
+      [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+        coopMatLoad(fa[r], smem, a_base + (row0 + r * 16u) * ROW + k_vec, ROW, gl_CooperativeMatrixLayoutRowMajor);
+      }
+      [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+        const uint col = (c / 2u) * (BN / 2u) + col0 + (c % 2u) * 16u;
+        coopMatLoad(fb[c], smem, b_base + col * ROW + k_vec, ROW, gl_CooperativeMatrixLayoutColumnMajor);
+      }
+      [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) acc[r][c] = coopMatMulAdd(fa[r], fb[c], acc[r][c]);
+      }
+    }
+    if (more) store_tiles((step + 1u) & 1u, ra, rb);
+    barrier();
+  }
+
+  // Stage all 4 column fragments of each row r into private subgroup SMEM (only 3 subgroup barriers total).
+  const uint sg_base = sg * 4u * E_FRAG;
+  const uint lane = gl_SubgroupInvocationID;
+  const uint frow = lane / 2u, fcol = (lane % 2u) * 8u;
+  [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+      coopMatStore(acc[r][c], smem, sg_base + c * E_FRAG, E_ROW, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    sync_subgroup();
+    const uint m = m_base + row0 + r * 16u + frow;
+    const float xs = m < pc.M ? Floats(pc.x_scale).d[m] : 0.0;
+    if (m < pc.M) {
+      [[unroll]] for (uint c = 0u; c < (MODE == 3 ? 2u : 4u); ++c) {
+        const uint n = n_base + (MODE == 3 ? 0u : (c / 2u) * (BN / 2u)) + col0 + (c % 2u) * 16u + fcol;
+        if (n < pc.N) {
+          const uint b0 = sg_base + c * E_FRAG;
+          const vec4 lo = dequant4(b0, frow, fcol / 4u, xs, n);
+          const vec4 hi = dequant4(b0, frow, fcol / 4u + 1u, xs, n + 4u);
+          const uint64_t at = uint64_t(m) * pc.ldo + n;
+          if (MODE == 0) {
+            Vec4s(pc.out_ + at * 4ul).d[0] = floatBitsToUint(lo);
+            Vec4s(pc.out_ + at * 4ul + 16ul).d[0] = floatBitsToUint(hi);
+          } else if (MODE == 1) {
+            Vec4s(pc.out_ + at * 2ul).d[0] = uvec4(bf4(lo), bf4(hi));
+          } else if (MODE == 2) {
+            Vec4s target = Vec4s(pc.out_ + at * 2ul);
+            const uvec4 old = target.d[0];
+            const uvec4 g = Vec4s(pc.gate + uint64_t(n) * 2ul).d[0];
+            precise const vec4 gated_lo = rbf4(lo) * f4(g.xy), gated_hi = rbf4(hi) * f4(g.zw);
+            precise const vec4 sum_lo = f4(old.xy) + rbf4(gated_lo), sum_hi = f4(old.zw) + rbf4(gated_hi);
+            target.d[0] = uvec4(bf4(sum_lo), bf4(sum_hi));
+          } else if (MODE == 3) {
+            const uint b1 = sg_base + (c + 2u) * E_FRAG;
+            const vec4 g_lo = dequant4(b1, frow, fcol / 4u, xs, pc.N + n);
+            const vec4 g_hi = dequant4(b1, frow, fcol / 4u + 1u, xs, pc.N + n + 4u);
+            Vec4s(pc.out_ + at * 2ul).d[0] =
+                uvec4(bf4(situ(rbf4(lo), rbf4(g_lo))), bf4(situ(rbf4(hi), rbf4(g_hi))));
+          } else {
+            const uvec4 bias = Vec4s(pc.gate + uint64_t(n) * 2ul).d[0];
+            precise const vec4 biased_lo = lo + f4(bias.xy), biased_hi = hi + f4(bias.zw);
+            Vec4s target = Vec4s(pc.out_ + at * 2ul);
+            if (MODE == 4) {
+              target.d[0] = uvec4(bf4(biased_lo), bf4(biased_hi));
+            } else {
+              const uvec4 old = target.d[0];
+              precise const vec4 sum_lo = f4(old.xy) + rbf4(biased_lo), sum_hi = f4(old.zw) + rbf4(biased_hi);
+              target.d[0] = uvec4(bf4(sum_lo), bf4(sum_hi));
+            }
+          }
+        }
+      }
+    }
+    if (r == 0u) sync_subgroup();
+  }
+}

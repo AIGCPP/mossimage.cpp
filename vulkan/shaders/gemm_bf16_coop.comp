@@ -62,7 +62,8 @@ const uint BK = 32u;
 const uint ROW = 5u;         // uvec4 per staged row: 4 of data, 1 of padding
 const uint STAGE = BM * ROW; // uvec4 per staged operand
 const uint BAND = 8u;        // output tiles walk bands of N tiles, so a band of B stays in cache while every M tile passes
-const uint STAGING = 64u;    // uvec4 per 16x16 fp32 fragment in the epilogue
+const uint E_ROW = 5u;       // uvec4 per 16-float epilogue row (4 data + 1 pad = 80 B, bank-conflict-free)
+const uint E_FRAG = 16u * E_ROW;  // 80 uvec4 per 16x16 fragment; 8 subgroups * 4 fragments * 80 = 2560 == 4 * STAGE
 
 // Stage s of A at s * 2 * STAGE, of B at (s * 2 + 1) * STAGE. The epilogue reuses the start: 2 fragments per subgroup.
 shared uvec4 smem[4u * STAGE];
@@ -145,7 +146,7 @@ void sync_subgroup() {
   subgroupBarrier();
 }
 
-vec4 staged(uint base, uint row, uint col4) { return uintBitsToFloat(smem[base + row * 4u + col4]); }
+vec4 staged(uint base, uint row, uint col4) { return uintBitsToFloat(smem[base + row * E_ROW + col4]); }
 
 void main() {
   const uint num_m = (pc.M + BM - 1u) / BM;
@@ -207,53 +208,58 @@ void main() {
     barrier();
   }
 
-  // Epilogue: each 16x16 fragment goes through the subgroup's staging, then lane l writes 8 outputs of row l / 2.
-  const uint base0 = sg * 2u * STAGING, base1 = base0 + STAGING;
+  // Epilogue: stage all 4 column fragments of row r at once into private subgroup SMEM (only 3 subgroup barriers total).
+  const uint sg_base = sg * 4u * E_FRAG;
   const uint lane = gl_SubgroupInvocationID;
   const uint frow = lane / 2u, fcol = (lane % 2u) * 8u;
   [[unroll]] for (uint r = 0u; r < 2u; ++r) {
+    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+      coopMatStore(acc[r][c], smem, sg_base + c * E_FRAG, E_ROW, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    sync_subgroup();
     const uint m = m_base + row0 + r * 16u + frow;
     const int e_row = row_exponent(m);
-    [[unroll]] for (uint c = 0u; c < (MODE == 3 ? 2u : 4u); ++c) {
-      coopMatStore(acc[r][c], smem, base0, 4u, gl_CooperativeMatrixLayoutRowMajor);
-      if (MODE == 3) coopMatStore(acc[r][c + 2u], smem, base1, 4u, gl_CooperativeMatrixLayoutRowMajor);
-      sync_subgroup();
-      const uint n = n_base + (MODE == 3 ? 0u : (c / 2u) * (BN / 2u)) + col0 + (c % 2u) * 16u + fcol;
-      if (m < pc.M && n < pc.N) {
-        const vec4 lo = scaled_back(staged(base0, frow, fcol / 4u), e_row + col_exponents(n));
-        const vec4 hi = scaled_back(staged(base0, frow, fcol / 4u + 1u), e_row + col_exponents(n + 4u));
-        const uint64_t at = uint64_t(m) * pc.ldo + n;
-        if (MODE == 0) {
-          Vec4s(pc.out_ + at * 4ul).d[0] = floatBitsToUint(lo);
-          Vec4s(pc.out_ + at * 4ul + 16ul).d[0] = floatBitsToUint(hi);
-        } else if (MODE == 1) {
-          Vec4s(pc.out_ + at * 2ul).d[0] = uvec4(bf4(lo), bf4(hi));
-        } else if (MODE == 2) {
-          Vec4s target = Vec4s(pc.out_ + at * 2ul);
-          const uvec4 old = target.d[0];
-          const uvec4 g = Vec4s(pc.gate + uint64_t(n) * 2ul).d[0];
-          precise const vec4 gated_lo = rbf4(lo) * f4(g.xy), gated_hi = rbf4(hi) * f4(g.zw);
-          precise const vec4 sum_lo = f4(old.xy) + rbf4(gated_lo), sum_hi = f4(old.zw) + rbf4(gated_hi);
-          target.d[0] = uvec4(bf4(sum_lo), bf4(sum_hi));
-        } else if (MODE == 3) {
-          const vec4 g_lo = scaled_back(staged(base1, frow, fcol / 4u), e_row + col_exponents(pc.N + n));
-          const vec4 g_hi = scaled_back(staged(base1, frow, fcol / 4u + 1u), e_row + col_exponents(pc.N + n + 4u));
-          Vec4s(pc.out_ + at * 2ul).d[0] =
-              uvec4(bf4(situ(rbf4(lo), rbf4(g_lo))), bf4(situ(rbf4(hi), rbf4(g_hi))));
-        } else {
-          const uvec4 bias = Vec4s(pc.gate + uint64_t(n) * 2ul).d[0];
-          precise const vec4 biased_lo = lo + f4(bias.xy), biased_hi = hi + f4(bias.zw);
-          Vec4s target = Vec4s(pc.out_ + at * 2ul);
-          if (MODE == 4) {
-            target.d[0] = uvec4(bf4(biased_lo), bf4(biased_hi));
-          } else {
+    if (m < pc.M) {
+      [[unroll]] for (uint c = 0u; c < (MODE == 3 ? 2u : 4u); ++c) {
+        const uint n = n_base + (MODE == 3 ? 0u : (c / 2u) * (BN / 2u)) + col0 + (c % 2u) * 16u + fcol;
+        if (n < pc.N) {
+          const uint base0 = sg_base + c * E_FRAG;
+          const vec4 lo = scaled_back(staged(base0, frow, fcol / 4u), e_row + col_exponents(n));
+          const vec4 hi = scaled_back(staged(base0, frow, fcol / 4u + 1u), e_row + col_exponents(n + 4u));
+          const uint64_t at = uint64_t(m) * pc.ldo + n;
+          if (MODE == 0) {
+            Vec4s(pc.out_ + at * 4ul).d[0] = floatBitsToUint(lo);
+            Vec4s(pc.out_ + at * 4ul + 16ul).d[0] = floatBitsToUint(hi);
+          } else if (MODE == 1) {
+            Vec4s(pc.out_ + at * 2ul).d[0] = uvec4(bf4(lo), bf4(hi));
+          } else if (MODE == 2) {
+            Vec4s target = Vec4s(pc.out_ + at * 2ul);
             const uvec4 old = target.d[0];
-            precise const vec4 sum_lo = f4(old.xy) + rbf4(biased_lo), sum_hi = f4(old.zw) + rbf4(biased_hi);
+            const uvec4 g = Vec4s(pc.gate + uint64_t(n) * 2ul).d[0];
+            precise const vec4 gated_lo = rbf4(lo) * f4(g.xy), gated_hi = rbf4(hi) * f4(g.zw);
+            precise const vec4 sum_lo = f4(old.xy) + rbf4(gated_lo), sum_hi = f4(old.zw) + rbf4(gated_hi);
             target.d[0] = uvec4(bf4(sum_lo), bf4(sum_hi));
+          } else if (MODE == 3) {
+            const uint base1 = sg_base + (c + 2u) * E_FRAG;
+            const vec4 g_lo = scaled_back(staged(base1, frow, fcol / 4u), e_row + col_exponents(pc.N + n));
+            const vec4 g_hi = scaled_back(staged(base1, frow, fcol / 4u + 1u), e_row + col_exponents(pc.N + n + 4u));
+            Vec4s(pc.out_ + at * 2ul).d[0] =
+                uvec4(bf4(situ(rbf4(lo), rbf4(g_lo))), bf4(situ(rbf4(hi), rbf4(g_hi))));
+          } else {
+            const uvec4 bias = Vec4s(pc.gate + uint64_t(n) * 2ul).d[0];
+            precise const vec4 biased_lo = lo + f4(bias.xy), biased_hi = hi + f4(bias.zw);
+            Vec4s target = Vec4s(pc.out_ + at * 2ul);
+            if (MODE == 4) {
+              target.d[0] = uvec4(bf4(biased_lo), bf4(biased_hi));
+            } else {
+              const uvec4 old = target.d[0];
+              precise const vec4 sum_lo = f4(old.xy) + rbf4(biased_lo), sum_hi = f4(old.zw) + rbf4(biased_hi);
+              target.d[0] = uvec4(bf4(sum_lo), bf4(sum_hi));
+            }
           }
         }
       }
-      sync_subgroup();
     }
+    if (r == 0u) sync_subgroup();
   }
 }

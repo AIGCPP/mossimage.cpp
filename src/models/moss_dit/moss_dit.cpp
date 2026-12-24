@@ -358,18 +358,25 @@ std::vector<std::string> shadowed_by_time_embedding(const lora::LoraStack& stack
 }
 
 ComputeConfig MossDit::compute_config(const quant::QuantIndex* quant, AttentionMode attention, Int4Route int4_route,
-                                      const lora::SideBranches* lora) {
+                                      const lora::SideBranches* lora, bool fp16_2lvl) {
   ComputeConfig c;
   c.attention = attention;
-  c.quantized = has_quantized_linears(quant) || attention != AttentionMode::kExact;
+  const bool f16 = fp16_2lvl && !kernels::sm75::turing();
+  c.fp16_2lvl = f16;
+  c.quantized = has_quantized_linears(quant) || attention != AttentionMode::kExact || f16;
   c.int4 = has_int4_linears(quant);
   c.int4_via_int8 = c.int4 && (int4_route == Int4Route::kViaInt8 || (int4_route == Int4Route::kAuto && !int4_mma_native()));
-  c.bf16_up_gate = quant == nullptr;
+  c.bf16_up_gate = quant == nullptr && !f16;
   c.nvfp4 = has_nvfp4_linears(quant);
+  const auto is_bf16_linear = [&](const std::string& mod) {
+    if (quant == nullptr) return true;
+    const quant::QuantSpec* s = quant->find_spec(mod);
+    return s == nullptr || !s->quantized();
+  };
   if (quant != nullptr) {
     for (const auto& [module, spec] : quant->specs) {
       if (module.rfind("layers.", 0) != 0 || !module.ends_with(".proj.ffn_up_gate")) continue;
-      if (!spec.quantized()) c.bf16_up_gate = true;
+      if (!spec.quantized() && !f16) c.bf16_up_gate = true;
       if (spec.format == quant::QuantFormat::kNvfp4) {
         c.nvfp4_up_gate = true;
         const std::string down = module.substr(0, module.size() - 11) + "ffn_down";
@@ -380,17 +387,22 @@ ComputeConfig MossDit::compute_config(const quant::QuantIndex* quant, AttentionM
   if (lora != nullptr && lora->any_active()) {
     c.quantized = true;  // the side branches run on the quantized block path
     c.lora_rank = lora->max_rank();
-    for (int b = 0; quant != nullptr && b < kLayers; ++b) {
+    for (int b = 0; (quant != nullptr || f16) && b < kLayers; ++b) {
       const std::string p = "layers." + std::to_string(b) + ".proj.";
       const bool up = lora->site(b, lora::Site::kUpGate) != nullptr, down = lora->site(b, lora::Site::kDown) != nullptr;
+      const auto uses_delta = [&](const char* module) {
+        const std::string mod = p + module;
+        return (quant != nullptr && is_nvfp4(quant, mod)) || (f16 && is_bf16_linear(mod));
+      };
       const auto widen = [&](lora::Site s, const char* module, std::int64_t n) {
-        if (lora->site(b, s) != nullptr && is_nvfp4(quant, p + module)) c.nvfp4_delta_cols = std::max(c.nvfp4_delta_cols, n);
+        if (lora->site(b, s) != nullptr && uses_delta(module)) c.nvfp4_delta_cols = std::max(c.nvfp4_delta_cols, n);
       };
       widen(lora::Site::kQkv, "q", 3 * kDim);  // a QKV side branch needs q, k and v fused (set_lora)
       widen(lora::Site::kO, "o", kDim);
       widen(lora::Site::kUpGate, "ffn_up_gate", 2 * kFfnDim);
       widen(lora::Site::kDown, "ffn_down", kDim);
-      if ((up || down) && is_nvfp4(quant, p + "ffn_up_gate")) c.nvfp4_lora_ffn = true;
+      if ((up || down) && quant != nullptr && is_nvfp4(quant, p + "ffn_up_gate")) c.nvfp4_lora_ffn = true;
+      if (up && f16 && is_bf16_linear(p + "ffn_up_gate")) c.nvfp4_lora_ffn = true;
     }
   }
   return c;
@@ -433,13 +445,13 @@ std::size_t MossDit::stream_workspace_bytes(const weights::ModelIndex& index, co
 
 MossDit::MossDit(const weights::ModelIndex& index, runtime::DeviceArena& arena, runtime::StreamSet& streams,
                  bool direct_io, const std::atomic<bool>* cancel, const Residency& residency, const lora::LoraStack* merges,
-                 const weights::HostFiles* host_files)
-    : MossDit(index, nullptr, arena, streams, direct_io, cancel, residency, merges, host_files) {}
+                 const weights::HostFiles* host_files, bool fp16_2lvl)
+    : MossDit(index, nullptr, arena, streams, direct_io, cancel, residency, merges, host_files, fp16_2lvl) {}
 
 MossDit::MossDit(const quant::QuantIndex& quant, runtime::DeviceArena& arena, runtime::StreamSet& streams, bool direct_io,
                  const std::atomic<bool>* cancel, const Residency& residency, const lora::LoraStack* merges,
-                 const weights::HostFiles* host_files)
-    : MossDit(quant.index, &quant, arena, streams, direct_io, cancel, residency, merges, host_files) {}
+                 const weights::HostFiles* host_files, bool fp16_2lvl)
+    : MossDit(quant.index, &quant, arena, streams, direct_io, cancel, residency, merges, host_files, fp16_2lvl) {}
 
 bool MossDit::block_has_merges(const lora::LoraStack& stack, int block) {
   for (const std::string& module : stack.merge_modules()) {
@@ -694,14 +706,16 @@ void MossDit::remerge_lora(const lora::LoraStack& stack) {
       staging.store();
       if (merge_on_device(stack, module, t)) {
         refresh_fp16(t.w);
+        if (fp16_2lvl_) blocks_->repack_fp16_2lvl(t.w, nullptr);
         continue;
       }
     }
     remerge_into(*pristine_, stack, module, t, staging);
     staging.store();
     refresh_fp16(t.w);
+    if (fp16_2lvl_) blocks_->repack_fp16_2lvl(t.w, nullptr);
   }
-  if (kernels::sm75::fp16_weights()) MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+  if (kernels::sm75::fp16_weights() || fp16_2lvl_) MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
 }
 
 std::size_t MossDit::pristine_bytes(const lora::LoraStack& stack, const quant::QuantIndex* quant) {
@@ -743,12 +757,16 @@ void MossDit::set_int4_route(Int4Route route) {
   refresh_config(config_.attention);
 }
 
-void MossDit::refresh_config(AttentionMode attention) { config_ = compute_config(quant_, attention, int4_route_, lora_); }
+void MossDit::refresh_config(AttentionMode attention) { config_ = compute_config(quant_, attention, int4_route_, lora_, fp16_2lvl_); }
 
 MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quant, runtime::DeviceArena& arena,
                  runtime::StreamSet& streams, bool direct_io, const std::atomic<bool>* cancel, const Residency& residency,
-                 const lora::LoraStack* merges, const weights::HostFiles* host_files)
-    : arena_(arena), quant_(quant), config_(compute_config(quant, AttentionMode::kExact)), cancel_(cancel) {
+                 const lora::LoraStack* merges, const weights::HostFiles* host_files, bool fp16_2lvl)
+    : arena_(arena),
+      quant_(quant),
+      fp16_2lvl_(fp16_2lvl && !kernels::sm75::turing()),
+      config_(compute_config(quant, AttentionMode::kExact, Int4Route::kAuto, nullptr, fp16_2lvl_)),
+      cancel_(cancel) {
   if (config_.nvfp4) {
     if (const std::string why = nvfp4_unsupported_reason(); !why.empty()) throw std::runtime_error("mi::moss_dit: " + why);
   }
@@ -1020,6 +1038,9 @@ MossDit::MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quan
     }
     blocks_->convert_weights_to_f16(nullptr);
     MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
+  } else if (fp16_2lvl_) {
+    blocks_->enable_fp16_2lvl(nullptr);
+    MI_CUDA_CHECK(cudaStreamSynchronize(nullptr));
   }
   load_stats_.direct = readers.all_direct();
   for (cudaEvent_t& e : block_done_) MI_CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -1185,9 +1206,10 @@ void MossDit::time_modulation(float timestep, const Tensor& mod, const Tensor& h
 }
 
 namespace {
-// Big-buffer columns the NVFP4 ffn_up_gate linears of `config` need.
+// Big-buffer columns the NVFP4 (or 2-level FP16 with LoRA on ffn_up_gate) linears of `config` need.
 std::int64_t nvfp4_cols(const ComputeConfig& config) {
-  return nvfp4_big_cols(config.nvfp4_up_gate, config.nvfp4_ffn || config.nvfp4_lora_ffn);
+  return nvfp4_big_cols(config.nvfp4_up_gate || (config.fp16_2lvl && config.nvfp4_lora_ffn),
+                        config.nvfp4_ffn || config.nvfp4_lora_ffn);
 }
 
 // The quantized block's buffers for `total` tokens, after the activations (every caller's stack order): per-token
@@ -1213,11 +1235,11 @@ QuantBlockBuffers quant_buffers(StackPlan& plan, const ComputeConfig& config, st
   if (config.nvfp4) {
     qa.nvfp4_sf_bytes = nvfp4_sf_bytes(total);
     qa.nvfp4_sf = plan.bytes(qa.nvfp4_sf_bytes);
-    if (config.nvfp4_delta_cols > 0) {
-      qa.nvfp4_delta = plan.tensor(DType::kBF16, {total, config.nvfp4_delta_cols});
-      qa.nvfp4_scratch_bytes = lora::delta_scratch_bytes(total, config.lora_rank, config.nvfp4_delta_cols);
-      qa.nvfp4_scratch = plan.bytes(qa.nvfp4_scratch_bytes);
-    }
+  }
+  if (config.nvfp4_delta_cols > 0) {
+    qa.nvfp4_delta = plan.tensor(DType::kBF16, {total, config.nvfp4_delta_cols});
+    qa.nvfp4_scratch_bytes = lora::delta_scratch_bytes(total, config.lora_rank, config.nvfp4_delta_cols);
+    qa.nvfp4_scratch = plan.bytes(qa.nvfp4_scratch_bytes);
   }
   return qa;
 }
@@ -1266,7 +1288,8 @@ std::size_t MossDit::prefill_workspace_bytes(std::int64_t ref_tokens, BlockPath 
 }
 
 std::size_t MossDit::prefill_stack_bytes(std::int64_t ref_tokens) const {
-  const ComputeConfig config = lora_ != nullptr ? compute_config(quant_, config_.attention, int4_route_, lora_) : config_;
+  const ComputeConfig config =
+      lora_ != nullptr ? compute_config(quant_, config_.attention, int4_route_, lora_, fp16_2lvl_) : config_;
   const FusedRouteSnapshot* route = request_route_ ? &*request_route_ : nullptr;
   return prefill_workspace_bytes(ref_tokens, path_, config, route) + blocks_->buffer_bytes();
 }
@@ -1285,7 +1308,8 @@ void MossDit::set_references(const RefKv* refs) {
 
 std::size_t MossDit::forward_stack_bytes(std::int64_t height, std::int64_t width,
                                         std::span<const std::int64_t> text_lengths) const {
-  const ComputeConfig config = lora_ != nullptr ? compute_config(quant_, config_.attention, int4_route_, lora_) : config_;
+  const ComputeConfig config =
+      lora_ != nullptr ? compute_config(quant_, config_.attention, int4_route_, lora_, fp16_2lvl_) : config_;
   const FusedRouteSnapshot* route = request_route_ ? &*request_route_ : nullptr;
   return workspace_bytes(height, width, text_lengths, path_, config, route, refs_ != nullptr ? refs_->tokens() : 0) +
          blocks_->buffer_bytes();
@@ -1604,6 +1628,7 @@ void MossDit::forward(const Tensor& latents, float timestep, std::span<const Row
     }
     // The block variant, and the LoRA side branches' generation (their set of active sites changes the kernels).
     key.variant = quantized ? 1 + static_cast<std::uint64_t>(config_.attention) : 0;
+    if (config_.fp16_2lvl) key.variant |= std::uint64_t{1} << 6;
     if (config_.int4_via_int8) key.variant |= std::uint64_t{1} << 7;
     if (qa.lora != nullptr) key.variant |= qa.lora->generation() << 8;
     key.route_generation = route.generation;

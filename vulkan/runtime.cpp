@@ -94,6 +94,7 @@ std::string why_no_coop_base(VkPhysicalDevice physical, const VkPhysicalDevicePr
   if ((subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) == 0 || (subgroup.supportedOperations & kNeeded) != kNeeded) {
     return "no compute subgroup vote and shuffle operations";
   }
+  caps.subgroup_arithmetic = (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
   return {};
 }
 
@@ -114,6 +115,15 @@ bool has_shape(const std::vector<VkCooperativeMatrixPropertiesKHR>& shapes, VkCo
     return s.MSize == 16 && s.NSize == 16 && s.KSize == 16 && s.AType == input && s.BType == input &&
            s.CType == VK_COMPONENT_TYPE_FLOAT32_KHR && s.ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR &&
            s.saturatingAccumulation == VK_FALSE && s.scope == VK_SCOPE_SUBGROUP_KHR;
+  });
+}
+
+bool has_int8_shape(const std::vector<VkCooperativeMatrixPropertiesKHR>& shapes, std::uint32_t k_size) {
+  return std::any_of(shapes.begin(), shapes.end(), [&](const VkCooperativeMatrixPropertiesKHR& s) {
+    return s.MSize == 16 && s.NSize == 16 && s.KSize == k_size && s.AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+           s.BType == VK_COMPONENT_TYPE_SINT8_KHR && s.CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+           s.ResultType == VK_COMPONENT_TYPE_SINT32_KHR && s.saturatingAccumulation == VK_FALSE &&
+           s.scope == VK_SCOPE_SUBGROUP_KHR;
   });
 }
 
@@ -161,6 +171,29 @@ void describe_coop(VkInstance instance, VkPhysicalDevice physical, const VkPhysi
     caps.coop_f16_reason = "no 16x16x16 f16 x f16 -> f32 cooperative matrix in subgroup scope";
   }
   caps.coop_f16 = caps.coop_f16_reason.empty();
+
+  caps.coop_int8_reason = base;
+  if (caps.coop_int8_reason.empty()) {
+    VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v12};
+    vkGetPhysicalDeviceFeatures2(physical, &features);
+    if (v12.shaderInt8 == 0) caps.coop_int8_reason = "no shaderInt8";
+    else if (v12.storageBuffer8BitAccess == 0) caps.coop_int8_reason = "no storageBuffer8BitAccess";
+  }
+  if (caps.coop_int8_reason.empty() && shared < kCoopBf16SharedBytes) {
+    caps.coop_int8_reason = "needs " + std::to_string(kCoopBf16SharedBytes) + " bytes of shared memory";
+  }
+  if (caps.coop_int8_reason.empty()) {
+    if (has_int8_shape(shapes, 32)) {
+      caps.coop_int8 = true;
+      caps.coop_int8_k = 32;
+    } else if (has_int8_shape(shapes, 16)) {
+      caps.coop_int8 = true;
+      caps.coop_int8_k = 16;
+    } else {
+      caps.coop_int8_reason = "no 16x16x32 or 16x16x16 sint8 x sint8 -> sint32 cooperative matrix in subgroup scope";
+    }
+  }
 }
 
 DeviceInfo describe(VkInstance instance, VkPhysicalDevice physical, std::uint32_t index) {
@@ -272,10 +305,14 @@ Device::Device(int index) {
     coop.pNext = &bf16;
     extensions.push_back(VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME);
   }
-  if (info_.caps.coop || info_.caps.coop_bf16 || info_.caps.coop_f16) {
+  if (info_.caps.coop || info_.caps.coop_bf16 || info_.caps.coop_f16 || info_.caps.coop_int8) {
     v12.pNext = &v13;
     v12.shaderFloat16 = VK_TRUE;
     v12.vulkanMemoryModel = VK_TRUE;
+    if (info_.caps.coop_int8) {
+      v12.shaderInt8 = VK_TRUE;
+      v12.storageBuffer8BitAccess = VK_TRUE;
+    }
     v11.storageBuffer16BitAccess = VK_TRUE;
     features.pNext = &v11;
     extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);

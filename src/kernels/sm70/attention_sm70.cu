@@ -17,6 +17,14 @@ namespace {
 
 namespace wmma = nvcuda::wmma;
 constexpr float kLog2e = 1.4426950408889634f;
+constexpr float kLn2 = 0.6931471805599453f;
+
+__device__ __forceinline__ std::uint32_t bf162_to_half2_u32(std::uint32_t u) {
+  const __nv_bfloat162 b = *reinterpret_cast<const __nv_bfloat162*>(&u);
+  const float2 f = __bfloat1622float2(b);
+  const __half2 h = __floats2half2_rn(f.x, f.y);
+  return *reinterpret_cast<const std::uint32_t*>(&h);
+}
 
 struct Params {
   const __nv_bfloat16* q = nullptr;
@@ -33,6 +41,8 @@ struct Params {
   int heads = 0, kv_heads = 0, total_q = 0;
   float scale = 1.f;
   bool causal = false;
+  bool q_vec8 = false;
+  bool kv_vec8 = false;
 };
 
 template <int D, int BN, int kBM>
@@ -68,23 +78,74 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
     rr[e] = static_cast<int>(positions.x[e]) / 16;
     cc[e] = static_cast<int>(positions.x[e]) % 16;
   }
-  for (int i = tid; i < kBM * D; i += kThreads) {
-    const int r = i / D, d = i % D;
-    qs[r * kQStride + d] = __float2half_rn(r < rows
-        ? __bfloat162float(p.q[(q_start + row_base + r) * p.q_row + head * p.q_head + d]) : 0.f);
+  const std::int64_t q_head_off = static_cast<std::int64_t>(head) * p.q_head;
+  const std::int64_t k_head_off = static_cast<std::int64_t>(kv_head) * p.k_head;
+  const std::int64_t v_head_off = static_cast<std::int64_t>(kv_head) * p.v_head;
+  if (p.q_vec8) {
+    constexpr int kVecCols = D / 8;
+    for (int vidx = tid; vidx < kBM * kVecCols; vidx += kThreads) {
+      const int r = vidx / kVecCols, d8 = (vidx % kVecCols) * 8;
+      uint4 qh = make_uint4(0u, 0u, 0u, 0u);
+      if (r < rows) {
+        const uint4 qb = *reinterpret_cast<const uint4*>(
+            p.q + static_cast<std::int64_t>(q_start + row_base + r) * p.q_row + q_head_off + d8);
+        qh = make_uint4(bf162_to_half2_u32(qb.x), bf162_to_half2_u32(qb.y), bf162_to_half2_u32(qb.z),
+                        bf162_to_half2_u32(qb.w));
+      }
+      *reinterpret_cast<uint4*>(&qs[r * kQStride + d8]) = qh;
+    }
+  } else {
+    for (int i = tid; i < kBM * D; i += kThreads) {
+      const int r = i / D, d = i % D;
+      qs[r * kQStride + d] = __float2half_rn(r < rows
+          ? __bfloat162float(p.q[(q_start + row_base + r) * p.q_row + q_head_off + d]) : 0.f);
+    }
   }
   __syncthreads();
   Acc o[D / 16];
 #pragma unroll
   for (int d = 0; d < D / 16; ++d) wmma::fill_fragment(o[d], 0.f);
   float m[2] = {-1e30f, -1e30f}, l[2] = {0.f, 0.f};
+  const float scale_log2 = p.scale * kLog2e;
   const int end = p.causal ? min(len_k, max(0, row_base + rows + shift)) : len_k;
   for (int j0 = 0; j0 < end; j0 += BN) {
-    for (int i = tid; i < BN * D; i += kThreads) {
-      const int j = i / D, d = i % D, token = k_start + j0 + j;
-      const bool valid = j0 + j < len_k;
-      ks[j * kQStride + d] = __float2half_rn(valid ? __bfloat162float(p.k[token * p.k_row + kv_head * p.k_head + d]) : 0.f);
-      vt[d * kVStride + j] = __float2half_rn(valid ? __bfloat162float(p.v[token * p.v_row + kv_head * p.v_head + d]) : 0.f);
+    if (p.kv_vec8) {
+      constexpr int kVecCols = D / 8;
+      for (int vidx = tid; vidx < BN * kVecCols; vidx += kThreads) {
+        const int j = vidx / kVecCols, d8 = (vidx % kVecCols) * 8, token = k_start + j0 + j;
+        uint4 kh = make_uint4(0u, 0u, 0u, 0u);
+        uint4 vh = make_uint4(0u, 0u, 0u, 0u);
+        if (j0 + j < len_k) {
+          const uint4 kb = *reinterpret_cast<const uint4*>(
+              p.k + static_cast<std::int64_t>(token) * p.k_row + k_head_off + d8);
+          const uint4 vb = *reinterpret_cast<const uint4*>(
+              p.v + static_cast<std::int64_t>(token) * p.v_row + v_head_off + d8);
+          kh = make_uint4(bf162_to_half2_u32(kb.x), bf162_to_half2_u32(kb.y), bf162_to_half2_u32(kb.z),
+                          bf162_to_half2_u32(kb.w));
+          vh = make_uint4(bf162_to_half2_u32(vb.x), bf162_to_half2_u32(vb.y), bf162_to_half2_u32(vb.z),
+                          bf162_to_half2_u32(vb.w));
+        }
+        *reinterpret_cast<uint4*>(&ks[j * kQStride + d8]) = kh;
+        const __half2 v0 = *reinterpret_cast<const __half2*>(&vh.x);
+        const __half2 v1 = *reinterpret_cast<const __half2*>(&vh.y);
+        const __half2 v2 = *reinterpret_cast<const __half2*>(&vh.z);
+        const __half2 v3 = *reinterpret_cast<const __half2*>(&vh.w);
+        vt[(d8 + 0) * kVStride + j] = __low2half(v0);
+        vt[(d8 + 1) * kVStride + j] = __high2half(v0);
+        vt[(d8 + 2) * kVStride + j] = __low2half(v1);
+        vt[(d8 + 3) * kVStride + j] = __high2half(v1);
+        vt[(d8 + 4) * kVStride + j] = __low2half(v2);
+        vt[(d8 + 5) * kVStride + j] = __high2half(v2);
+        vt[(d8 + 6) * kVStride + j] = __low2half(v3);
+        vt[(d8 + 7) * kVStride + j] = __high2half(v3);
+      }
+    } else {
+      for (int i = tid; i < BN * D; i += kThreads) {
+        const int j = i / D, d = i % D, token = k_start + j0 + j;
+        const bool valid = j0 + j < len_k;
+        ks[j * kQStride + d] = __float2half_rn(valid ? __bfloat162float(p.k[token * p.k_row + k_head_off + d]) : 0.f);
+        vt[d * kVStride + j] = __float2half_rn(valid ? __bfloat162float(p.v[token * p.v_row + v_head_off + d]) : 0.f);
+      }
     }
     __syncthreads();
     Acc s[BN / 16];
@@ -107,7 +168,7 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
 #pragma unroll
       for (int e = 0; e < Acc::num_elements; ++e) {
         const int key = j0 + j * 16 + cc[e], row = row_base + warp * 16 + rr[e];
-        float value = s[j].x[e] * p.scale;
+        float value = s[j].x[e] * scale_log2;
         if (key >= len_k || (p.causal && key > row + shift)) value = -1e30f;
         s[j].x[e] = value;
         mx[(e & 2) / 2] = fmaxf(mx[(e & 2) / 2], value);
@@ -119,7 +180,7 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
       mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
       mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 8));
       mx[r] = fmaxf(mx[r], m[r]);
-      alpha[r] = m[r] <= -1e29f ? 0.f : exp2f((m[r] - mx[r]) * kLog2e);
+      alpha[r] = m[r] <= -1e29f ? 0.f : exp2f(m[r] - mx[r]);
       m[r] = mx[r];
     }
     float sum[2] = {0.f, 0.f};
@@ -128,7 +189,7 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
 #pragma unroll
       for (int e = 0; e < Acc::num_elements; ++e) {
         const int r = (e & 2) / 2;
-        const float value = s[j].x[e] <= -1e29f ? 0.f : exp2f((s[j].x[e] - m[r]) * kLog2e);
+        const float value = s[j].x[e] <= -1e29f ? 0.f : exp2f(s[j].x[e] - m[r]);
         sum[r] += value;
         ps[(warp * 16 + rr[e]) * kVStride + j * 16 + cc[e]] = __float2half_rn(value);
       }
@@ -168,7 +229,7 @@ __global__ __launch_bounds__(kBM * 2) void attention_kernel(const Params p) {
         p.o[(q_start + row_base + row) * p.o_row + head * p.o_head + d * 16 + cc[e]] = __float2bfloat16_rn(o[d].x[e] * inv);
       }
       if (cc[e] == 0 && p.lse) p.lse[static_cast<std::int64_t>(head) * p.total_q + q_start + row_base + row] =
-          l[r] > 0.f ? m[r] + logf(l[r]) : INFINITY;
+          l[r] > 0.f ? m[r] * kLn2 + logf(l[r]) : INFINITY;
     }
   }
 }
@@ -229,6 +290,9 @@ void flash_fwd(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& 
   p.total_q = static_cast<int>(total_q);
   p.scale = scale;
   p.causal = causal;
+  p.q_vec8 = (reinterpret_cast<std::uintptr_t>(q.data) & 15u) == 0 && (q.stride[0] & 7) == 0 && (q.stride[1] & 7) == 0;
+  p.kv_vec8 = ((reinterpret_cast<std::uintptr_t>(k.data) | reinterpret_cast<std::uintptr_t>(v.data)) & 15u) == 0 &&
+              (k.stride[0] & 7) == 0 && (k.stride[1] & 7) == 0 && (v.stride[0] & 7) == 0 && (v.stride[1] & 7) == 0;
   const int batch = static_cast<int>(cu_seqlens_q.dim(0) - 1);
 
   if (head_dim == 128) {

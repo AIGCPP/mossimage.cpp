@@ -314,6 +314,9 @@ struct PipelineOptions {
   // tier's default). The public interfaces (C API, CLI, moss-server) make the caller choose the tier.
   planner::Tier tier = planner::Tier::kReference;
   std::optional<planner::AttentionMode> attention;
+  // Opt-in near-lossless 2-level FP16 acceleration for bf16 DiT block GEMMs (sm_80+, tier high). Keeps tier reference
+  // strictly bit-exact (refused with tier reference).
+  bool bf16_fast = false;
   // Internal (mi_check, `moss-infer check`): a pipeline made for Pipeline::check alone. It reads what a generate()
   // reads before its first heavy step (headers, indexes, LoRA and control files, the stored hardware profile) and
   // writes nothing: no GGUF conversion (an unconverted GGUF DiT: Result::gguf_pending), no hardware probe or fused

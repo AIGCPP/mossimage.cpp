@@ -97,7 +97,8 @@ TEST(CApi, VersionAndAbi) {
                                   MI_CAP_IMAGE_INPUT | MI_CAP_HIRES | MI_CAP_DISTILL | MI_CAP_SYSTEM_CUDA | MI_CAP_CONTROL |
                                   MI_CAP_ACCEL | MI_CAP_PRELOAD | MI_CAP_RELEASE |
                                   MI_CAP_TE_HOST_PIN | MI_CAP_PROGRESS_FRACTION | MI_CAP_INSPECT | MI_CAP_COMPONENTS |
-                                  MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES | MI_CAP_VISION_GUIDANCE);
+                                  MI_CAP_REFERENCE_IMAGES | MI_CAP_CHECK | MI_CAP_VISION_REFERENCES | MI_CAP_VISION_GUIDANCE |
+                                  MI_CAP_BF16_FAST);
   EXPECT_EQ(mi_capabilities() & MI_CAP_COMFYUI_MODELS, 0u);
   EXPECT_EQ(MI_CAP_PREVIEW | MI_CAP_COMFYUI_MODELS | MI_CAP_MODEL_FILES | MI_CAP_LORA | MI_CAP_TIERS | MI_CAP_SAMPLERS, 0x3fu);
   EXPECT_EQ(MI_CAP_IMAGE_INPUT, 0x40u);
@@ -418,7 +419,7 @@ TEST(CApi, OldStructSizes) {
   EXPECT_NE(last_error().find("_reserved2"), std::string::npos) << last_error();
   for (const std::size_t bad : {kEngine01 - 8, kEngine01 + 8, sizeof e + 8}) {
     EXPECT_EQ(mi_engine_params_init(&e, bad), MI_ERR_ABI_MISMATCH) << bad;
-    EXPECT_NE(last_error().find("80, 120, 136 or 160"), std::string::npos) << last_error();
+    EXPECT_NE(last_error().find("80, 120, 136, 160 or 168"), std::string::npos) << last_error();
   }
 }
 
@@ -2331,7 +2332,7 @@ TEST(CApi, EngineParams110Fields) {
   EXPECT_EQ(engine, nullptr);
   old.struct_size = kEngine100 + 8;
   EXPECT_EQ(mi_engine_create(&old, &engine), MI_ERR_ABI_MISMATCH);
-  EXPECT_NE(last_error().find("80, 120, 136 or 160"), std::string::npos) << last_error();
+  EXPECT_NE(last_error().find("80, 120, 136, 160 or 168"), std::string::npos) << last_error();
 }
 
 // mi_timings, mi_memory_stats and mi_accel_info grew in 1.1: the current sizes get every field, the earlier sizes (128,

@@ -36,6 +36,16 @@ void qkv_rope_pad(const Tensor& qkv, const Tensor& cos, const Tensor& sin, const
 // attn: [N, 16, 128] -> out: [N, 16 * 72], dropping the padding.
 void unpad_heads(const Tensor& attn, const Tensor& out, cudaStream_t stream);
 
+// Bilinear position-embedding tap for one patch: four table rows in [0, 2304) and their fp32 weights.
+struct PosSample {
+  std::int32_t idx[4];
+  float wt[4];
+};
+
+// Adds bilinearly interpolated pos_embed rows to x in place: x[p, d] = bf16(x[p, d] + bf16(sum_q pos[idx[q], d] * wt[q])).
+// x: bf16 [N, C] (C % 8 == 0); pos_table: bf16 [rows, C]; samples: device PosSample[N].
+void add_pos_embed(const Tensor& x, const Tensor& pos_table, const PosSample* samples, cudaStream_t stream);
+
 // INT8 ConvRot weights to bf16 on the device: out[r, :] = (q[r, :] * scale[r]) . H_g per group of g columns (H_g the
 // normalized Hadamard kron^n(H4) / sqrt(g), its own inverse; quant::dequantize_rows on the GPU). q: i8 [N, K];
 // scale: f32 [N]; out: bf16 [N, K]; g a power of 4 dividing K, or 0 for no rotation.

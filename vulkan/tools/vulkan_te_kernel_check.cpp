@@ -747,6 +747,16 @@ int main(int argc, char** argv) {
     ok = check_conv_gates(device, kernels) && ok;
     ok = check_attention(device, kernels) && ok;
     ok = check_gdn(device, kernels) && ok;
+    if (device.info().caps.coop_bf16) {
+      std::printf("cooperative-matrix TE attention (coop bf16):\n");
+      const TeKernels coop_kernels(device, BlockPath::kCoop);
+      ok = check_attention(device, coop_kernels) && ok;
+    }
+    if (device.info().caps.coop_f16) {
+      std::printf("cooperative-matrix TE attention (coop f16):\n");
+      const TeKernels f16_kernels(device, BlockPath::kCoopF16);
+      ok = check_attention(device, f16_kernels) && ok;
+    }
     std::printf("%s\n", ok ? "all passed" : "FAILED");
     return ok ? 0 : 1;
   } catch (const std::exception& e) {

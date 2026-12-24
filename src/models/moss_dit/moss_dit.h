@@ -171,11 +171,11 @@ struct ComputeConfig {
   bool nvfp4 = false;          // some block linear is NVFP4 (QuantBlockBuffers::nvfp4_sf; with LoRA: nvfp4_delta)
   bool nvfp4_up_gate = false;  // some ffn_up_gate is NVFP4: `big` holds its [L, 2F] output (nvfp4_big_cols)
   bool nvfp4_ffn = false;      // ... in a block whose ffn_down is not NVFP4: the bf16 ffn after it too
-  // Runtime LoRA on NVFP4 sites (nvfp4_big_cols, QuantBlockBuffers::nvfp4_delta): an NVFP4 ffn_up_gate in a block with an
-  // active ffn_up_gate or ffn_down side branch (the 3F `big`), and the widest NVFP4 site with an active side branch
-  // (Δ's columns per token; 0: none).
+  // Runtime LoRA on NVFP4 (or 2-level FP16) sites: an NVFP4 ffn_up_gate in a block with an active side branch (or a
+  // 2-level FP16 ffn_up_gate with a side branch -> 3F `big`), and the widest site with an active side branch.
   bool nvfp4_lora_ffn = false;
   std::int64_t nvfp4_delta_cols = 0;
+  bool fp16_2lvl = false;  // near-lossless 2-level FP16 acceleration for bf16 block GEMMs (sm_80+)
   bool operator==(const ComputeConfig&) const = default;
 };
 
@@ -253,7 +253,8 @@ class MossDit {
   // The config a model loaded from `quant` (nullptr: the bf16 bundle) runs with attention mode `attention`, and with the
   // side branches active in `lora` (nullptr: none): what set_lora gives a forward.
   static ComputeConfig compute_config(const quant::QuantIndex* quant, AttentionMode attention,
-                                      Int4Route int4_route = Int4Route::kAuto, const lora::SideBranches* lora = nullptr);
+                                      Int4Route int4_route = Int4Route::kAuto, const lora::SideBranches* lora = nullptr,
+                                      bool fp16_2lvl = false);
   // The INT4 route of the following forwards (default kAuto); the forward stack follows compute_config().
   void set_int4_route(Int4Route route);
   Int4Route int4_route() const { return int4_route_; }
@@ -272,15 +273,18 @@ class MossDit {
   // constructor only.
   MossDit(const weights::ModelIndex& index, runtime::DeviceArena& arena, runtime::StreamSet& streams,
           bool direct_io = false, const std::atomic<bool>* cancel = nullptr, const Residency& residency = {},
-          const lora::LoraStack* merges = nullptr, const weights::HostFiles* host_files = nullptr);
+          const lora::LoraStack* merges = nullptr, const weights::HostFiles* host_files = nullptr,
+          bool fp16_2lvl = false);
   // P6: from a single-file DiT (quant::to_model_index): every block linear checked against the spec its GEMM runs
   // (bf16, int8_convrot256, int4_convrot256 or nvfp4; std::runtime_error naming the linear otherwise; NVFP4 linears
   // where they cannot run: std::runtime_error with nvfp4_unsupported_reason()). persistent_bytes /
   // stream_workspace_bytes take quant.index. `quant` must outlive the model.
   MossDit(const quant::QuantIndex& quant, runtime::DeviceArena& arena, runtime::StreamSet& streams,
           bool direct_io = false, const std::atomic<bool>* cancel = nullptr, const Residency& residency = {},
-          const lora::LoraStack* merges = nullptr, const weights::HostFiles* host_files = nullptr);
+          const lora::LoraStack* merges = nullptr, const weights::HostFiles* host_files = nullptr,
+          bool fp16_2lvl = false);
   ~MossDit();
+  bool fp16_2lvl() const { return fp16_2lvl_; }
   // Whether `stack` has merged adapters on block `block` (they need the block resident or a pinned host copy).
   static bool block_has_merges(const lora::LoraStack& stack, int block);
   // Host bytes of the pristine copies a model loaded with `stack`'s merges keeps (bf16 n*k*2 (+ bias), INT8 n*k + 4n),
@@ -480,13 +484,14 @@ class MossDit {
 
   MossDit(const weights::ModelIndex& index, const quant::QuantIndex* quant, runtime::DeviceArena& arena,
           runtime::StreamSet& streams, bool direct_io, const std::atomic<bool>* cancel, const Residency& residency,
-          const lora::LoraStack* merges, const weights::HostFiles* host_files);
+          const lora::LoraStack* merges, const weights::HostFiles* host_files, bool fp16_2lvl);
   void refresh_config(AttentionMode attention);  // config_ from the loaded linears, `attention` and the LoRA
   void linear(const Tensor& out, const Tensor& x, const Linear& l, cudaStream_t stream);
   void linear(const Tensor& out, const Tensor& x, const Tensor& w, cudaStream_t stream);
   void run_block(int bi, const Block& b, const Activations& a, const Run& run, cudaStream_t stream);
   runtime::DeviceArena& arena_;
   const quant::QuantIndex* quant_ = nullptr;
+  bool fp16_2lvl_ = false;
   ComputeConfig config_;
   Int4Route int4_route_ = Int4Route::kAuto;
   std::optional<FusedRouteSnapshot> request_route_;

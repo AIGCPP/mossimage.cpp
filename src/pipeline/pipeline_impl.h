@@ -834,11 +834,21 @@ struct Pipeline::Impl {
   qwen35_text::EncoderOptions te_options(const TeSource& t, planner::TeResidency residency, int buffers, bool pinned) const {
     qwen35_text::EncoderOptions o;
     o.direct_io = options.direct_io;
+    if (residency == planner::TeResidency::kVramResident) {
+      o.weight_buffers = 0;
+      o.source = qwen35_text::WeightSource::kVramResident;
+      return o;
+    }
     o.weight_buffers = std::max(1, buffers);
     const qwen35_text::WeightSource host =
         pinned || t.model ? qwen35_text::WeightSource::kHostPinned : qwen35_text::WeightSource::kHostPageable;
     o.source = residency == planner::TeResidency::kHostResident ? host : qwen35_text::WeightSource::kFile;
     return o;
+  }
+
+  static std::size_t te_persistent_bytes(const TeSource& t) {
+    return t.model ? qwen35_text::TextEncoder::persistent_bytes(*t.model)
+                   : qwen35_text::TextEncoder::persistent_bytes(*t.index);
   }
 
   // The encoder's host copy into te_kept before the encoder is dropped (it shares the memory).
@@ -1070,30 +1080,60 @@ struct Pipeline::Impl {
   }
 
   // A new encoder with a host source of the kept copy's kind adopts it; any other drops the kept copy (its RAM is not
-  // planned any more).
+  // planned any more). Switching away from a VRAM-resident encoder resets the arena to reclaim its persistent region.
   void ensure_te(const TeSource& t, const qwen35_text::EncoderOptions& o) {
     if (te && te_src == &t) {
       const qwen35_text::EncoderOptions& cur = te->options();
       if (cur.weight_buffers == o.weight_buffers && cur.source == o.source && cur.direct_io == o.direct_io) return;
     }
+    if (te && te->vram_resident_bytes() > 0) reset_arena(arena->capacity());
     keep_te_host();
     te.reset();
     te = t.model ? std::make_unique<qwen35_text::TextEncoder>(*t.model, *arena, streams.compute(), o)
                  : std::make_unique<qwen35_text::TextEncoder>(*t.index, *arena, streams.compute(), o);
     te_src = &t;
+    const bool is_host = o.source == qwen35_text::WeightSource::kHostPageable ||
+                         o.source == qwen35_text::WeightSource::kHostPinned;
     const bool pinned = o.source == qwen35_text::WeightSource::kHostPinned;
-    if (o.source != qwen35_text::WeightSource::kFile && te_kept_src == &t && te_kept_pinned == pinned && !te_kept.empty()) {
+    if (is_host && te_kept_src == &t && te_kept_pinned == pinned && !te_kept.empty()) {
       te->adopt_host(te_kept);
     } else {
       drop_te_host();
     }
   }
 
+  // Uploads a VRAM-resident text encoder's weights into the arena's persistent region once (cancellable). On failure
+  // or cancellation the arena is reset so no partial persistent allocations remain.
+  void load_te_vram(const TeSource& t, std::size_t stack_need, const std::atomic<bool>* cancel, Timings& tm) {
+    if (!te || te->options().source != qwen35_text::WeightSource::kVramResident || te->vram_resident_bytes() > 0) return;
+    const std::size_t persistent = te_persistent_bytes(t);
+    if (arena->available() < persistent + stack_need) {
+      const qwen35_text::EncoderOptions o = te->options();
+      reset_arena(arena->capacity());
+      ensure_te(t, o);
+    }
+    if (arena->available() < persistent + stack_need) {
+      throw runtime::BudgetError(persistent + stack_need, arena->available());
+    }
+    const auto t0 = Clock::now();
+    try {
+      te->preload_vram(cancel);
+    } catch (...) {
+      reset_arena(arena->capacity());
+      throw;
+    }
+    tm.te_weight_load_s += since(t0);
+    sample_memory();
+  }
+
   // A host-resident encoder's copy, loaded now if it is not yet (cancellable). A pinned copy whose allocation fails
   // (cudaHostAlloc: the OS will not lock that much) is not an error: the encoder is recreated streaming from its files,
   // the reason goes to r.te_note, and false is returned. Throws qwen35_text::Cancelled.
   bool load_te_host(const TeSource& t, int buffers, const std::atomic<bool>* cancel, Result& r) {
-    if (!te || te->options().source == qwen35_text::WeightSource::kFile || te->host_resident_bytes() > 0) return true;
+    if (!te || te->options().source == qwen35_text::WeightSource::kFile ||
+        te->options().source == qwen35_text::WeightSource::kVramResident || te->host_resident_bytes() > 0) {
+      return true;
+    }
     try {
       te->preload_host(cancel);
       return true;
@@ -1165,7 +1205,8 @@ struct Pipeline::Impl {
   void ensure_dit(DitSource& src, const moss_dit::Residency& residency, std::size_t stack_need, const std::atomic<bool>* cancel,
                   Timings& tm, DitLoadReport& load, const lora::LoraStack* merges, const std::string& merge_key) {
     stack_need += moss_dit::MossDit::stream_workspace_bytes(*src.index, residency);
-    const bool same = dit && dit_src == &src && dit->residency() == residency && dit_merge_key == merge_key;
+    const bool same = dit && dit_src == &src && dit->residency() == residency && dit_merge_key == merge_key &&
+                      dit->fp16_2lvl() == (options.bf16_fast && !kernels::sm75::turing());
     if (same && arena->available() >= stack_need) return;
     const std::size_t persistent = moss_dit::MossDit::persistent_bytes(*src.index, residency);
     if (dit || arena->available() < persistent + stack_need) reset_arena(arena->capacity(), dit && !same);
@@ -1182,8 +1223,10 @@ struct Pipeline::Impl {
     const auto t0 = Clock::now();
     try {
       dit = src.quant
-                ? std::make_unique<moss_dit::MossDit>(*src.quant, *arena, streams, direct, cancel, residency, merges, host)
-                : std::make_unique<moss_dit::MossDit>(*src.index, *arena, streams, direct, cancel, residency, merges, host);
+                ? std::make_unique<moss_dit::MossDit>(*src.quant, *arena, streams, direct, cancel, residency, merges, host,
+                                                      options.bf16_fast)
+                : std::make_unique<moss_dit::MossDit>(*src.index, *arena, streams, direct, cancel, residency, merges, host,
+                                                      options.bf16_fast);
       if (time_embedding) dit->set_time_embedding(time_embedding.get());
     } catch (...) {
       // A partial load (cancelled or failed) leaves its weights in the persistent region: start over clean.
@@ -1358,7 +1401,7 @@ struct Pipeline::Impl {
   std::size_t held_host_bytes(bool te_runs) const {
     std::size_t held = cache ? cache->stats().bytes : 0;
     if (dit) held += dit->host_bytes() + dit->pristine_bytes();  // rings / pinned copy, LoRA pristine weights: counted by the plan
-    if (te_runs && te && te_src != nullptr) {
+    if (te_runs && te && te_src != nullptr && te->options().source != qwen35_text::WeightSource::kVramResident) {
       qwen35_text::EncoderOptions file = te->options();
       file.source = qwen35_text::WeightSource::kFile;
       held += te_host(*te_src, file);

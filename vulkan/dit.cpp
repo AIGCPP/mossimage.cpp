@@ -1,5 +1,6 @@
 #include "dit.h"
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -16,24 +17,32 @@ namespace {
 constexpr std::uint32_t kDim = kDiTDim, kFfn = kDiTFfnDim, kHead = kDiTHeadDim, kQkv = 3 * kDiTDim;
 constexpr VkDeviceSize kBf16 = 2;
 
-// The bf16 tensors the constructor loads, in its order: the global ones, one text refiner block, one DiT block.
 using Shapes = std::vector<std::vector<std::int64_t>>;
 constexpr std::int64_t kD = kDim, kF = kFfn, kH = kHead;
 const Shapes kGlobalShapes = {{kD, kDiTLatentChannels}, {kD}, {kD, kDiTFreqDim}, {kD}, {kD, kD}, {kD}, {6 * kD, kD},
                               {6 * kD}, {2 * kD, kD}, {2 * kD}, {kD}, {kDiTLatentChannels, kD}, {kD, kDiTTextDim}, {kD}};
 const Shapes kTextBlockShapes = {{kD}, {kD}, {kH}, {kH}, {3 * kD, kD}, {3 * kD}, {kD, kD}, {kD},
                                  {kF, kD}, {kF}, {kF, kD}, {kF}, {kD, kF}, {kD}};
-const Shapes kBlockShapes = {{kD}, {kD}, {kH}, {kH}, {kD, kD}, {kD, kD}, {kD, kD}, {kD, kD}, {2 * kF, kD}, {kD, kF}};
+const Shapes kBlockShapesBf16 = {{kD}, {kD}, {kH}, {kH}, {kD, kD}, {kD, kD}, {kD, kD}, {kD, kD}, {2 * kF, kD}, {kD, kF}};
 
-// Device bytes of tensors placed at 256-byte aligned offsets, as the constructor places them.
-std::uint64_t placed_bytes(const Shapes& shapes) {
+std::uint64_t align256(std::uint64_t n) { return (n + 255) & ~std::uint64_t{255}; }
+
+std::uint64_t placed_bytes(const Shapes& shapes, std::uint64_t elem_bytes = kBf16) {
   std::uint64_t total = 0;
   for (const auto& shape : shapes) {
-    std::uint64_t n = kBf16;
+    std::uint64_t n = elem_bytes;
     for (const std::int64_t e : shape) n *= static_cast<std::uint64_t>(e);
-    total += (n + 255) / 256 * 256;
+    total += align256(n);
   }
   return total;
+}
+
+std::uint64_t block_bytes_int8() {
+  // 4 norms (bf16), 4 int8 weights (qkv 9216x3072, o 3072x3072, up_gate 16384x3072, down 3072x8192), 4 f32 scales.
+  return align256(kDim * kBf16) * 2 + align256(kHead * kBf16) * 2 + align256(std::uint64_t{kQkv} * kDim) +
+         align256(std::uint64_t{kDim} * kDim) + align256(std::uint64_t{2 * kFfn} * kDim) +
+         align256(std::uint64_t{kDim} * kFfn) + align256(std::uint64_t{kQkv} * 4) + align256(std::uint64_t{kDim} * 4) +
+         align256(std::uint64_t{2 * kFfn} * 4) + align256(std::uint64_t{kDim} * 4);
 }
 
 // The RoPE band frequencies 1 / 10000^(i / 16), as the reference builds them in fp32 on the CPU (kernels/basic/rope.h).
@@ -56,6 +65,125 @@ double now_ms() {
 
 VkDeviceAddress at(const Buffer& b, VkDeviceSize byte_offset) { return b.address() + byte_offset; }
 
+// Detect optional ComfyUI prefix in single-file checkpoints.
+std::string detect_prefix(const st::Index& index) {
+  for (const char* p : {"", "diffusion_model.", "model.diffusion_model."}) {
+    if (index.has(std::string(p) + "video_embedder.weight")) return p;
+  }
+  fail("cannot find video_embedder.weight (expected MOSS-Image DiT safetensors)");
+}
+
+// Parse convrot_groupsize from a comfy_quant U8 JSON tensor; returns 0 if absent or convrot is false.
+int read_convrot_group(const st::Index& index, const std::string& key) {
+  if (!index.has(key)) return 0;
+  const st::TensorInfo& t = index.at(key);
+  std::string s(static_cast<std::size_t>(t.bytes), '\0');
+  index.read_into(key, s.data(), t.bytes);
+  if (s.find("\"convrot\": true") == std::string::npos && s.find("\"convrot\":true") == std::string::npos) return 0;
+  const std::size_t at_pos = s.find("convrot_groupsize");
+  if (at_pos == std::string::npos) return 0;
+  const std::size_t colon = s.find(':', at_pos);
+  if (colon == std::string::npos) return 0;
+  return std::stoi(s.substr(colon + 1));
+}
+
+// Regular Hadamard H4 sign: H4[a][b] = (a + b == 3) ? -1 : +1; kron^n(H4) / sqrt(g) for power-of-4 g.
+void dequant_convrot_to_bf16(const std::int8_t* q, const float* scale, std::int64_t rows, std::int64_t cols, int group,
+                             std::uint16_t* dst) {
+  if (group <= 0) {
+    for (std::int64_t r = 0; r < rows; ++r) {
+      const float s = scale[r];
+      for (std::int64_t c = 0; c < cols; ++c) {
+        dst[r * cols + c] = to_bf16(static_cast<float>(q[r * cols + c]) * s);
+      }
+    }
+    return;
+  }
+  // Fast radix-4 Walsh-Hadamard transform per group of size `group` (power of 4).
+  const auto g = static_cast<std::size_t>(group);
+  std::vector<float> buf(g);
+  for (std::int64_t r = 0; r < rows; ++r) {
+    const float s = scale[r];
+    for (std::int64_t c0 = 0; c0 < cols; c0 += group) {
+      for (std::size_t i = 0; i < g; ++i) buf[i] = static_cast<float>(q[r * cols + c0 + static_cast<std::int64_t>(i)]) * s;
+      for (std::size_t stride = 1; stride < g; stride *= 4) {
+        for (std::size_t blk = 0; blk < g; blk += stride * 4) {
+          for (std::size_t j = 0; j < stride; ++j) {
+            const float a = buf[blk + j];
+            const float b = buf[blk + j + stride];
+            const float c = buf[blk + j + 2 * stride];
+            const float d = buf[blk + j + 3 * stride];
+            const float sum = 0.5f * (a + b + c + d);
+            buf[blk + j] = sum - d;
+            buf[blk + j + stride] = sum - c;
+            buf[blk + j + 2 * stride] = sum - b;
+            buf[blk + j + 3 * stride] = sum - a;
+          }
+        }
+      }
+      for (std::size_t i = 0; i < g; ++i) dst[r * cols + c0 + static_cast<std::int64_t>(i)] = to_bf16(buf[i]);
+    }
+  }
+}
+
+void read_f32_scale(const st::Index& index, const std::string& key, float* dst, std::int64_t n) {
+  const st::TensorInfo& t = index.at(key);
+  if (t.dtype != "F32" || t.bytes != static_cast<std::uint64_t>(n) * 4) {
+    fail(key + " must be F32 with " + std::to_string(n) + " elements");
+  }
+  index.read_into(key, dst, t.bytes);
+}
+
+// Read any BF16 or F32 tensor as BF16 host words.
+std::vector<std::uint16_t> read_as_bf16(const st::Index& index, const std::string& key,
+                                        const std::vector<std::int64_t>& expected_shape) {
+  const st::TensorInfo& t = index.at(key);
+  if (t.shape != expected_shape) fail(key + " has an unexpected shape");
+  std::uint64_t count = 1;
+  for (std::int64_t d : expected_shape) count *= static_cast<std::uint64_t>(d);
+  std::vector<std::uint16_t> out(count);
+  if (t.dtype == "BF16") {
+    index.read_into(key, out.data(), count * 2);
+  } else if (t.dtype == "F32") {
+    std::vector<float> tmp(count);
+    index.read_into(key, tmp.data(), count * 4);
+    for (std::uint64_t i = 0; i < count; ++i) out[i] = to_bf16(tmp[i]);
+  } else {
+    fail(key + " has unsupported dtype " + t.dtype);
+  }
+  return out;
+}
+
+// Host-side collector for coop-f16 B row-scale exponents (packed into one small device buffer).
+struct ExpPacker {
+  bool enabled = false;
+  std::vector<std::int32_t> data;
+  std::vector<VkDeviceAddress*> refs;
+
+  void add(const std::uint16_t* w, std::uint32_t rows, std::uint32_t cols, VkDeviceAddress& target) {
+    if (!enabled) {
+      target = 0;
+      return;
+    }
+    const std::size_t off = data.size();
+    const std::vector<std::int32_t> exp = compute_bf16_row_exponents(w, rows, cols);
+    data.insert(data.end(), exp.begin(), exp.end());
+    while (data.size() % 4 != 0) data.push_back(0);
+    target = static_cast<VkDeviceAddress>(off) * 4;
+    refs.push_back(&target);
+  }
+
+  std::unique_ptr<Buffer> finish(Device& device, std::uint64_t& weight_bytes) {
+    if (!enabled || data.empty()) return nullptr;
+    auto buf = std::make_unique<Buffer>(device, static_cast<VkDeviceSize>(data.size()) * 4);
+    buf->upload(data.data(), buf->bytes());
+    weight_bytes += buf->bytes();
+    const VkDeviceAddress base = buf->address();
+    for (VkDeviceAddress* r : refs) *r += base;
+    return buf;
+  }
+};
+
 }  // namespace
 
 std::vector<std::uint16_t> rope_table(std::uint32_t height, std::uint32_t width, std::uint32_t text_length) {
@@ -75,7 +203,6 @@ std::vector<std::uint16_t> rope_table(std::uint32_t height, std::uint32_t width,
         coord = static_cast<float>(r - hw);
       }
       const float phase = coord * std::bit_cast<float>(kBandBits[band]);
-      // sinf/cosf to fp32 as torch's CUDA kernel; libm's are correctly rounded or within an ulp, and bf16 hides that.
       out[r * kHead + p] = to_bf16(std::sin(phase));
       out[r * kHead + 64 + p] = to_bf16(std::cos(phase));
     }
@@ -83,108 +210,373 @@ std::vector<std::uint16_t> rope_table(std::uint32_t height, std::uint32_t width,
   return out;
 }
 
-Dit::Dit(Device& device, const BlockKernels& kernels, const std::filesystem::path& transformer_dir, const DitOptions& options)
+Dit::Dit(Device& device, const BlockKernels& kernels, const std::filesystem::path& transformer_path,
+         const DitOptions& options)
     : device_(device), kernels_(kernels) {
   max_gflop_ = options.submit_gflop > 0 ? options.submit_gflop : kernels.path() != BlockPath::kPlain ? 200.0 : 20.0;
-  const st::Index index(transformer_dir);
-  std::vector<std::byte> host;
-  // Places tensors in one new buffer, each at a 256-byte aligned offset, and uploads them (or, for a host buffer, reads
-  // them straight into its mapping); returns their offsets.
-  const auto place = [&](const std::vector<std::string>& names, const std::vector<std::vector<std::int64_t>>& shapes,
-                         Buffer::Kind kind) {
-    std::vector<VkDeviceSize> offsets;
-    VkDeviceSize total = 0;
-    for (std::size_t i = 0; i < names.size(); ++i) {
-      const st::TensorInfo& t = index.at(names[i]);
-      if (t.dtype != "BF16") fail(names[i] + " is " + t.dtype + ", expected BF16");
-      if (t.shape != shapes[i]) fail(names[i] + " has an unexpected shape");
-      offsets.push_back(total);
-      total += (t.bytes + 255) / 256 * 256;
+  const st::Index index(transformer_path);
+  const std::string pfx = detect_prefix(index);
+
+  ExpPacker exps;
+  exps.enabled = (kernels_.path() == BlockPath::kCoopF16);
+
+  // Read a BF16 linear (dequantizing on host if a single-file checkpoint quantized a global/text linear), merge LoRA,
+  // and optionally collect coop-f16 B exponents.
+  auto load_bf16_linear = [&](const std::string& module, std::int64_t n, std::int64_t k, bool has_bias,
+                              std::vector<std::uint16_t>& w_out, std::vector<std::uint16_t>& b_out) {
+    const std::string wkey = pfx + module + ".weight";
+    const st::TensorInfo& wt = index.at(wkey);
+    if (wt.shape != std::vector<std::int64_t>{n, k}) fail(wkey + " has an unexpected shape");
+    w_out.resize(static_cast<std::size_t>(n * k));
+    if (wt.dtype == "I8") {
+      std::vector<std::int8_t> q(static_cast<std::size_t>(n * k));
+      std::vector<float> sc(static_cast<std::size_t>(n));
+      index.read_into(wkey, q.data(), q.size());
+      read_f32_scale(index, pfx + module + ".weight_scale", sc.data(), n);
+      const int grp = read_convrot_group(index, pfx + module + ".comfy_quant");
+      dequant_convrot_to_bf16(q.data(), sc.data(), n, k, grp, w_out.data());
+    } else if (wt.dtype == "BF16") {
+      index.read_into(wkey, w_out.data(), w_out.size() * 2);
+    } else if (wt.dtype == "F32") {
+      w_out = read_as_bf16(index, wkey, {n, k});
+    } else {
+      fail(wkey + " has unsupported dtype " + wt.dtype);
     }
-    // Host copies of streamed blocks are read by the transfer queue.
+    if (has_bias) {
+      b_out = read_as_bf16(index, pfx + module + ".bias", {n});
+    } else {
+      b_out.clear();
+    }
+    if (options.merge_bf16) {
+      options.merge_bf16(module, w_out.data(), n, k, has_bias ? b_out.data() : nullptr);
+    }
+  };
+
+  // Pack a list of byte blobs into one device or staging buffer at 256-byte offsets, reusing a single host-visible
+  // staging buffer so each block takes one vkCmdCopyBuffer instead of per-tensor allocations and queue waits.
+  struct Blob {
+    std::vector<std::byte> bytes;
+  };
+  std::unique_ptr<Buffer> upload_staging;
+  auto commit_blobs = [&](const std::vector<Blob>& blobs, Buffer::Kind kind) {
+    std::vector<VkDeviceSize> offsets;
+    offsets.reserve(blobs.size());
+    VkDeviceSize total = 0;
+    for (const Blob& b : blobs) {
+      offsets.push_back(total);
+      total += align256(b.bytes.size());
+    }
     owned_.push_back(std::make_unique<Buffer>(device_, total, kind, kind == Buffer::Kind::kStaging));
     Buffer& buf = *owned_.back();
-    for (std::size_t i = 0; i < names.size(); ++i) {
-      const std::uint64_t bytes = index.at(names[i]).bytes;
-      if (kind == Buffer::Kind::kStaging) {
-        index.read_into(names[i], static_cast<std::byte*>(buf.mapped()) + offsets[i], bytes);
-      } else {
-        host.resize(bytes);
-        index.read_into(names[i], host.data(), host.size());
-        buf.upload(host.data(), host.size(), offsets[i]);
+    if (kind == Buffer::Kind::kStaging) {
+      auto* dst = static_cast<std::byte*>(buf.mapped());
+      for (std::size_t i = 0; i < blobs.size(); ++i) {
+        if (!blobs[i].bytes.empty()) std::memcpy(dst + offsets[i], blobs[i].bytes.data(), blobs[i].bytes.size());
       }
+      host_weight_bytes_ += total;
+    } else {
+      if (!upload_staging || upload_staging->bytes() < total) {
+        upload_staging.reset();
+        upload_staging = std::make_unique<Buffer>(device_, total, Buffer::Kind::kStaging);
+      }
+      auto* dst = static_cast<std::byte*>(upload_staging->mapped());
+      for (std::size_t i = 0; i < blobs.size(); ++i) {
+        if (!blobs[i].bytes.empty()) std::memcpy(dst + offsets[i], blobs[i].bytes.data(), blobs[i].bytes.size());
+      }
+      device_.run([&](VkCommandBuffer cb) { record_copy(cb, *upload_staging, 0, buf, 0, total); });
+      weight_bytes_ += total;
     }
-    if (kind == Buffer::Kind::kDevice) weight_bytes_ += total;
-    else host_weight_bytes_ += total;
     return offsets;
   };
-  const auto load = [&](const std::vector<std::string>& names, const std::vector<std::vector<std::int64_t>>& shapes) {
-    const std::vector<VkDeviceSize> offsets = place(names, shapes, Buffer::Kind::kDevice);
-    std::vector<VkDeviceAddress> addresses;
-    for (const VkDeviceSize o : offsets) addresses.push_back(owned_.back()->address() + o);
-    return addresses;
+  auto to_blob = [](const auto& vec) {
+    Blob b;
+    b.bytes.resize(vec.size() * sizeof(vec[0]));
+    if (!b.bytes.empty()) std::memcpy(b.bytes.data(), vec.data(), b.bytes.size());
+    return b;
   };
-  auto a = load({"video_embedder.weight", "video_embedder.bias", "time_embedding.0.weight", "time_embedding.0.bias",
-                 "time_embedding.2.weight", "time_embedding.2.bias", "shared_block_modulation.weight",
-                 "shared_block_modulation.bias", "video_head_modulation.weight", "video_head_modulation.bias",
-                 "final_norm_video.weight", "final_linear_video.weight", "text_embedder.proj.weight",
-                 "text_embedder.proj.bias"},
-                kGlobalShapes);
-  g_ = {a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13]};
 
-  for (int b = 0; b < 2; ++b) {
-    const std::string p = "text_embedder.blocks." + std::to_string(b) + ".";
-    auto t = load({p + "norm1.weight", p + "norm2.weight", p + "q_norm.weight", p + "k_norm.weight", p + "qkv.weight",
-                   p + "qkv.bias", p + "proj.weight", p + "proj.bias", p + "ffn_up.weight", p + "ffn_up.bias",
-                   p + "ffn_gate.weight", p + "ffn_gate.bias", p + "ffn_down.weight", p + "ffn_down.bias"},
-                  kTextBlockShapes);
-    text_blocks_.push_back({t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13]});
+  // ---- Globals ----
+  {
+    std::vector<Blob> blobs;
+    std::vector<std::uint16_t> w, b;
+    auto push_lin = [&](const std::string& mod, std::int64_t n, std::int64_t k, bool bias, VkDeviceAddress& exp_slot) {
+      load_bf16_linear(mod, n, k, bias, w, b);
+      exps.add(w.data(), static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k), exp_slot);
+      blobs.push_back(to_blob(w));
+      if (bias) blobs.push_back(to_blob(b));
+    };
+    push_lin("video_embedder", kD, kDiTLatentChannels, true, g_.video_exp);
+    push_lin("time_embedding.0", kD, kDiTFreqDim, true, g_.time0_exp);
+    push_lin("time_embedding.2", kD, kD, true, g_.time2_exp);
+    push_lin("shared_block_modulation", 6 * kD, kD, true, g_.mod_exp);
+    push_lin("video_head_modulation", 2 * kD, kD, true, g_.head_exp);
+    blobs.push_back(to_blob(read_as_bf16(index, pfx + "final_norm_video.weight", {kD})));
+    push_lin("final_linear_video", kDiTLatentChannels, kD, false, g_.final_exp);
+    push_lin("text_embedder.proj", kD, kDiTTextDim, true, g_.text_exp);
+
+    const auto o = commit_blobs(blobs, Buffer::Kind::kDevice);
+    const VkDeviceAddress base = owned_.back()->address();
+    g_.video_w = base + o[0]; g_.video_b = base + o[1];
+    g_.time0_w = base + o[2]; g_.time0_b = base + o[3];
+    g_.time2_w = base + o[4]; g_.time2_b = base + o[5];
+    g_.mod_w = base + o[6]; g_.mod_b = base + o[7];
+    g_.head_w = base + o[8]; g_.head_b = base + o[9];
+    g_.final_norm = base + o[10];
+    g_.final_w = base + o[11];
+    g_.text_w = base + o[12]; g_.text_b = base + o[13];
   }
 
-  // Blocks: the first `resident` in device memory, the rest in host memory, each copied into one device slot before it
-  // runs. q, k and v sit back to back (256-aligned sizes of 18 MiB each), so they form the [9216, 3072] QKV weight.
-  const auto block_names = [](int l) {
-    const std::string p = "layers." + std::to_string(l) + ".";
-    return std::vector<std::string>{p + "norm1.weight", p + "norm2.weight", p + "q_norm.weight", p + "k_norm.weight",
-                                    p + "proj.q.weight", p + "proj.k.weight", p + "proj.v.weight", p + "proj.o.weight",
-                                    p + "proj.ffn_up_gate.weight", p + "proj.ffn_down.weight"};
+  // ---- Text refiner (2 blocks) ----
+  text_blocks_.resize(2);
+  for (int bi = 0; bi < 2; ++bi) {
+    const std::string p = "text_embedder.blocks." + std::to_string(bi) + ".";
+    TextWeights& tw = text_blocks_[static_cast<std::size_t>(bi)];
+    std::vector<Blob> blobs;
+    blobs.push_back(to_blob(read_as_bf16(index, pfx + p + "norm1.weight", {kD})));
+    blobs.push_back(to_blob(read_as_bf16(index, pfx + p + "norm2.weight", {kD})));
+    blobs.push_back(to_blob(read_as_bf16(index, pfx + p + "q_norm.weight", {kH})));
+    blobs.push_back(to_blob(read_as_bf16(index, pfx + p + "k_norm.weight", {kH})));
+    std::vector<std::uint16_t> w, b;
+    auto push_lin = [&](const std::string& mod, std::int64_t n, std::int64_t k, VkDeviceAddress& exp_slot) {
+      load_bf16_linear(mod, n, k, true, w, b);
+      exps.add(w.data(), static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k), exp_slot);
+      blobs.push_back(to_blob(w));
+      blobs.push_back(to_blob(b));
+    };
+    push_lin(p + "qkv", 3 * kD, kD, tw.qkv_exp);
+    push_lin(p + "proj", kD, kD, tw.proj_exp);
+    push_lin(p + "ffn_up", kF, kD, tw.up_exp);
+    push_lin(p + "ffn_gate", kF, kD, tw.gate_exp);
+    push_lin(p + "ffn_down", kD, kF, tw.down_exp);
+    const auto o = commit_blobs(blobs, Buffer::Kind::kDevice);
+    const VkDeviceAddress base = owned_.back()->address();
+    tw.norm1 = base + o[0]; tw.norm2 = base + o[1]; tw.q_norm = base + o[2]; tw.k_norm = base + o[3];
+    tw.qkv_w = base + o[4]; tw.qkv_b = base + o[5];
+    tw.proj_w = base + o[6]; tw.proj_b = base + o[7];
+    tw.up_w = base + o[8]; tw.up_b = base + o[9];
+    tw.gate_w = base + o[10]; tw.gate_b = base + o[11];
+    tw.down_w = base + o[12]; tw.down_b = base + o[13];
+  }
+
+  // ---- 42 DiT blocks (BF16, INT8 ConvRot, or mixed) ----
+  auto linear_is_int8 = [&](int l, const std::string& suffix) -> bool {
+    const std::string p = pfx + "layers." + std::to_string(l) + ".proj.";
+    if (suffix == "qkv") {
+      if (index.has(p + "qkv.weight")) return index.at(p + "qkv.weight").dtype == "I8";
+      return index.at(p + "q.weight").dtype == "I8";
+    }
+    return index.at(p + suffix + ".weight").dtype == "I8";
   };
-  const auto block_weights = [&](VkDeviceAddress base, const std::vector<VkDeviceSize>& o) {
-    if (o[5] != o[4] + kDim * kDim * kBf16 || o[6] != o[5] + kDim * kDim * kBf16) fail("q, k and v are not contiguous");
-    return BlockWeights{base + o[0], base + o[1], base + o[2], base + o[3], base + o[4], base + o[7], base + o[8], base + o[9]};
-  };
-  const VkDeviceSize block_bytes = placed_bytes(kBlockShapes);
+
+  std::vector<VkDeviceSize> layer_sizes(kDiTLayers, 0);
+  VkDeviceSize max_block_bytes = 0;
+  for (int l = 0; l < kDiTLayers; ++l) {
+    const bool iqkv = linear_is_int8(l, "qkv");
+    const bool io = linear_is_int8(l, "o");
+    const bool iug = linear_is_int8(l, "ffn_up_gate");
+    const bool idn = linear_is_int8(l, "ffn_down");
+    const bool any_i8 = iqkv || io || iug || idn;
+    if (any_i8) {
+      quantized_ = true;
+      ++int8_blocks_;
+    }
+    VkDeviceSize sz = align256(kDim * kBf16) * 2 + align256(kHead * kBf16) * 2;
+    sz += iqkv ? (align256(std::uint64_t{kQkv} * kDim) + align256(std::uint64_t{kQkv} * 4))
+               : align256(std::uint64_t{kQkv} * kDim * kBf16);
+    sz += io ? (align256(std::uint64_t{kDim} * kDim) + align256(std::uint64_t{kDim} * 4))
+             : align256(std::uint64_t{kDim} * kDim * kBf16);
+    sz += iug ? (align256(std::uint64_t{2 * kFfn} * kDim) + align256(std::uint64_t{2 * kFfn} * 4))
+              : align256(std::uint64_t{2 * kFfn} * kDim * kBf16);
+    sz += idn ? (align256(std::uint64_t{kDim} * kFfn) + align256(std::uint64_t{kDim} * 4))
+              : align256(std::uint64_t{kDim} * kFfn * kBf16);
+    layer_sizes[static_cast<std::size_t>(l)] = sz;
+    max_block_bytes = std::max(max_block_bytes, sz);
+  }
+
+  // Decide how many blocks fit resident in VRAM.
   int resident = kDiTLayers;
   if (options.device_budget > 0) {
-    const std::uint64_t free = options.device_budget > weight_bytes_ ? options.device_budget - weight_bytes_ : 0;
-    // Streamed blocks need two slots: the next one copies while the current one runs.
-    resident = free >= kDiTLayers * block_bytes ? kDiTLayers
-                                                : static_cast<int>(free > 2 * block_bytes ? free / block_bytes - 2 : 0);
+    // Reserve ~6 MiB for coop-f16 B exponents if enabled.
+    const std::uint64_t exp_reserve = exps.enabled ? (std::uint64_t{6} << 20) : 0;
+    const std::uint64_t used = weight_bytes_ + exp_reserve;
+    const std::uint64_t free = options.device_budget > used ? options.device_budget - used : 0;
+    std::uint64_t sum_all = 0;
+    for (VkDeviceSize s : layer_sizes) sum_all += s;
+    if (free < sum_all) {
+      resident = 0;
+      std::uint64_t acc = 2 * max_block_bytes;
+      for (int l = 0; l < kDiTLayers; ++l) {
+        if (acc + layer_sizes[static_cast<std::size_t>(l)] <= free) {
+          acc += layer_sizes[static_cast<std::size_t>(l)];
+          ++resident;
+        } else {
+          break;
+        }
+      }
+    }
   }
+
+  blocks_.resize(kDiTLayers);
+  host_blocks_.resize(kDiTLayers, nullptr);
+  slot_of_.resize(kDiTLayers, -1);
+
   for (int l = 0; l < kDiTLayers; ++l) {
+    const std::string p = "layers." + std::to_string(l) + ".";
+    std::vector<Blob> blobs;
+    blobs.push_back(to_blob(read_as_bf16(index, pfx + p + "norm1.weight", {kD})));
+    blobs.push_back(to_blob(read_as_bf16(index, pfx + p + "norm2.weight", {kD})));
+    blobs.push_back(to_blob(read_as_bf16(index, pfx + p + "q_norm.weight", {kH})));
+    blobs.push_back(to_blob(read_as_bf16(index, pfx + p + "k_norm.weight", {kH})));
+
+    BlockWeights& bw = blocks_[static_cast<std::size_t>(l)];
+    struct LinMeta {
+      bool is_i8 = false;
+      bool rot = false;
+      std::size_t w_idx = 0, sc_idx = 0;
+    };
+
+    auto load_block_lin = [&](const std::string& suffix, std::int64_t n, std::int64_t k,
+                              VkDeviceAddress& exp_slot) -> LinMeta {
+      LinMeta m;
+      const std::string mod = p + "proj." + suffix;
+      const bool fused_qkv = (suffix == "qkv" && index.has(pfx + mod + ".weight"));
+      const bool split_qkv = (suffix == "qkv" && !fused_qkv);
+      m.is_i8 = linear_is_int8(l, suffix);
+
+      if (m.is_i8) {
+        Blob qb, sb;
+        qb.bytes.resize(static_cast<std::size_t>(n * k));
+        sb.bytes.resize(static_cast<std::size_t>(n) * sizeof(float));
+        auto* q = reinterpret_cast<std::int8_t*>(qb.bytes.data());
+        auto* sc = reinterpret_cast<float*>(sb.bytes.data());
+        int grp = 0;
+        if (split_qkv) {
+          const char* parts[3] = {"q", "k", "v"};
+          for (int j = 0; j < 3; ++j) {
+            const std::string pm = p + "proj." + parts[j];
+            const st::TensorInfo& wt = index.at(pfx + pm + ".weight");
+            if (wt.dtype != "I8" || wt.shape != std::vector<std::int64_t>{kD, kD}) {
+              fail(pm + ".weight must be I8 [3072, 3072]");
+            }
+            const int gj = read_convrot_group(index, pfx + pm + ".comfy_quant");
+            if (j == 0) grp = gj;
+            else if (gj != grp) fail(pm + " convrot_groupsize differs across q/k/v");
+            std::int8_t* qp = q + static_cast<std::size_t>(j) * kD * kD;
+            float* sp = sc + static_cast<std::size_t>(j) * kD;
+            index.read_into(pfx + pm + ".weight", qp, static_cast<std::uint64_t>(kD) * kD);
+            read_f32_scale(index, pfx + pm + ".weight_scale", sp, kD);
+            if (options.merge_int8) options.merge_int8(pm, qp, sp, kD, kD, grp);
+          }
+        } else {
+          const st::TensorInfo& wt = index.at(pfx + mod + ".weight");
+          if (wt.dtype != "I8" || wt.shape != std::vector<std::int64_t>{n, k}) fail(mod + ".weight has unexpected shape");
+          grp = read_convrot_group(index, pfx + mod + ".comfy_quant");
+          index.read_into(pfx + mod + ".weight", q, qb.bytes.size());
+          read_f32_scale(index, pfx + mod + ".weight_scale", sc, n);
+          if (options.merge_int8) {
+            if (fused_qkv) {
+              const char* parts[3] = {"q", "k", "v"};
+              for (int j = 0; j < 3; ++j) {
+                options.merge_int8(p + "proj." + parts[j], q + static_cast<std::size_t>(j) * kD * kD,
+                                   sc + static_cast<std::size_t>(j) * kD, kD, kD, grp);
+              }
+            } else {
+              options.merge_int8(mod, q, sc, n, k, grp);
+            }
+          }
+        }
+        if (grp != 0 && grp != 256) fail(mod + " has unsupported convrot_groupsize " + std::to_string(grp));
+        m.rot = (grp == 256);
+        m.w_idx = blobs.size();
+        blobs.push_back(std::move(qb));
+        m.sc_idx = blobs.size();
+        blobs.push_back(std::move(sb));
+      } else {
+        Blob wb;
+        wb.bytes.resize(static_cast<std::size_t>(n * k) * 2);
+        auto* wp = reinterpret_cast<std::uint16_t*>(wb.bytes.data());
+        if (split_qkv) {
+          const char* parts[3] = {"q", "k", "v"};
+          for (int j = 0; j < 3; ++j) {
+            const std::string pm = p + "proj." + parts[j];
+            const std::string wkey = pfx + pm + ".weight";
+            const st::TensorInfo& wt = index.at(wkey);
+            std::uint16_t* dst = wp + static_cast<std::size_t>(j) * kD * kD;
+            if (wt.dtype == "BF16" && wt.shape == std::vector<std::int64_t>{kD, kD}) {
+              index.read_into(wkey, dst, static_cast<std::uint64_t>(kD) * kD * 2);
+            } else {
+              std::vector<std::uint16_t> pw = read_as_bf16(index, wkey, {kD, kD});
+              std::memcpy(dst, pw.data(), pw.size() * 2);
+            }
+            if (options.merge_bf16) options.merge_bf16(pm, dst, kD, kD, nullptr);
+          }
+        } else {
+          const std::string wkey = pfx + mod + ".weight";
+          const st::TensorInfo& wt = index.at(wkey);
+          if (wt.dtype == "BF16" && wt.shape == std::vector<std::int64_t>{n, k}) {
+            index.read_into(wkey, wp, wb.bytes.size());
+          } else {
+            std::vector<std::uint16_t> w = read_as_bf16(index, wkey, {n, k});
+            std::memcpy(wp, w.data(), wb.bytes.size());
+          }
+          if (options.merge_bf16) {
+            if (fused_qkv) {
+              const char* parts[3] = {"q", "k", "v"};
+              for (int j = 0; j < 3; ++j) {
+                options.merge_bf16(p + "proj." + parts[j], wp + static_cast<std::size_t>(j) * kD * kD, kD, kD, nullptr);
+              }
+            } else {
+              options.merge_bf16(mod, wp, n, k, nullptr);
+            }
+          }
+        }
+        exps.add(wp, static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(k), exp_slot);
+        m.w_idx = blobs.size();
+        blobs.push_back(std::move(wb));
+      }
+      return m;
+    };
+
+    const LinMeta mqkv = load_block_lin("qkv", 3 * kD, kD, bw.qkv_exp);
+    const LinMeta mo = load_block_lin("o", kD, kD, bw.o_exp);
+    const LinMeta mug = load_block_lin("ffn_up_gate", 2 * kF, kD, bw.up_gate_exp);
+    const LinMeta mdn = load_block_lin("ffn_down", kD, kF, bw.down_exp);
+
     const bool on_device = l < resident;
-    const std::vector<VkDeviceSize> o = place(block_names(l), kBlockShapes, on_device ? Buffer::Kind::kDevice : Buffer::Kind::kStaging);
+    const auto o = commit_blobs(blobs, on_device ? Buffer::Kind::kDevice : Buffer::Kind::kStaging);
+    VkDeviceAddress base = 0;
     if (on_device) {
-      blocks_.push_back(block_weights(owned_.back()->address(), o));
-      host_blocks_.push_back(nullptr);
-      slot_of_.push_back(-1);
+      base = owned_.back()->address();
     } else {
       const int s = (l - resident) % 2;
       if (!slots_[s]) {
-        slots_[s] = std::make_unique<Buffer>(device_, block_bytes, Buffer::Kind::kDevice, true);
-        weight_bytes_ += block_bytes;
+        slots_[s] = std::make_unique<Buffer>(device_, max_block_bytes, Buffer::Kind::kDevice, true);
+        weight_bytes_ += max_block_bytes;
       }
-      blocks_.push_back(block_weights(slots_[s]->address(), o));
-      host_blocks_.push_back(owned_.back().get());
-      slot_of_.push_back(s);
+      base = slots_[s]->address();
+      host_blocks_[static_cast<std::size_t>(l)] = owned_.back().get();
+      slot_of_[static_cast<std::size_t>(l)] = s;
     }
+
+    bw.norm1 = base + o[0];
+    bw.norm2 = base + o[1];
+    bw.q_norm = base + o[2];
+    bw.k_norm = base + o[3];
+    bw.qkv = base + o[mqkv.w_idx];
+    bw.o = base + o[mo.w_idx];
+    bw.up_gate = base + o[mug.w_idx];
+    bw.down = base + o[mdn.w_idx];
+    if (mqkv.is_i8) bw.qkv_scale = base + o[mqkv.sc_idx], bw.qkv_rot = mqkv.rot;
+    if (mo.is_i8) bw.o_scale = base + o[mo.sc_idx], bw.o_rot = mo.rot;
+    if (mug.is_i8) bw.up_gate_scale = base + o[mug.sc_idx], bw.up_gate_rot = mug.rot;
+    if (mdn.is_i8) bw.down_scale = base + o[mdn.sc_idx], bw.down_rot = mdn.rot;
   }
+
   resident_blocks_ = resident;
+  b_exp_buf_ = exps.finish(device_, weight_bytes_);
 }
 
 Dit::~Dit() {
-  // Copies still in flight read host buffers this destructor frees. A lost device fails the wait; nothing is in flight
-  // then.
   for (Slot& s : slot_state_) {
     if (s.ticket == 0) continue;
     try {
@@ -198,7 +590,7 @@ void Dit::issue_copy(int layer) {
   if (layer < 0 || host_blocks_[static_cast<std::size_t>(layer)] == nullptr) return;
   Slot& s = slot_state_[slot_of_[static_cast<std::size_t>(layer)]];
   if (s.layer == layer) return;
-  if (s.ticket != 0) {  // a copy nobody ran from (the next forward skipped it): retire it
+  if (s.ticket != 0) {
     device_.host_wait(s.ticket);
     if (!s.gpu_waited) {
       device_.gpu_wait(s.ticket);
@@ -218,12 +610,10 @@ int Dit::next_streamed(int layer) const {
 }
 
 void Dit::run_block_op(int op, const BlockWeights& w, const BlockBuffers& b) {
-  // Multiply-adds per token, x2 for FLOP; attention's per query token over its sequence's keys.
   static constexpr double kFlopPerToken[kBlockOps] = {0, 2.0 * kDim * kQkv, 0, 0, 2.0 * kDim * kDim, 0,
                                                       2.0 * kDim * 2 * kFfn, 2.0 * kFfn * kDim};
   const double limit = max_gflop_ * 1e9;
   if (op == 3) {
-    // Attention splits along each sequence's queries: every query row reads all of its sequence's keys.
     for (std::size_t s = 0; s + 1 < b.cu_seqlens.size(); ++s) {
       const auto start = static_cast<std::uint32_t>(b.cu_seqlens[s]), len = static_cast<std::uint32_t>(b.cu_seqlens[s + 1]) - start;
       const double per_query = 4.0 * len * kDim;
@@ -242,7 +632,6 @@ void Dit::run_block_op(int op, const BlockWeights& w, const BlockBuffers& b) {
     }
     return;
   }
-  // Row-local ops split along the tokens, in multiples of the GEMM tiles' 128 rows.
   std::uint32_t chunk = b.tokens;
   if (limit > 0 && kFlopPerToken[op] * b.tokens > limit) {
     chunk = std::max<std::uint32_t>(128, static_cast<std::uint32_t>(limit / kFlopPerToken[op]) / 128 * 128);
@@ -256,20 +645,20 @@ void Dit::run_block_op(int op, const BlockWeights& w, const BlockBuffers& b) {
     part.attn += t * kDim * kBf16;
     part.ffn += t * kFfn * kBf16;
     part.rope += t * kHead * kBf16;
+    if (part.q_act != 0) part.q_act += t * (op == 7 ? kFfn : kDim);
+    if (part.q_scale != 0) part.q_scale += t * 4;
     part.tokens = std::min(chunk, b.tokens - t0);
     device_.run([&](VkCommandBuffer cb) { record_block_op(kernels_, cb, op, w, part); });
   }
 }
 
-std::uint64_t Dit::minimum_weight_bytes() {
-  return placed_bytes(kGlobalShapes) + 2 * placed_bytes(kTextBlockShapes) + 2 * placed_bytes(kBlockShapes);
+std::uint64_t Dit::minimum_weight_bytes(bool quantized) {
+  const std::uint64_t blk = quantized ? block_bytes_int8() : placed_bytes(kBlockShapesBf16);
+  return placed_bytes(kGlobalShapes) + 2 * placed_bytes(kTextBlockShapes) + 2 * blk;
 }
 
-std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t hw) {
-  // forward(): x, y and attn [tokens, 3072]; qkv [tokens, 9216]; ffn [tokens, 8192]; rope [tokens, 128]; the video tokens
-  // and the head's projection [hw, 128]; the modulation and time scratch. encode_text() reuses them for a prompt no longer
-  // than the joint sequence, with its own up, gate [S, 8192] and embeddings [S, 4096].
-  const std::uint64_t per_token = (3 * kDim + kQkv + kFfn + kHead) * kBf16;
+std::uint64_t Dit::activation_bytes(std::uint64_t tokens, std::uint64_t hw, bool quantized) {
+  const std::uint64_t per_token = (3 * kDim + kQkv + kFfn + kHead) * kBf16 + (quantized ? (kFfn + 4) : 0);
   return tokens * per_token + 2 * hw * kDiTLatentChannels * kBf16 + 2 * tokens * kFfn * kBf16 +
          tokens * kDiTTextDim * kBf16 + (8 * kDim + 2 * kDim + kDiTFreqDim) * kBf16;
 }
@@ -300,7 +689,6 @@ std::unique_ptr<Buffer> Dit::encode_text(const std::vector<std::uint16_t>& embed
   const VkDeviceAddress x = out->address();
   const VkDeviceAddress ya = y.address(), qa = qkv.address(), aa = attn.address(), ua = up.address(), ga = gate.address(),
                         fa = ffn.address(), ea = e.address();
-  // Each linear in token ranges of at most max_gflop_ (see run_block_op); norms and elementwise ops run whole.
   const auto rows = [&](double flop_per_token, const std::function<void(VkCommandBuffer, VkDeviceAddress, std::uint32_t)>& op) {
     const double limit = max_gflop_ * 1e9;
     std::uint32_t chunk = length;
@@ -314,38 +702,40 @@ std::unique_ptr<Buffer> Dit::encode_text(const std::vector<std::uint16_t>& embed
   const auto off = [](VkDeviceAddress base, std::uint64_t t, std::uint64_t width) { return base + t * width * kBf16; };
 
   rows(2.0 * kDiTTextDim * kDim, [&](VkCommandBuffer cb, VkDeviceAddress t, std::uint32_t n) {
-    kernels_.record_gemm_bias(cb, off(x, t, kDim), kDim, off(ea, t, kDiTTextDim), kDiTTextDim, g_.text_w, kDiTTextDim, g_.text_b,
-                              n, kDim, kDiTTextDim);
+    kernels_.record_gemm_bias(cb, off(x, t, kDim), kDim, off(ea, t, kDiTTextDim), kDiTTextDim, g_.text_w, kDiTTextDim,
+                              g_.text_b, n, kDim, kDiTTextDim, g_.text_exp);
   });
   for (const TextWeights& b : text_blocks_) {
     device_.run([&](VkCommandBuffer cb) { kernels_.record_norm(cb, x, kDim, b.norm1, ya, kDim, length, kDim); });
     rows(2.0 * kDim * kQkv, [&](VkCommandBuffer cb, VkDeviceAddress t, std::uint32_t n) {
-      kernels_.record_gemm_bias(cb, off(qa, t, kQkv), kQkv, off(ya, t, kDim), kDim, b.qkv_w, kDim, b.qkv_b, n, kQkv, kDim);
+      kernels_.record_gemm_bias(cb, off(qa, t, kQkv), kQkv, off(ya, t, kDim), kDim, b.qkv_w, kDim, b.qkv_b, n, kQkv,
+                                kDim, b.qkv_exp);
     });
     device_.run([&](VkCommandBuffer cb) {
       kernels_.record_qk_norm_rope(cb, qa, kQkv, length, kDiTHeads, b.q_norm, b.k_norm, rope.address(), kHead);
     });
     run_block_op(3, BlockWeights{}, BlockBuffers{0, 0, qa, aa, 0, 0, 0, {0, static_cast<std::int32_t>(length)}, length});
     rows(2.0 * kDim * kDim, [&](VkCommandBuffer cb, VkDeviceAddress t, std::uint32_t n) {
-      kernels_.record_gemm_bias_residual(cb, off(x, t, kDim), kDim, off(aa, t, kDim), kDim, b.proj_w, kDim, b.proj_b, n, kDim,
-                                         kDim);
+      kernels_.record_gemm_bias_residual(cb, off(x, t, kDim), kDim, off(aa, t, kDim), kDim, b.proj_w, kDim, b.proj_b, n,
+                                         kDim, kDim, b.proj_exp);
     });
     device_.run([&](VkCommandBuffer cb) { kernels_.record_norm(cb, x, kDim, b.norm2, ya, kDim, length, kDim); });
     rows(4.0 * kDim * kFfn, [&](VkCommandBuffer cb, VkDeviceAddress t, std::uint32_t n) {
-      kernels_.record_gemm_bias(cb, off(ua, t, kFfn), kFfn, off(ya, t, kDim), kDim, b.up_w, kDim, b.up_b, n, kFfn, kDim);
-      kernels_.record_gemm_bias(cb, off(ga, t, kFfn), kFfn, off(ya, t, kDim), kDim, b.gate_w, kDim, b.gate_b, n, kFfn, kDim);
+      kernels_.record_gemm_bias(cb, off(ua, t, kFfn), kFfn, off(ya, t, kDim), kDim, b.up_w, kDim, b.up_b, n, kFfn, kDim,
+                                b.up_exp);
+      kernels_.record_gemm_bias(cb, off(ga, t, kFfn), kFfn, off(ya, t, kDim), kDim, b.gate_w, kDim, b.gate_b, n, kFfn,
+                                kDim, b.gate_exp);
     });
     device_.run([&](VkCommandBuffer cb) { kernels_.record_situ(cb, ua, ga, fa, length * kFfn); });
     rows(2.0 * kFfn * kDim, [&](VkCommandBuffer cb, VkDeviceAddress t, std::uint32_t n) {
-      kernels_.record_gemm_bias_residual(cb, off(x, t, kDim), kDim, off(fa, t, kFfn), kFfn, b.down_w, kFfn, b.down_b, n, kDim,
-                                         kFfn);
+      kernels_.record_gemm_bias_residual(cb, off(x, t, kDim), kDim, off(fa, t, kFfn), kFfn, b.down_w, kFfn, b.down_b, n,
+                                         kDim, kFfn, b.down_exp);
     });
   }
   return out;
 }
 
 void Dit::time_modulation(float timestep) {
-  // P:232-241: a float64 sinusoid rounded to fp32 then bf16 (the .float() and back are exact), then the bf16 MLP.
   constexpr int kHalf = kDiTFreqDim / 2;
   std::vector<std::uint16_t> emb(kDiTFreqDim);
   for (int i = 0; i < kHalf; ++i) {
@@ -362,12 +752,14 @@ void Dit::time_modulation(float timestep) {
   Buffer& head = scratch(head_, 2 * kDim * kBf16);
   device_.run([&](VkCommandBuffer cb) {
     kernels_.record_gemm_bias(cb, hidden.address(), kDim, t_in.address(), kDiTFreqDim, g_.time0_w, kDiTFreqDim, g_.time0_b,
-                              1, kDim, kDiTFreqDim);
+                              1, kDim, kDiTFreqDim, g_.time0_exp);
     kernels_.record_silu(cb, hidden.address(), hidden.address(), kDim);
-    kernels_.record_gemm_bias(cb, time.address(), kDim, hidden.address(), kDim, g_.time2_w, kDim, g_.time2_b, 1, kDim, kDim);
-    kernels_.record_gemm_bias(cb, mod.address(), 6 * kDim, time.address(), kDim, g_.mod_w, kDim, g_.mod_b, 1, 6 * kDim, kDim);
+    kernels_.record_gemm_bias(cb, time.address(), kDim, hidden.address(), kDim, g_.time2_w, kDim, g_.time2_b, 1, kDim,
+                              kDim, g_.time2_exp);
+    kernels_.record_gemm_bias(cb, mod.address(), 6 * kDim, time.address(), kDim, g_.mod_w, kDim, g_.mod_b, 1, 6 * kDim,
+                              kDim, g_.mod_exp);
     kernels_.record_gemm_bias(cb, head.address(), 2 * kDim, time.address(), kDim, g_.head_w, kDim, g_.head_b, 1, 2 * kDim,
-                              kDim);
+                              kDim, g_.head_exp);
   });
 }
 
@@ -395,10 +787,14 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
   Buffer& rope = scratch(rope_, total * kHead * kBf16);
   Buffer& tokens = scratch(tokens_, hw * kDiTLatentChannels * kBf16);
   Buffer& proj = scratch(proj_, hw * kDiTLatentChannels * kBf16);
+  VkDeviceAddress q_act_addr = 0, q_scale_addr = 0;
+  if (quantized_) {
+    q_act_addr = scratch(q_act_, total * kFfn).address();
+    q_scale_addr = scratch(q_scale_, total * 4).address();
+  }
 
   time_modulation(timestep);
 
-  // The video tokens [hw, 128] in bf16 (the reference's .to(bf16) of the transposed latents), the same for every row.
   std::vector<std::uint16_t> host_tokens(hw * kDiTLatentChannels);
   for (std::uint64_t p = 0; p < hw; ++p) {
     for (std::uint32_t c = 0; c < kDiTLatentChannels; ++c) host_tokens[p * kDiTLatentChannels + c] = to_bf16(latents[c * hw + p]);
@@ -411,7 +807,8 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
   device_.run([&](VkCommandBuffer cb) {
     for (std::size_t r = 0; r < rows.size(); ++r) {
       kernels_.record_gemm_bias(cb, at(x, off[r] * kDim * kBf16), kDim, tokens.address(), kDiTLatentChannels, g_.video_w,
-                                kDiTLatentChannels, g_.video_b, static_cast<std::uint32_t>(hw), kDim, kDiTLatentChannels);
+                                kDiTLatentChannels, g_.video_b, static_cast<std::uint32_t>(hw), kDim, kDiTLatentChannels,
+                                g_.video_exp);
       record_copy(cb, *rows[r].text, 0, x, (off[r] + hw) * kDim * kBf16, std::uint64_t{rows[r].length} * kDim * kBf16);
     }
   });
@@ -420,9 +817,6 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
     Slot* slot = nullptr;
     int prefetch_after = -1;
     if (host_blocks_[static_cast<std::size_t>(l)] != nullptr) {
-      // This block's copy (issued while the previous streamed block ran, or now), waited for on the device by its first
-      // op. The next streamed block's copy goes into the other slot now, on the transfer queue while this block computes;
-      // when it shares this slot (an odd number of streamed blocks wraps around to the first), only after this block.
       const double t0 = now_ms();
       issue_copy(l);
       slot = &slot_state_[slot_of_[static_cast<std::size_t>(l)]];
@@ -438,7 +832,6 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
       }
       copy_ms += now_ms() - t0;
     }
-    // Each maximal run of consecutive rows that executes block l is one varlen batch over its contiguous tokens.
     for (std::size_t r0 = 0; r0 < rows.size();) {
       if (rows[r0].skip.test(static_cast<std::size_t>(l))) {
         ++r0;
@@ -452,7 +845,7 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
       }
       const BlockBuffers b{at(x, off[r0] * kDim * kBf16), y_->address(), qkv_->address(), attn_->address(), ffn_->address(),
                            at(rope, off[r0] * kHead * kBf16), mod_->address(), cu,
-                           static_cast<std::uint32_t>(off[r1] - off[r0])};
+                           static_cast<std::uint32_t>(off[r1] - off[r0]), q_act_addr, q_scale_addr};
       for (int op = 0; op < kBlockOps; ++op) {
         const double t0 = now_ms();
         run_block_op(op, blocks_[static_cast<std::size_t>(l)], b);
@@ -461,13 +854,12 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
       r0 = r1;
     }
     if (slot != nullptr && slot->ticket != 0) {
-      device_.host_wait(slot->ticket);  // every run of this block has completed (Device::run waits)
+      device_.host_wait(slot->ticket);
       slot->ticket = 0;
     }
-    if (prefetch_after >= 0) issue_copy(prefetch_after);  // this block's slot is free now
+    if (prefetch_after >= 0) issue_copy(prefetch_after);
   }
 
-  // Head (P:256-259): final norm with the head modulation (shift = head[0], scale = head[1]), linear, transpose.
   std::vector<std::vector<float>> out(rows.size(), std::vector<float>(hw * kDiTLatentChannels));
   std::vector<std::uint16_t> host_proj(hw * kDiTLatentChannels);
   for (std::size_t r = 0; r < rows.size(); ++r) {
@@ -475,7 +867,7 @@ std::vector<std::vector<float>> Dit::forward(const std::vector<float>& latents, 
       kernels_.record_norm_modulate(cb, at(x, off[r] * kDim * kBf16), kDim, g_.final_norm, at(*head_, kDim * kBf16),
                                     head_->address(), y_->address(), kDim, static_cast<std::uint32_t>(hw), kDim);
       kernels_.record_gemm(cb, proj.address(), kDiTLatentChannels, y_->address(), kDim, g_.final_w, kDim,
-                           static_cast<std::uint32_t>(hw), kDiTLatentChannels, kDim);
+                           static_cast<std::uint32_t>(hw), kDiTLatentChannels, kDim, g_.final_exp);
     });
     proj.download(host_proj.data(), host_proj.size() * kBf16);
     for (std::uint64_t p = 0; p < hw; ++p) {

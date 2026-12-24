@@ -32,6 +32,9 @@ if(_mi_sm75_sources)
                             POSITION_INDEPENDENT_CODE ON CUDA_SEPARABLE_COMPILATION OFF
                             CUDA_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
       target_include_directories(mossinfer_sm7x PRIVATE ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/src)
+      target_include_directories(mossinfer_sm7x SYSTEM PRIVATE
+        ${CMAKE_SOURCE_DIR}/third_party/cutlass/include
+        ${CMAKE_SOURCE_DIR}/third_party/cutlass/tools/util/include)
       target_compile_options(mossinfer_sm7x PRIVATE --expt-relaxed-constexpr -lineinfo ${MOSSINFER_CUDA_HOST_WARN})
       target_sources(mossinfer_core PRIVATE $<TARGET_OBJECTS:mossinfer_sm7x>)
     endif()
