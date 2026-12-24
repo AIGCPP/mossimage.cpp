@@ -2,12 +2,12 @@
 
 A native C++/CUDA inference engine for MOSS-Image (5B DiT, Qwen3.5-9B vision-language text encoder, FLUX.2 VAE), with no PyTorch or Python at run time. It plans memory against the GPU it finds and streams the model when it does not fit.
 
-Version 2.3.1. The primary target is the official MOSS-Image Base and SFT models on RTX 30 series and newer NVIDIA GPUs, with an INT8 DiT recommended for everyday use. Community file formats and older or non-CUDA GPUs are supported as secondary targets; other models are refused ([supported models](#supported-models)).
+Version 2.4.0. The primary target is the official MOSS-Image Base and SFT models on RTX 30 series and newer NVIDIA GPUs, with an INT8 DiT recommended for everyday use. Community file formats and older or non-CUDA GPUs are supported as secondary targets; other models are refused ([supported models](#supported-models)).
 
 ## Capabilities
 
 - **Generation and editing:** text-to-image, img2img, inpainting, hires fix, reference-image editing (`moss-edit-lora` edit adapters, including baking into INT8 DiTs via `moss-infer quantize --lora`), Qwen3.5 vision-tower references (C API and `moss-server`), and colour/depth control adapters.
-- **Quality tiers:** `reference` (bf16, exact), `high` (loaded DiT GEMMs with 8-bit attention) and `turbo` (4-bit DiT: INT4 ConvRot, or NVFP4 on RTX 50). An INT8 DiT with `high` is the everyday choice: 2.5× the bf16 speed on an RTX 5090, in 40 % less VRAM ([performance](docs/integration.md#performance)).
+- **Quality tiers:** `reference` (bf16, exact), `high` (loaded DiT GEMMs with 8-bit attention; `--bf16-fast` accelerates unquantized bf16 DiTs via 2-level FP16 on `sm_80+`, 1.41× faster on RTX 5090 at 29.05 dB PSNR) and `turbo` (4-bit DiT: INT4 ConvRot, or NVFP4 on RTX 50). An INT8 DiT with `high` is the everyday choice: 2.5× the bf16 speed on an RTX 5090, in 40 % less VRAM ([performance](docs/integration.md#performance)). Under `max_speed`, GPUs with sufficient VRAM keep the Qwen3.5-9B text encoder resident in VRAM (`18 ms` warm encode, 0 GiB pinned host RAM, bit-identical).
 - **Adapters and accelerators:** runtime LoRAs (PEFT, kohya, LyCORIS LoHa/LoKr, full deltas), few-step distill bundles, and opt-in lossy accelerators (`fbcache` step cache, CFG truncation; [docs/accelerators.md](docs/accelerators.md)).
 - **Integration surfaces:** `moss-infer` CLI, `libmossinfer` C library ([docs/c-api.md](docs/c-api.md)) and `moss-server` JSON-lines sidecar ([docs/server-protocol.md](docs/server-protocol.md)). Upgrading from 1.x: [migration](docs/integration.md#migrating-from-1x).
 
@@ -26,7 +26,7 @@ Prebuilt packages (with `SHA256SUMS`) are published on [GitHub Releases](https:/
 | NVIDIA Turing (`sm_75`, e.g. RTX 20xx / T4) | Windows CUDA 13 (`windows-msvc-cuda13-sm75`), or any preset with `-DMOSSINFER_SM75=ON` | All three tiers (fp16/INT8 GEMMs, `sm_75` exact attention; unset attention resolves to `exact`), img2img, inpainting, reference images, hires fix, merged LoRAs | [docs/sm75.md](docs/sm75.md) |
 | NVIDIA Volta (`sm_70`, Tesla V100) | Linux CUDA 12 (`linux-cuda12-sm70`, `-DMOSSINFER_SM70=ON`) | All three tiers (fp16 exact attention, exact INT8 accumulation; unset attention resolves to `exact`), img2img, inpainting, reference images, hires fix, merged LoRAs | [docs/sm70.md](docs/sm70.md) |
 | AMD ROCm 7 (Linux) | `moss-infer-hip` (`gfx1100`, `gfx1200`, `gfx1201`; validated on RX 9060 XT) | Standalone txt2img at `reference` tier (bf16) | [docs/hip.md](docs/hip.md) |
-| Other GPUs (AMD, Intel, older NVIDIA) | `moss-infer-vulkan` (Linux & Windows) | Standalone, slower Vulkan fallback: txt2img at `reference` tier (bf16) | [docs/vulkan.md](docs/vulkan.md) |
+| Other GPUs (AMD, Intel, older NVIDIA) | `moss-infer-vulkan` (Linux & Windows) | Standalone Vulkan backend: bf16 and INT8 ConvRot DiTs, `coop-f16` VAE, exact tiled decode, img2img/inpainting, merged LoRAs, and 6 samplers | [docs/vulkan.md](docs/vulkan.md) |
 
 ## Benchmarks
 
