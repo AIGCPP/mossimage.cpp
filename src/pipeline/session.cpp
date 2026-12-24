@@ -540,7 +540,12 @@ std::vector<std::shared_ptr<const Conditioning>> Session::encode_texts(std::span
     eo.cancel = s.gate.cancel_flag();
     std::vector<std::vector<std::uint16_t>> encoded;
     try {
-      m.load_te_host(tes, plan.te.buffers, eo.cancel, r);
+      if (plan.te.residency == planner::TeResidency::kVramResident) {
+        const std::size_t te_stack = m.te_workspace(tes, te_lengths, m.te->options());
+        m.load_te_vram(tes, te_stack, eo.cancel, r.timings);
+      } else {
+        m.load_te_host(tes, plan.te.buffers, eo.cancel, r);
+      }
       encoded = m.te->encode_to_host(todo, eo);
     } catch (const qwen35_text::Cancelled&) {
       throw SessionCancelled("the text encoder was cancelled");

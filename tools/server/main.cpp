@@ -786,6 +786,7 @@ class Server {
            ",\"components\":" + tf(caps & MI_CAP_COMPONENTS) +
            ",\"vision_references\":" + tf(caps & MI_CAP_VISION_REFERENCES) +
            ",\"vision_guidance\":" + tf(caps & MI_CAP_VISION_GUIDANCE) +
+           ",\"bf16_fast\":" + tf(caps & MI_CAP_BF16_FAST) +
            "},\"values\":{" + values + "},\"probe\":{\"driver_cuda_version\":" +
            std::to_string(probe.driver_cuda_version) + ",\"runtime_cuda_version\":" + std::to_string(probe.runtime_cuda_version) +
            ",\"driver_compatible\":" + tf(probe.driver_compatible) + ",\"device_count\":" + std::to_string(probe.device_count) +
@@ -804,7 +805,7 @@ class Server {
   static void engine_request(const Params& p, EngineRequest& r) {
     p.only({"model", "mode", "device", "vram_budget_bytes", "vram_reserve_bytes", "host_ram_budget_bytes", "cache_dir",
             "embedding_cache", "direct_io", "block_path", "dit_file", "text_encoder_file", "vae_file", "tier", "attention",
-            "lora_strict", "time_embedding_file", "distill", "certificate_dirs", "dit_direct_io", "te_host_pin"});
+            "lora_strict", "time_embedding_file", "distill", "certificate_dirs", "dit_direct_io", "te_host_pin", "bf16_fast"});
     mi_engine_params& e = r.e;
     if (const mi_status s = mi_engine_params_init(&e, sizeof e); s != MI_OK) throw_status(s);
     r.model = p.string("model");
@@ -837,6 +838,7 @@ class Server {
     // "certificate_dirs": reserved since 2.0, accepted and ignored.
     if (const auto v = p.name("dit_direct_io", mi::server::kDitDirectIoNames)) e.dit_direct_io = *v;
     if (const auto v = p.name("te_host_pin", mi::server::kTeHostPinNames)) e.te_host_pin = *v;
+    if (const auto v = p.boolean("bf16_fast")) e.bf16_fast = *v ? 1 : 0;
     // Required since 2.0 (the C API refuses MI_TIER_AUTO); checked once every parameter is valid.
     if (!tier) throw RequestError("invalid_params", "\"tier\" is required: reference, high or turbo");
     e.tier = *tier;

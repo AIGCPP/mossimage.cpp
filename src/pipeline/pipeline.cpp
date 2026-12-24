@@ -983,7 +983,7 @@ Pipeline::Impl::CallModels Pipeline::Impl::setup_models(const Request& req, Resu
     r.tier = planner::resolve_tier(m.options.tier, m.options.attention, src.precision, supported,
                                    tes.precision != qwen35_text::Precision::kBF16,
                                    src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available(),
-                                   exact_when_no_q8);
+                                   exact_when_no_q8, m.options.bf16_fast && !exact_when_no_q8);
     if (lora_requested) r.tier.reason += "; runtime LoRAs active";
     if (req.accel.step_cache_on()) {
       // An unset threshold takes the model's default (0.02 on the base model, told apart by its DiT's input embedder:
@@ -1182,7 +1182,8 @@ Pipeline::Impl::CallDit Pipeline::Impl::setup_dit_call(const DitSource& src, Res
   }
   d.attention = dit_attention(r.tier.attention);
   // The side branches run on the quantized block path (its fused LoRA GEMMs; on NVFP4 sites a stored Δ).
-  d.config = moss_dit::MossDit::compute_config(src.quant.get(), d.attention, moss_dit::Int4Route::kAuto, lora_sb.get());
+  d.config = moss_dit::MossDit::compute_config(src.quant.get(), d.attention, moss_dit::Int4Route::kAuto, lora_sb.get(),
+                                               options.bf16_fast);
   return d;
 }
 
@@ -1202,6 +1203,7 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   planner::PlanInputs in;
   in.shapes = planner::shapes_from_index(b.index, src.quant ? src.index : nullptr, src.precision,
                                          tes.model ? &tes.model->index() : nullptr, vs.file);
+  in.shapes.te_vram_bytes = Impl::te_persistent_bytes(tes);
   in.shapes.dit_bytes = moss_dit::MossDit::persistent_bytes(*src.index);
   if (src.quant) in.shapes.dit_int8_fraction = moss_dit::int8_gemm_fraction(src.quant.get());
   if (src.quant) in.shapes.dit_int4_fraction = moss_dit::int4_gemm_fraction(src.quant.get());
@@ -1233,7 +1235,10 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   in.request.te_cached = te_lengths.empty();
   in.request.weights_cached = m.weights_cached();
   in.request.dit_weights_cached = m.dit_weights_cached();
+  const bool held_te = m.te && m.te->vram_resident_bytes() > 0;
+  const bool held_te_same = held_te && m.te_src == &tes;
   in.request.vae_resident = needed_vae + held_vae > 0;
+  in.request.te_resident = held_te_same;
   in.workspaces.text_encoder = [&](planner::TeResidency residency, int buffers) {
     return m.te_workspace(tes, te_lengths, m.te_options(tes, residency, buffers, false)) + c.vision_bytes;
   };
@@ -1264,6 +1269,7 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   in.caps.te_host_pageable = !tes.model;  // a quantized encoder held in RAM is always pinned (te_options)
   in.caps.te_quantized = tes.model != nullptr;
   in.caps.te_pin = m.options.te_host_pin;
+  in.caps.te_vram_resident = m.options.mode == planner::Mode::kMaxSpeed;
   if (tes.pin_failed) {
     r.te_note = "pinning disabled for this text encoder after a failed pinned allocation (until "
                 "release_device_memory(false) or a restart)";
@@ -1279,6 +1285,7 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   in.caps.dit_host_pinned = true;
   in.caps.int4_mma_native = moss_dit::int4_mma_native();
   in.caps.nvfp4_native = src.precision == planner::Precision::kNvfp4 && kernels::nvfp4::available();
+  in.caps.bf16_fast = m.options.bf16_fast && !kernels::sm75::turing();
   if (m.lora_stack) {
     for (int bi = 0; bi < moss_dit::kLayers; ++bi) {
       if (moss_dit::MossDit::block_has_merges(*m.lora_stack, bi)) in.caps.dit_file_source = false;
@@ -1317,7 +1324,7 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
     in.caps.dit_graph_bytes = 0;
     in.caps.dit_ring_bytes = 0;
   }
-  bool drop_resident = false;
+  bool drop_resident = held_te && !held_te_same;
   // Merged LoRA blocks stream only from a pinned host copy: when the host cannot hold it the plan fails, naming what
   // would fit instead (the placement is never switched on the request's behalf). Named only for a host shortfall with
   // a low-rank block adapter merged, the one kind merged by its placement (LoHa / LoKr / full deltas merge under every
@@ -1344,10 +1351,14 @@ Pipeline::Impl::Planned Pipeline::Impl::plan_call(const CallModels& models, cons
   try {
     r.plan = planned();
   } catch (const planner::BudgetError&) {
-    if (held_vae == 0) throw;
+    if (held_vae == 0 && !held_te_same) throw;
     in.shapes.vae_bytes = needed_vae > 0 ? needed_vae : dec_bytes;
     in.request.vae_resident = needed_vae > 0;
+    in.request.te_resident = false;
     r.plan = planned();
+    drop_resident = true;
+  }
+  if (held_te_same && r.plan.te.run && r.plan.te.residency != planner::TeResidency::kVramResident) {
     drop_resident = true;
   }
   // A loaded DiT stays (in its held arena, with its residency) unless the request's own plan saves more than reloading
@@ -2014,6 +2025,18 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     for (const std::size_t i : missing) todo.push_back(seqs[i]);
     t0 = Clock::now();
     m.ensure_te(tes, m.te_options(tes, plan.te.residency, plan.te.buffers, plan.te.pinned));
+    try {
+      if (plan.te.residency == planner::TeResidency::kVramResident) {
+        const std::size_t te_stack = m.te_workspace(tes, te_lengths, m.te->options()) + pc.vision_bytes;
+        m.load_te_vram(tes, te_stack, control.cancel, tm);
+      } else if (!m.load_te_host(tes, plan.te.buffers, control.cancel, r)) {
+        r.plan.explanation += "\nText encoder: " + r.te_note + ".";
+      }
+    } catch (const qwen35_text::Cancelled&) {
+      r.cancelled = true;
+      tm.text_encode_s = since(t0);
+      return finish();
+    }
     qwen35_text::EncodeOptions eo;
     eo.cancel = control.cancel;
     // Vision references: the tower runs first; its tokens stay on the stack (below the encoder's scratch) until the
@@ -2048,9 +2071,6 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     }
     std::vector<std::vector<std::uint16_t>> out;
     try {
-      // A host-resident copy not loaded yet: loaded here, cancellable between layer groups (encode() would load it
-      // without the flag). A pinned copy that cannot be allocated falls back to streaming from the files.
-      if (!m.load_te_host(tes, plan.te.buffers, control.cancel, r)) r.plan.explanation += "\nText encoder: " + r.te_note + ".";
       out = m.te->encode_to_host(todo, eo);
     } catch (const qwen35_text::Cancelled&) {
       r.cancelled = true;
@@ -2059,7 +2079,7 @@ Result Pipeline::run(const Request& request, const GenerateControl& control, boo
     }
     tm.text_encode_s = since(t0);
     const qwen35_text::EncodeStats& st = m.te->last_stats();
-    tm.te_weight_load_s = st.weight_load_s;
+    tm.te_weight_load_s += st.weight_load_s;
     tm.te_weight_wait_s = st.weight_wait_s;
     tm.te_compute_s = st.compute_s;
     if (m.te->options().source == qwen35_text::WeightSource::kFile && m.learner && !m.options.direct_io) {

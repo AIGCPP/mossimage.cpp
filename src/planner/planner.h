@@ -135,7 +135,7 @@ inline constexpr AttentionMode kTierAttention[] = {AttentionMode::kQ8Fp8, Attent
 // with a reason instead of refusing the tier (the default would otherwise be a silent, absent fallback).
 TierDecision resolve_tier(Tier tier, std::optional<AttentionMode> attention, Precision dit_precision,
                           const AttentionSupported& supported, bool te_quantized = false, bool nvfp4_native = false,
-                          bool exact_when_no_q8 = false);
+                          bool exact_when_no_q8 = false, bool bf16_fast = false);
 
 // Machine throughput the cost model uses. Defaults are conservative for a desktop PC; the pipeline replaces the
 // transfer rates with measured ones (pipeline.h: a probe at first use, cached on disk with the embedding cache, then
@@ -171,6 +171,7 @@ struct ModelShapes {
   int te_layers = 0;
   std::size_t te_layer_bytes = 0;   // largest decoder layer: one streaming buffer
   std::size_t te_stream_bytes = 0;  // decoder layers + final norm: what one encode moves to the device
+  std::size_t te_vram_bytes = 0;    // VRAM-resident persistent bytes (0: fall back to te_stream_bytes)
   std::size_t te_embed_bytes = 0;
   // DiT. shapes_from_index() gives the weight bytes; the pipeline replaces dit_bytes with
   // MossDit::persistent_bytes() (weights + GEMM workspace, as allocated).
@@ -221,6 +222,9 @@ struct RequestShape {
   // The VAE decoder already sits in the arena's persistent region from an earlier request: its bytes count in every
   // phase even when this request does not decode (only recreating the arena drops it).
   bool vae_resident = false;
+  // A VRAM-resident text encoder already sits in the arena's persistent region from an earlier request: its bytes
+  // count in every phase even when this request hits the embedding cache (only recreating the arena drops it).
+  bool te_resident = false;
   // Reference images (the edit layout, moss_dit::RefKv; 0: none): their tokens, which every row's attention reads as
   // extra keys, and the reference prefills the request runs (one per sampling pass), each R tokens through every block.
   std::int64_t reference_tokens = 0;
@@ -285,6 +289,8 @@ struct Capabilities {
   // are costed at their measured rate. Without them an NVFP4 DiT is refused (resolve_tier); a plan made anyway costs
   // them at the INT8 rate, never faster than measured.
   bool nvfp4_native = false;
+  // Near-lossless 2-level FP16 acceleration for bf16 DiT block GEMMs (opt-in bf16_fast, sm_80+).
+  bool bf16_fast = false;
 };
 
 struct Budgets {

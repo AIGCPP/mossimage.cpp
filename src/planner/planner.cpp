@@ -57,6 +57,8 @@ constexpr double kInt4ViaInt8Speedup = 2.6;
 // GEMM-free part (QK-norm + RoPE, exact attention): 1.68. It includes the unfused SiTU-GLU (the ffn_down quantizer
 // reads the [L, 2F] up_gate output).
 constexpr double kNvfp4SpeedVsInt8 = 1.68;
+// 2-level FP16 GEMMs (full-rate GeForce f16->f16 MMA with K=256 fp32 promotion) vs bf16->fp32 MMA.
+constexpr double kFp16TwoLevelSpeedup = 1.85;
 constexpr double kQ8Fp8AttentionSpeedup = 1.9;
 constexpr double kQ8Fp16AttentionSpeedup = 1.5;
 constexpr double kQ8F32AccAttentionSpeedup = 1.3;
@@ -185,6 +187,8 @@ class Planner {
     return host_target_ + (kept ? s_.te_stream_bytes : 0);
   }
 
+  std::size_t te_vram_bytes() const { return s_.te_vram_bytes > 0 ? s_.te_vram_bytes : s_.te_stream_bytes; }
+
   std::size_t dit_nonblock_bytes() const {
     return sat_sub(s_.dit_bytes, static_cast<std::size_t>(s_.dit_blocks) * s_.dit_block_bytes);
   }
@@ -264,12 +268,13 @@ class Planner {
     const double f4 = s_.dit_precision == Precision::kInt4 ? std::clamp(s_.dit_int4_fraction, 0.0, 1.0) : 0.0;
     const double fn = s_.dit_precision == Precision::kNvfp4 ? std::clamp(s_.dit_nvfp4_fraction, 0.0, 1.0) : 0.0;
     const double f8 = std::clamp(s_.dit_int8_fraction, 0.0, 1.0 - f4 - fn);
+    const double bf16_div = in_.caps.bf16_fast ? kFp16TwoLevelSpeedup : 1.0;
     const double gemm = s_.dit_precision != Precision::kBf16
                             ? 2.0 * static_cast<double>(s_.dit_params) * l *
-                                  ((1.0 - f8 - f4 - fn) + f8 / kInt8GemmSpeedup +
+                                  ((1.0 - f8 - f4 - fn) / bf16_div + f8 / kInt8GemmSpeedup +
                                    f4 / (in_.caps.int4_mma_native ? kInt4GemmSpeedup : kInt4ViaInt8Speedup) +
                                    fn / (kInt8GemmSpeedup * (in_.caps.nvfp4_native ? kNvfp4SpeedVsInt8 : 1.0)))
-                            : static_cast<double>(s_.dit_bytes) * l;
+                            : static_cast<double>(s_.dit_bytes) * l / bf16_div;
     const double attention = 4.0 * l * keys * dim * s_.dit_blocks;
     const double attention_speedup = in_.attention == AttentionMode::kExact    ? 1.0
                                      : in_.attention == AttentionMode::kQ8Fp8  ? kQ8Fp8AttentionSpeedup
@@ -304,7 +309,8 @@ class Planner {
   }
 
   void evaluate(Candidate& c) const {
-    const std::size_t te_vram = c.te.run && c.te.residency == TeResidency::kVramResident ? s_.te_stream_bytes : 0;
+    const std::size_t te_vram =
+        (c.te.run ? c.te.residency == TeResidency::kVramResident : r_.te_resident) ? te_vram_bytes() : 0;
     const std::size_t vae = r_.decode || r_.vae_resident ? s_.vae_bytes : 0;
     const std::size_t dit_keep = dit_persistent(c.dit);
     if (c.te.run) {
@@ -401,6 +407,8 @@ class Planner {
     for (const TePlan& te : tes) {
       for (const VaePlan& vae : vaes) {
         for (const DitPlan& dit : dits) {
+          // Parking resets the arena (and every persistent model in it), incompatible with keeping the TE in VRAM.
+          if (dit.residency == DitResidency::kParked && te.residency == TeResidency::kVramResident) continue;
           Candidate c{dit, te, vae, {}, 0, 0, {}};
           evaluate(c);
           out.push_back(c);
@@ -542,7 +550,7 @@ class Planner {
                " private, kept across requests), streamed with " + std::to_string(t.buffers) + " layer buffers" +
                (t.pinned ? " at the pinned H2D rate" : "");
       case TeResidency::kVramResident:
-        return "VRAM-resident (" + gib(s_.te_stream_bytes) + ")";
+        return "VRAM-resident (" + gib(te_vram_bytes()) + ")";
     }
     return {};
   }
@@ -903,7 +911,7 @@ AttentionMode parse_attention(std::string_view name) {
 
 TierDecision resolve_tier(Tier requested, std::optional<AttentionMode> attention, Precision precision,
                           const AttentionSupported& supported, bool te_quantized, bool nvfp4_native,
-                          bool exact_when_no_q8) {
+                          bool exact_when_no_q8, bool bf16_fast) {
   TierDecision d;
   d.tier = requested;
   d.precision = precision;
@@ -916,6 +924,7 @@ TierDecision resolve_tier(Tier requested, std::optional<AttentionMode> attention
   const std::string weights = std::string(nvfp4                               ? "NVFP4 GEMMs"
                                           : precision == Precision::kInt4 ? "INT4 ConvRot GEMMs"
                                           : precision == Precision::kInt8 ? "INT8 ConvRot GEMMs"
+                                          : bf16_fast                     ? "bf16 GEMMs (2-level FP16)"
                                                                           : "bf16 GEMMs") +
                               (te_quantized ? ", quantized text encoder" : "");
   if (nvfp4 && !nvfp4_native) {
@@ -943,6 +952,9 @@ TierDecision resolve_tier(Tier requested, std::optional<AttentionMode> attention
     if (attention && is_q8(*attention)) {
       throw std::invalid_argument("tier reference uses exact attention; 8-bit attention belongs to tier high");
     }
+    if (bf16_fast) {
+      throw std::invalid_argument("tier reference runs bf16 GEMMs bit-exact; bf16_fast (2-level FP16) belongs to tier high");
+    }
     d.reason = "Reference tier: bf16 GEMMs, exact attention";
     return d;
   }
@@ -964,9 +976,9 @@ TierDecision resolve_tier(Tier requested, std::optional<AttentionMode> attention
       d.attention = *it;
     }
   }
-  if (!int8 && d.attention == AttentionMode::kExact) {
+  if (!int8 && !bf16_fast && d.attention == AttentionMode::kExact) {
     throw std::invalid_argument("tier high with attention exact on a bf16 DiT and text encoder is the Reference "
-                                "configuration; use tier reference, or 8-bit attention");
+                                "configuration; use tier reference, bf16_fast, or 8-bit attention");
   }
   d.reason = std::string(requested == Tier::kTurbo ? "Turbo tier" : "High tier") + ": " + weights + ", " +
              attention_name(d.attention) + " attention" +

@@ -165,6 +165,8 @@ MOSSINFER_API const char* mi_last_error_message(void);
  * vision_start / vision_stop (the 464-byte mi_gen_params) limit them to a window of the steps. A build with
  * MI_CAP_VISION_REFERENCES but not this faded the images toward gray with vision_weight. */
 #define MI_CAP_VISION_GUIDANCE 0x400000u
+/* Near-lossless 2-level FP16 acceleration for bf16 DiT block GEMMs (mi_engine_params.bf16_fast, tier high). */
+#define MI_CAP_BF16_FAST 0x800000u
 
 /* Bit set of MI_CAP_* features this build implements. */
 MOSSINFER_API uint32_t mi_capabilities(void);
@@ -356,10 +358,13 @@ typedef struct mi_engine_params {
   size_t certificate_dirs_count;
   mi_direct_io dit_direct_io;      /* default MI_DIRECT_IO_AUTO; see mi_direct_io for its interplay with direct_io */
   mi_te_host_pin te_host_pin;      /* default MI_TE_HOST_PIN_AUTO */
+  /* Fields after the 160-byte layout (MI_CAP_BF16_FAST). */
+  int32_t bf16_fast;               /* 1: accelerate bf16 DiT block GEMMs with 2-level FP16 (tier high); default 0 */
+  int32_t _reserved3;              /* must be 0 */
 } mi_engine_params;
 
 /* Fills the first `struct_size` bytes of `params` with the defaults. struct_size is sizeof(mi_engine_params) of the
- * caller's header: 160, 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
+ * caller's header: 168, 160 (2.1-2.3), 136 (1.0.0), 120 (an earlier 0.2.0 header) or 80 (0.1.0). */
 MOSSINFER_API mi_status mi_engine_params_init(mi_engine_params* params, size_t struct_size);
 
 /* Creates an engine on `params->device_index`. Checks the parameters, the model path and that the component files exist
