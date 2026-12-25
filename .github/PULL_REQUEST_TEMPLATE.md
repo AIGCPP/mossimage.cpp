@@ -1,11 +1,13 @@
-## What changes
+## What changes and why
 
-<!-- One or two sentences. Link the issue if there is one. -->
+<!-- What constraint led to this design? What must keep working? Link the issue or design decision if useful. -->
 
-## Tests
+## Verification
 
-<!-- CI builds every package and runs the CPU tests. Name what else ran: GPU tests, which GPU, model files. -->
+<!-- Give the reproducer, commands and results, including relevant skips. For GPU work, name the device,
+     backend and weights. Compare with the reference or old behaviour and include a boundary case. -->
 
 ## Speed and memory
 
-<!-- For a change on a hot path: s/step and peak VRAM before and after, same GPU, model and settings. Otherwise "none". -->
+<!-- Hot path only. Compare s/step and peak VRAM before and after on the same setup. Include cache state,
+     repeats, relevant phase time, host memory and quality differences. Otherwise write "none". -->
